@@ -14,11 +14,13 @@ import decimal
 import functools
 import html as _html
 import inspect
+import json
 import logging
 import math
 import re
 import uuid
 
+from . import _accel
 from .errors import JongoError
 
 VOID_TAGS = frozenset("area base br col embed hr img input link meta source track wbr".split())
@@ -461,6 +463,18 @@ _ATTR_VERDICT: dict[str, int] = {}
 
 
 def render_to_string(node) -> str:
+    """HTML for a VNode tree, or for the data :func:`serialize` made from one.
+
+    With jongo-speedups active this runs in Rust (see :mod:`jongo._accel`); the result is
+    the same either way.
+    """
+    fast = _accel.render_html
+    if fast is not None:
+        return fast(node, HOOKS)
+    return _render_to_string_py(node)
+
+
+def _render_to_string_py(node) -> str:
     out: list[str] = []
     _render(node, out, None)
     return "".join(out)
@@ -773,3 +787,59 @@ def revive(value):
     if isinstance(value, list):
         return [revive(v) for v in value]
     return value
+
+
+# ---------------------------------------------------------------------------
+# The Rust accelerator's view of this module (see jongo/_accel.py)
+
+
+def _dumps_fallback(value) -> str:
+    """Compact JSON for one value the Rust encoder doesn't model (a dict subclass, a non-str
+    key, an int subclass...): the standard library's answer, spliced into the output."""
+    return json.dumps(value, separators=(",", ":"))
+
+
+class _Hooks:
+    """What the Rust functions call back: Python's own types, and the Python functions they
+    delegate to for anything they don't model exactly. Errors are raised by these functions,
+    never built in Rust, so a J-code and its message have one source."""
+
+    __slots__ = ("VNode", "Component", "render_component", "component_from_data", "flatten", "class_names",
+                 "style_text", "is_dangerous_url", "revive_wrapped", "bad_tag", "render_py", "to_json_data",
+                 "dict_changed")
+
+    def __init__(self, **hooks):
+        for name, value in hooks.items():
+            setattr(self, name, value)
+
+
+def _component_from_data(node, select_value):
+    """Render a serialised component node (``{"C": id, "p": props, "c": children}``) through
+    the Python path, which looks it up (J113), revives its props and builds its children."""
+    out: list[str] = []
+    emitted = _render(node, out, select_value)
+    return "".join(out), emitted
+
+
+def _bad_tag(tag):
+    raise JongoError(f"invalid tag name {tag!r}: tag names must be letters, digits and hyphens", code="J112")
+
+
+def _render_py(node, select_value):
+    """``(html, emitted)`` for one node, by the Python renderer: the Rust renderer hands over
+    any subtree it doesn't model, or one nested past its depth cap."""
+    out: list[str] = []
+    emitted = _render(node, out, select_value)
+    return "".join(out), emitted
+
+
+def _dict_changed():
+    raise RuntimeError("dictionary changed size during iteration")
+
+
+HOOKS = _Hooks(
+    VNode=VNode, Component=Component, render_component=render_component, component_from_data=_component_from_data,
+    flatten=flatten, class_names=class_names, style_text=style_text, is_dangerous_url=_is_dangerous_url,
+    revive_wrapped=_revive_wrapped, bad_tag=_bad_tag, render_py=_render_py, to_json_data=to_json_data,
+    dict_changed=_dict_changed,
+)

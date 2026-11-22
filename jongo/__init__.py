@@ -15,6 +15,9 @@
 Pages, server code and reactive UI in one language. Components are plain Python
 that renders on the server and compiles to JavaScript for the browser.
 """
+# Set before the imports below: jongo._accel compares it with the accelerator's version.
+__version__ = "0.7.1"
+
 from .app import Jongo, Page
 from .diagnostics import doctor
 from .errors import CompileError, Forbidden, HTTPError, JongoError, NotFound, ServerError, explain
@@ -41,7 +44,6 @@ from .vdom import (
     state,
 )
 
-__version__ = "0.7.1"
 
 __all__ = [
     "Jongo", "Page", "Request", "Response", "redirect", "json_response", "is_local_url",
@@ -50,3 +52,7 @@ __all__ = [
     "server", "css", "global_css", "h", "raw", "fragment", "VNode",
     "HTTPError", "NotFound", "Forbidden", "ServerError", "CompileError", "JongoError",
 ]
+
+from . import _accel  # noqa: E402 - pick the accelerator once everything it checks against is loaded
+
+_accel.select()

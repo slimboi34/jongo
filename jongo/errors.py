@@ -628,6 +628,15 @@ CATALOGUE: dict[str, dict] = {
         "with a shorter name if the system says it is too long.",
         "jongo context -o docs/AGENTS.md     # J515 until docs/ exists: mkdir -p docs",
     ),
+    "J516": _e(
+        "Rust accelerator installed but not used",
+        "jongo-speedups (the optional Rust accelerator, from jongo[fast]) is installed, but Jongo is running "
+        "pure Python: its version isn't this jongo's (upgrading jongo alone leaves the old one behind), it was "
+        "built for a different jongo, it failed to import, or its start-up self-test disagreed with Python. "
+        "Nothing is wrong with the results, only the speed-up is missing.",
+        "Reinstall it to match: pip install -U \"jongo[fast]\" (or pip uninstall jongo-speedups to stop the warning).",
+        "pip install -U \"jongo[fast]\"    # jongo and jongo-speedups at the same version",
+    ),
 }
 
 

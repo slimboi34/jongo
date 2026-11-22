@@ -1119,6 +1119,7 @@ code is never reused. `jongo explain CODE` has the explanation and an example fo
 | `J513` | Rate limit can't be read | Write it as "5/minute", "100/hour", "10 per 30 seconds", or a (count, seconds) pair. |
 | `J514` | MCP endpoint mounted but nobody can use it | Set JONGO_MCP_TOKEN to a long random value (python -c "import secrets; print(secrets.token_urlsafe(32))"), or remove app.mcp() from the production app. |
 | `J515` | Can't write the file or directory | Pass a path inside a directory that exists and that you can write to (create it first with mkdir -p), with a shorter name if the system says it is too long. |
+| `J516` | Rust accelerator installed but not used | Reinstall it to match: pip install -U "jongo[fast]" (or pip uninstall jongo-speedups to stop the warning). |
 
 ---
 

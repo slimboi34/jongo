@@ -55,6 +55,7 @@ def environment_checks(port: int | None = None) -> list[dict]:
     else:
         checks.append(check_result("python", "fail", f"Python {version} is older than 3.10", code="J511"))
     checks.append(check_result("jongo", "ok", f"jongo {__version__} ({Path(__file__).resolve().parent})"))
+    checks.append(_accelerator_check())
     if port is not None:
         checks.append(_port_check(port))
     node = shutil.which("node")
@@ -67,6 +68,15 @@ def environment_checks(port: int | None = None) -> list[dict]:
     else:
         checks.append(check_result("node", "ok", "node not found — not needed: Jongo compiles components itself (with node, the bundle is also syntax-checked)"))
     return checks
+
+
+def _accelerator_check() -> dict:
+    """The optional Rust accelerator: in use, not installed (fine), or installed but unused (J516)."""
+    from . import _accel
+
+    if _accel.unused():
+        return check_result("accelerator", "warn", _accel.describe(), 'pip install -U "jongo[fast]"', code="J516")
+    return check_result("accelerator", "ok", _accel.describe())
 
 
 def _port_check(port: int) -> dict:
