@@ -168,17 +168,32 @@ def _bytes(n: int, seed: int) -> bytes:
 # Timing
 
 
-def interleaved(cases: dict, impls: list, rounds: int, inner: int) -> dict:
-    """``{case: {impl: median µs per call}}``; each round runs every case on every impl."""
+def interleaved(cases: dict, impls: list, rounds: int, inner: int, after=None) -> dict:
+    """``{case: {impl: median µs per call}}``; each round runs every case on every impl.
+
+    ``after`` (per case) runs between calls, outside the timed region: cleanup such as
+    draining the broadcast subscribers' queues, which isn't part of the request.
+    """
+    after = after or {}
     results = {name: {impl: [] for impl in impls} for name in cases}
     for _ in range(rounds):
         for name, fn in cases.items():
+            cleanup = after.get(name)
             for impl in impls:
                 with _use(impl):
-                    t0 = time.perf_counter()
-                    for _ in range(inner):
-                        fn()
-                    results[name][impl].append((time.perf_counter() - t0) / inner * 1e6)
+                    if cleanup is None:
+                        t0 = time.perf_counter()
+                        for _ in range(inner):
+                            fn()
+                        elapsed = time.perf_counter() - t0
+                    else:
+                        elapsed = 0.0
+                        for _ in range(inner):
+                            t0 = time.perf_counter()
+                            fn()
+                            elapsed += time.perf_counter() - t0
+                            cleanup()
+                    results[name][impl].append(elapsed / inner * 1e6)
     return {name: {impl: statistics.median(ts) for impl, ts in per.items()} for name, per in results.items()}
 
 
@@ -300,12 +315,9 @@ def main(argv=None) -> int:
                      "POST multipart 900 fields": 4, "POST login (PBKDF2)": 1, "GET /rows (100 rows)": 10,
                      "rpc list (100 rows)": 10, "rpc broadcast to 1,000": 10}
 
-    def call(make, after=None):
+    def call(make):
         def run():
-            body = b"".join(app(make(), _start_response))
-            if after:
-                after()
-            return body
+            return b"".join(app(make(), _start_response))
         return run
 
     live_module.MAX_SUBSCRIBERS = max(live_module.MAX_SUBSCRIBERS, 5000)
@@ -318,7 +330,7 @@ def main(argv=None) -> int:
                 queue.get_nowait()
 
     after = {"POST login (PBKDF2)": jauth.limiter.reset, "rpc broadcast to 1,000": drain}
-    request_cases = {name: call(make, after.get(name)) for name, make in requests.items()}
+    request_cases = {name: call(make) for name, make in requests.items()}
     for name, run in request_cases.items():  # every request answers 2xx/3xx before it is timed
         captured = {}
         b"".join(app(requests[name](), lambda status, headers, exc_info=None: captured.setdefault("s", status)))
@@ -351,7 +363,8 @@ def main(argv=None) -> int:
         print(f"  {'case':36} {'python':>10}" + (f" {'rust':>10} {'ratio':>7}" if len(impls) > 1 else ""))
         for name, fn in table_.items():
             default = 20 if key == "functions" else 25
-            measured = interleaved({name: fn}, impls, args.rounds, inner_for(inner, name, default))[name]
+            measured = interleaved({name: fn}, impls, args.rounds, inner_for(inner, name, default),
+                                   after if key == "requests" else None)[name]
             results[key][name] = {k: round(v, 1) for k, v in measured.items()}
             line = f"  {name:36} {measured['python']:10.1f}"
             if "rust" in measured:
