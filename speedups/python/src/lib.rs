@@ -6,6 +6,9 @@
 //! keeps global mutable state.
 #![forbid(unsafe_code)]
 
+mod render;
+mod text;
+
 use pyo3::prelude::*;
 
 /// The calling convention with jongo: bumped on any change to a signature or a hook.
@@ -16,12 +19,15 @@ mod jongo_speedups {
     use pyo3::prelude::*;
     use pyo3::types::PyFrozenSet;
 
+    #[pymodule_export]
+    use super::render::render_html;
+
     #[pymodule_init]
     fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
         let py = m.py();
         m.add("__version__", env!("CARGO_PKG_VERSION"))?;
         m.add("ABI", super::ABI)?;
-        m.add("FEATURES", PyFrozenSet::empty(py)?)?;
+        m.add("FEATURES", PyFrozenSet::new(py, ["render"])?)?;
         m.add(
             "BUILD_PROFILE",
             if cfg!(debug_assertions) {

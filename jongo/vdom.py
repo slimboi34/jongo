@@ -499,14 +499,9 @@ def _render(node, out, select_value) -> int:
     elif isinstance(node, dict):
         component_id = node.get("C")
         if component_id is not None:
-            component = COMPONENTS.get(component_id)
-            if component is None:
-                raise JongoError(f"unknown component {component_id!r}", code="J113")
             # Component output is live UI (it can hold event handlers and refs, which
             # serialize() rejects), so it renders through the VNode path from here down.
-            return _render(render_component(component, revive(node.get("p") or {}),
-                                            [build(child) for child in node.get("c", ())]),
-                           out, select_value)
+            return _render(_component_from_data(component_id, node), out, select_value)
         tag, props, children = node["t"], node.get("p") or {}, node.get("c", ())
     elif isinstance(node, (list, tuple)):
         start = len(out)
@@ -519,25 +514,25 @@ def _render(node, out, select_value) -> int:
     parts = _VALIDATED_TAGS.get(tag)
     if parts is None:
         if not _VALID_TAG.match(tag):
-            raise JongoError(f"invalid tag name {tag!r}: tag names must be letters, digits and hyphens", code="J112")
+            _bad_tag(tag)
         parts = (tag.lower(), "<" + tag, "</" + tag + ">")   # once per distinct tag, not per node
         if len(_VALIDATED_TAGS) < _CACHE_MAX:
             _VALIDATED_TAGS[tag] = parts
     tl, open_tag, close_tag = parts
     if tl == "option" and select_value is not None and "selected" not in props:
-        props = {**props, "selected": str(props.get("value")) == str(select_value)}
+        props = {**props, "selected": _option_selected(props.get("value"), select_value)}
     out.append(open_tag)
     _render_attrs(tl, props, out)
     out.append(">")
     if tl in VOID_TAGS:
         return ELEMENT
     if "inner_html" in props:
-        out.append(str(props["inner_html"] or ""))
+        out.append(_inner_html(props["inner_html"]))
     elif tl == "textarea" and props.get("value") is not None:
-        out.append(_escape_text(str(props["value"])))
+        out.append(_textarea_text(props["value"]))
     elif tl in RAW_TEXT_TAGS:
         for child in children:
-            out.append(str(child).replace("</", "<\\/"))
+            out.append(_raw_text(child))
     else:
         child_select = props.get("value") if tl == "select" else select_value
         _render_children(children, out, child_select)
@@ -790,7 +785,56 @@ def revive(value):
 
 
 # ---------------------------------------------------------------------------
-# The Rust accelerator's view of this module (see jongo/_accel.py)
+# Pieces of the renderer the Rust accelerator calls back into (see jongo/_accel.py). The
+# Python renderer uses the same functions, so each rule has one copy.
+
+
+def _component_from_data(component_id, node):
+    """The output of a serialised component node (``{"C": id, "p": props, "c": children}``)."""
+    component = COMPONENTS.get(component_id)
+    if component is None:
+        raise JongoError(f"unknown component {component_id!r}", code="J113")
+    return render_component(component, revive(node.get("p") or {}), [build(child) for child in node.get("c", ())])
+
+
+def _bad_tag(tag):
+    raise JongoError(f"invalid tag name {tag!r}: tag names must be letters, digits and hyphens", code="J112")
+
+
+def _option_selected(value, select_value):
+    return str(value) == str(select_value)
+
+
+def _inner_html(value) -> str:
+    return str(value or "")
+
+
+def _textarea_text(value) -> str:
+    return _escape_text(str(value))
+
+
+def _raw_text(child) -> str:
+    return str(child).replace("</", "<\\/")
+
+
+def _render_py(node, select_value):
+    """``(html, emitted)`` for one node by the Python renderer: the Rust renderer hands over
+    any node it doesn't model exactly (a subclass, an unusual child), or nested past its
+    depth cap."""
+    out: list[str] = []
+    emitted = _render(node, out, select_value)
+    return "".join(out), emitted
+
+
+def _render_attr(tag, name, value) -> str:
+    """One attribute, by the Python renderer, for a value the Rust renderer doesn't model."""
+    out: list[str] = []
+    _render_attrs(tag, {name: value}, out)
+    return "".join(out)
+
+
+def _dict_changed(what):
+    raise RuntimeError(f"dictionary {what} during iteration")
 
 
 def _dumps_fallback(value) -> str:
@@ -801,45 +845,21 @@ def _dumps_fallback(value) -> str:
 
 class _Hooks:
     """What the Rust functions call back: Python's own types, and the Python functions they
-    delegate to for anything they don't model exactly. Errors are raised by these functions,
+    hand over to for anything they don't model exactly. Errors are raised by these functions,
     never built in Rust, so a J-code and its message have one source."""
 
-    __slots__ = ("VNode", "Component", "render_component", "component_from_data", "flatten", "class_names",
-                 "style_text", "is_dangerous_url", "revive_wrapped", "bad_tag", "render_py", "to_json_data",
-                 "dict_changed")
+    __slots__ = ("VNode", "Component", "AttrDict", "render_component", "component_from_data", "flatten",
+                 "render_py", "render_attr", "option_selected", "inner_html", "textarea_text", "raw_text",
+                 "escape_text", "bad_tag", "dict_changed", "to_json_data")
 
     def __init__(self, **hooks):
         for name, value in hooks.items():
             setattr(self, name, value)
 
 
-def _component_from_data(node, select_value):
-    """Render a serialised component node (``{"C": id, "p": props, "c": children}``) through
-    the Python path, which looks it up (J113), revives its props and builds its children."""
-    out: list[str] = []
-    emitted = _render(node, out, select_value)
-    return "".join(out), emitted
-
-
-def _bad_tag(tag):
-    raise JongoError(f"invalid tag name {tag!r}: tag names must be letters, digits and hyphens", code="J112")
-
-
-def _render_py(node, select_value):
-    """``(html, emitted)`` for one node, by the Python renderer: the Rust renderer hands over
-    any subtree it doesn't model, or one nested past its depth cap."""
-    out: list[str] = []
-    emitted = _render(node, out, select_value)
-    return "".join(out), emitted
-
-
-def _dict_changed():
-    raise RuntimeError("dictionary changed size during iteration")
-
-
 HOOKS = _Hooks(
-    VNode=VNode, Component=Component, render_component=render_component, component_from_data=_component_from_data,
-    flatten=flatten, class_names=class_names, style_text=style_text, is_dangerous_url=_is_dangerous_url,
-    revive_wrapped=_revive_wrapped, bad_tag=_bad_tag, render_py=_render_py, to_json_data=to_json_data,
-    dict_changed=_dict_changed,
+    VNode=VNode, Component=Component, AttrDict=AttrDict, render_component=render_component,
+    component_from_data=_component_from_data, flatten=flatten, render_py=_render_py, render_attr=_render_attr,
+    option_selected=_option_selected, inner_html=_inner_html, textarea_text=_textarea_text, raw_text=_raw_text,
+    escape_text=_escape_text, bad_tag=_bad_tag, dict_changed=_dict_changed, to_json_data=to_json_data,
 )
