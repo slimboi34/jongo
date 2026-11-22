@@ -647,6 +647,21 @@ def to_json_data(value, where: str = "value", *, browser: bool = False):
     ``browser=True`` (props and bundle constants, read by the browser runtime) keeps
     non-finite floats as a wrapped value instead of ``None``.
     """
+    return _to_json(value, where, None, browser)
+
+
+def _where_text(where: str, path) -> str:
+    """The place an error names, e.g. ``value['rows'][3]``, from the linked ``(parent, key)``
+    path. Built only when an error is raised: formatting it for every element was a third of
+    the cost of converting a list of rows."""
+    keys = []
+    while path is not None:
+        path, key = path
+        keys.append(key)
+    return where + "".join(f"[{key!r}]" for key in reversed(keys))
+
+
+def _to_json(value, where: str, path, browser: bool):
     kind = type(value)                       # exact-type fast path for the common scalars
     if kind is str or kind is int or kind is bool or value is None:
         return value
@@ -665,11 +680,12 @@ def to_json_data(value, where: str = "value", *, browser: bool = False):
         for k, v in value.items():
             key = _escape_key(str(k))
             if key in out:  # distinct keys must not silently collide as JSON strings
-                raise JongoError(f"{where}: dict keys collide as the JSON string {key!r}", code="J111")
-            out[key] = to_json_data(v, f"{where}[{k!r}]", browser=browser)
+                raise JongoError(f"{_where_text(where, path)}: dict keys collide as the JSON string {key!r}",
+                                 code="J111")
+            out[key] = _to_json(v, where, (path, k), browser)
         return out
     if isinstance(value, (list, tuple, set, frozenset)):
-        return [to_json_data(v, f"{where}[{i}]", browser=browser) for i, v in enumerate(value)]
+        return [_to_json(v, where, (path, i), browser) for i, v in enumerate(value)]
     if isinstance(value, (datetime.datetime, datetime.date, datetime.time)):
         return value.isoformat()
     if isinstance(value, decimal.Decimal):
@@ -677,21 +693,21 @@ def to_json_data(value, where: str = "value", *, browser: bool = False):
     if isinstance(value, uuid.UUID):
         return str(value)
     if hasattr(value, "to_dict") and callable(value.to_dict):
-        return to_json_data(value.to_dict(), where, browser=browser)
+        return _to_json(value.to_dict(), where, path, browser)
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return to_json_data(dataclasses.asdict(value), where, browser=browser)
+        return _to_json(dataclasses.asdict(value), where, path, browser)
     if isinstance(value, State):
-        return to_json_data(value.value, where, browser=browser)
+        return _to_json(value.value, where, path, browser)
     if callable(value):
         raise JongoError(
-            f"{where} is a function ({getattr(value, '__name__', value)!r}). Functions can't be sent to the "
-            "browser as data; reference them inside a @component instead",
+            f"{_where_text(where, path)} is a function ({getattr(value, '__name__', value)!r}). Functions can't "
+            "be sent to the browser as data; reference them inside a @component instead",
             code="J111",
         )
     if hasattr(value, "__iter__") and not isinstance(value, (bytes, bytearray)):
-        return [to_json_data(v, f"{where}[{i}]", browser=browser) for i, v in enumerate(value)]
-    raise JongoError(f"{where} ({type(value).__name__}) can't be sent to the browser; convert it to dict/list/str",
-                     code="J111")
+        return [_to_json(v, where, (path, i), browser) for i, v in enumerate(value)]
+    raise JongoError(f"{_where_text(where, path)} ({type(value).__name__}) can't be sent to the browser; convert "
+                     "it to dict/list/str", code="J111")
 
 
 def serialize(node):

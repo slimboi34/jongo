@@ -98,3 +98,153 @@ def test_the_query_type_error_message_is_unchanged():
     error = response.json()["error"] if response.headers["content-type"].startswith("application/json") else None
     text = error["message"] if error else response.text
     assert "query parameter 'n' must be" in text.replace("&#x27;", "'") and "abc" in text
+
+
+# ------------------------------------------------------------ to_json_data's lazy `where` --
+
+import dataclasses
+import datetime
+import decimal
+import math
+import random
+import re
+import uuid
+
+from jongo import vdom
+from jongo.errors import JongoError
+
+
+def _to_json_data_071(value, where="value", *, browser=False):
+    """0.7.1's to_json_data, verbatim but for the names: the oracle for messages and results."""
+    kind = type(value)
+    if kind is str or kind is int or kind is bool or value is None:
+        return value
+    if kind is float:
+        return value if math.isfinite(value) else vdom._non_finite(value, browser)
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else vdom._non_finite(value, browser)
+    if isinstance(value, (int, str)):
+        return value
+    if isinstance(value, vdom.VNode):
+        return {"$v": vdom.serialize(value)}
+    if isinstance(value, dict):
+        out = {}
+        for k, v in value.items():
+            key = "$" + str(k) if re.match(r"^\$+v$", str(k)) else str(k)
+            if key in out:
+                raise JongoError(f"{where}: dict keys collide as the JSON string {key!r}", code="J111")
+            out[key] = _to_json_data_071(v, f"{where}[{k!r}]", browser=browser)
+        return out
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [_to_json_data_071(v, f"{where}[{i}]", browser=browser) for i, v in enumerate(value)]
+    if isinstance(value, (datetime.datetime, datetime.date, datetime.time)):
+        return value.isoformat()
+    if isinstance(value, decimal.Decimal):
+        return float(value) if value.is_finite() else vdom._non_finite(float(value), browser)
+    if isinstance(value, uuid.UUID):
+        return str(value)
+    if hasattr(value, "to_dict") and callable(value.to_dict):
+        return _to_json_data_071(value.to_dict(), where, browser=browser)
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return _to_json_data_071(dataclasses.asdict(value), where, browser=browser)
+    if isinstance(value, vdom.State):
+        return _to_json_data_071(value.value, where, browser=browser)
+    if callable(value):
+        raise JongoError(
+            f"{where} is a function ({getattr(value, '__name__', value)!r}). Functions can't be sent to the "
+            "browser as data; reference them inside a @component instead",
+            code="J111",
+        )
+    if hasattr(value, "__iter__") and not isinstance(value, (bytes, bytearray)):
+        return [_to_json_data_071(v, f"{where}[{i}]", browser=browser) for i, v in enumerate(value)]
+    raise JongoError(f"{where} ({type(value).__name__}) can't be sent to the browser; convert it to dict/list/str",
+                     code="J111")
+
+
+@dataclasses.dataclass
+class _Point:
+    x: int
+    y: object
+
+
+class _HasToDict:
+    def __init__(self, data):
+        self.data = data
+
+    def to_dict(self):
+        return self.data
+
+
+def _random_value(rng, depth=0):
+    leaves = [
+        lambda: rng.choice(["", "a", "$v", "$$v", "é", "\ud800"]),
+        lambda: rng.randint(-5, 5),
+        lambda: rng.choice([0.5, -0.0, float("inf"), float("nan")]),
+        lambda: rng.choice([True, False, None]),
+        lambda: decimal.Decimal(rng.choice(["1.5", "NaN", "-Infinity"])),
+        lambda: datetime.date(2026, 1, rng.randint(1, 28)),
+        lambda: uuid.UUID(int=rng.getrandbits(128)),
+        lambda: rng.choice([print, len, lambda: 1]),           # J111: a function
+        lambda: rng.choice([b"x", bytearray(b"y"), object()]),  # J111: can't be sent
+    ]
+    if depth > 3 or rng.random() < 0.4:
+        return rng.choice(leaves)()
+    shape = rng.randrange(7)
+    items = [_random_value(rng, depth + 1) for _ in range(rng.randrange(4))]
+    if shape == 0:
+        return items
+    if shape == 1:
+        return tuple(items)
+    if shape == 2:  # keys that collide as JSON strings (1 and "1", "$v" and "$$v" escaped) are J111
+        keys = [rng.choice(["a", "b", 1, "1", 2.5, None, "None", "$v", "$$v", (1, 2)]) for _ in items]
+        return dict(zip(keys, items))
+    if shape == 3:
+        return _HasToDict({"k": items})
+    if shape == 4:
+        return _Point(1, items)
+    if shape == 5:
+        return vdom.State(items)
+    return iter(items)
+
+
+def _outcome(fn, value, browser):
+    try:
+        return ("ok", repr(fn(value, "data", browser=browser)))
+    except JongoError as exc:
+        return ("err", exc.code, str(exc))
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_to_json_data_matches_0_7_1_including_messages(seed):
+    rng = random.Random(seed)
+    for _ in range(400):
+        state = rng.getstate()
+        value = _random_value(rng)
+        browser = rng.random() < 0.5
+        rng.setstate(state)
+        twin = _random_value(rng)  # the same value again: an iterator is consumed by the first call
+        rng.random()
+        assert _outcome(vdom.to_json_data, value, browser) == _outcome(_to_json_data_071, twin, browser)
+
+
+def test_where_names_the_full_path():
+    with pytest.raises(JongoError) as caught:
+        vdom.to_json_data({"rows": [{"ok": 1}, {"fn": print}]}, "props")
+    assert str(caught.value).startswith("props['rows'][1]['fn'] is a function ('print')")
+    with pytest.raises(JongoError) as caught:
+        vdom.to_json_data({"a": {1: 1, "1": 2}})
+    assert str(caught.value) == "value['a']: dict keys collide as the JSON string '1'"
+
+
+def test_keys_are_not_repr_d_unless_an_error_needs_them():
+    calls = []
+
+    class Key(str):
+        def __repr__(self):
+            calls.append(1)
+            return "Key()"
+
+    assert vdom.to_json_data({Key("a"): [1, 2]}) == {"a": [1, 2]}
+    assert calls == []
