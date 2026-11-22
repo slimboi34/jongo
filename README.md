@@ -502,6 +502,21 @@ Run `jongo doctor --production` first: it fails on a weak secret key or dev mode
 warns when the key only lives in `.jongo/secret` (set `JONGO_SECRET_KEY` instead). `/_jongo/status` is never open in production; set `JONGO_STATUS_TOKEN` to read it
 with `jongo status --url ... --token ...`, or sign in as an admin.
 
+## Optional speed-ups
+
+```bash
+pip install "jongo[fast]"    # adds jongo-speedups, a compiled extension (Rust)
+```
+
+Rendering pages to HTML and encoding JSON then run in Rust, with output identical to the
+Python's: the same bytes, the same errors, the same calls into your code. Jongo itself stays
+pure Python with no dependencies, uses the extension only when its version matches and a
+start-up self-test agrees, and `jongo doctor` says whether it's active (`JONGO_PURE=1` turns
+it off). Measured in-process with [benchmarks/accel.py](benchmarks/accel.py): a 100-row list
+page 1.31x faster, a 1,400-node page 1.54x, a server call returning 100 rows 1.37x; small
+requests barely change, and the HTTP server in front isn't touched. See the
+[guide](docs/guide.md#27-optional-speed-ups).
+
 ## How it works
 
 ```
@@ -525,9 +540,19 @@ python3 -m venv .venv && .venv/bin/pip install -e . pytest
 cd examples/todo && ../../.venv/bin/jongo dev
 ```
 
+The accelerator lives in `speedups/` (a Rust workspace, built with maturin; needs a Rust
+toolchain). Build it into the same virtualenv and run the suite both ways:
+
+```bash
+.venv/bin/pip install maturin && (cd speedups && ../.venv/bin/maturin develop --release)
+JONGO_EXPECT_ACCEL=1 .venv/bin/python -m pytest                 # accelerated
+JONGO_PURE=1 JONGO_EXPECT_ACCEL=0 .venv/bin/python -m pytest    # pure Python
+cargo clippy --manifest-path speedups/Cargo.toml --workspace --all-targets -- -D warnings
+```
+
 ## Status
 
-Version 0.7 (see `CHANGELOG.md`). Known limits:
+Version 0.8 (see `CHANGELOG.md`). Known limits:
 - Rate limits and the login throttle count in each process's memory: exact with one worker, per worker with several, cleared by a restart.
 - Form schemas validate flat fields (no nested objects or lists).
 - The MCP server offers tools and resources over stdio and plain JSON-over-HTTP; it doesn't push (no server-sent stream, no prompts, no sampling).

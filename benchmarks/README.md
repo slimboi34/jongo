@@ -85,6 +85,62 @@ produce the data and one to render it, which is the cost of the model rather tha
 For a page that is never interactive, Django's single pass is still cheaper and Jongo has
 nothing to offer it.
 
+## The optional Rust accelerator (`jongo[fast]`)
+
+[accel.py](accel.py) times the paths the accelerator covers, Python against Rust in one
+process:
+
+```bash
+python benchmarks/accel.py            # needs jongo-speedups, built with --release
+python benchmarks/accel.py --pure     # Python only
+```
+
+Each round runs every case on the Python implementation and then on the Rust one
+(`jongo._accel.override`), 25 rounds, and the table shows the median per call. The
+whole-request cases go through `app(environ, start_response)`: everything Jongo does for a
+request, but not the HTTP server in front of it.
+
+One run of 0.8.0 (Apple Silicon, macOS 26.1, Python 3.12.13; the machine was shared with other
+work, load average about 5). A second run agreed within a few percent on every ratio.
+
+| Function | Python | Rust | |
+|---|---|---|---|
+| render the rows tree (303 nodes) | 120.2 µs | 34.1 µs | 3.53x |
+| render the big tree (1,412 nodes) | 1,188.2 µs | 267.5 µs | 4.44x |
+| compact JSON of the rows tree | 64.9 µs | 35.3 µs | 1.84x |
+| compact JSON of the big tree | 414.6 µs | 217.3 µs | 1.91x |
+| compact JSON of 100 plain row dicts | 37.7 µs | 24.4 µs | 1.54x |
+| `to_json_data` + JSON of 100 row dicts | 102.7 µs | 25.9 µs | 3.97x |
+
+| Request, in-process | Python | Rust | |
+|---|---|---|---|
+| `GET /json` | 17.9 µs | 16.6 µs | 1.08x |
+| `GET /page` (20 list items) | 56.6 µs | 44.0 µs | 1.29x |
+| `GET /rows` (100 rows from SQLite) | 539.4 µs | 410.6 µs | 1.31x |
+| `GET /big` (200 rows x 5 cells, attributes, two components) | 3,553.8 µs | 2,311.1 µs | 1.54x |
+| `GET /big` as a navigation (JSON) | 3,963.3 µs | 2,485.6 µs | 1.59x |
+| server call returning 1 small dict | 39.3 µs | 36.6 µs | 1.07x |
+| server call returning 100 rows | 307.5 µs | 224.1 µs | 1.37x |
+| signed-in page | 93.1 µs | 91.0 µs | 1.02x |
+| urlencoded form, 11 fields | 62.5 µs | 59.6 µs | 1.05x |
+| multipart, 900 fields / 4 MB file | 2,552.1 / 1,107.1 µs | 2,557.1 / 1,098.6 µs | 1.00x / 1.01x |
+| login (PBKDF2) | 37.1 ms | 37.4 ms | 0.99x |
+
+Reading it:
+
+- The gain is in rendering and in JSON: large pages and server calls that return many rows.
+  The rest of a request (routing, sessions, the ORM, your code) is unchanged, so a whole page
+  gains less than its render does.
+- Multipart parsing is Python in both columns. A Rust parser was built and measured (10.7x on
+  900 fields) but missed its target on a 4 MB upload (2.8x, against 4x): the part-count check
+  that runs first, in Python, is about 300 µs of the 1,010 µs Python parse there, so it isn't
+  shipped.
+- The small requests gain a little because `json_response` no longer sets up `json.dumps` per
+  call. On endpoints like these the HTTP server is most of a request's time over a socket (see
+  above), and it isn't touched.
+- The accelerator holds the GIL while it works: it cuts CPU per request, but adds no
+  parallelism. Free-threaded Python runs the pure Python.
+
 ## What is not measured here
 
 Cold start, memory, concurrency beyond 16, PostgreSQL, real network latency, TLS, static

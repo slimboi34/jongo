@@ -1,5 +1,71 @@
 # Changelog
 
+## 0.8.0 (2026-11-22)
+
+**An optional Rust accelerator.** `pip install "jongo[fast]"` adds `jongo-speedups`, a compiled
+extension that renders pages to HTML and encodes JSON in Rust. Its output is the Python
+output, byte for byte, with the same errors and the same calls into your code in the same
+order; Jongo checks that at start-up and falls back to Python whenever it can't be sure. Jongo
+itself is unchanged: still pure Python with zero dependencies and two files on PyPI, and
+without the extra nothing differs. Measured with `benchmarks/accel.py` (in-process, Python
+against Rust, interleaved): the 100-row list page 1.31x faster, a 1,400-node page 1.54x, a
+server call returning 100 rows 1.37x; rendering alone 3.5x and 4.4x, and the JSON for 100 rows
+4.0x. Small requests gain about 7%. Two pure-Python fixes found while profiling make every
+install faster too (`benchmarks/accel.py --pure`, 0.7.1 then 0.8.0: `/json` 23.6 → 17.9 µs,
+the 100-row server call 371 → 308 µs).
+
+### Added
+
+- **`jongo-speedups`** (`speedups/`, built with maturin; `jongo[fast]` pins it to Jongo's exact
+  version, CPython only): `render_to_string` and JSON encoding in Rust, for `json_response` (so
+  every server-call result), a page's embedded tree and navigation responses. Abi3 wheels for
+  Linux, macOS and Windows; free-threaded Python runs pure Python. See guide §27.
+- **`jongo._accel`** picks the implementation once, at import: not when `JONGO_PURE=1`, not on
+  a free-threaded interpreter (the extension isn't even loaded), and only when the extension's
+  version and interface number match and its start-up self-test agrees with Python.
+  `jongo._accel.status()` says what it chose and why.
+- **`jongo doctor` reports the accelerator**: active (and with which features), pure Python
+  (and why), or installed but unused, a warning with the new code **`J516`** (version or
+  interface mismatch, import error, failed self-test), also logged once at start-up.
+- `benchmarks/accel.py`: the in-process timings above, for your own hardware.
+
+### Changed
+
+- **A route's handler signature is read once**, on its first request, instead of on every
+  request (`inspect.signature` was 8 µs of a 20 µs `/json`), and its annotations are resolved
+  only when a query parameter needs converting. A failure to resolve them isn't kept, so an
+  annotation naming something defined later still applies once it exists. Replacing
+  `route.handler` reads the new one.
+- **`to_json_data` builds an error's location only when it raises**, so dict keys are no
+  longer `repr()`'d unless an error message names them; results and messages are unchanged.
+- `jongo.__version__` is set before `jongo/__init__.py`'s imports (the accelerator check reads it).
+- CI runs Python 3.10 to 3.14 (3.14t allowed to fail: the suite has never run free-threaded),
+  the whole suite again with the accelerator on Linux, macOS and Windows, and `cargo fmt`,
+  `clippy -D warnings` and the Rust tests. `publish.yml` builds and publishes `jongo-speedups`
+  (sdist, three required wheels, three best-effort ones) before `jongo`, and checks every place
+  that names the version agrees.
+
+### Not in this release
+
+- **A Rust multipart parser** was built and measured, and left out: 10.7x on 900 fields, but
+  only 2.8x on a 4 MB upload against a 4x target, because the part-count check that runs first
+  in Python is a third of the time there. Form parsing stays Python, as in 0.7.1.
+- Free-threaded wheels: none until the differential tests run on a free-threaded build.
+
+### Tests
+
+1,074 → 1,358 with the accelerator (1,344 passed; 14 skipped: the 13 PostgreSQL tests and one
+3.14-only check), forwards and in reversed file order; with `JONGO_PURE=1` the differential
+tests skip (1,149 passed, 209 skipped). New:
+`tests/test_fixes_080.py`, `test_accel_select.py` (every selection reason, with stub modules),
+`test_accel_render.py` and `test_accel_json.py` (seeded differential tests of every accelerated
+function against its Python twin, 2,000 cases x 5 seeds each, plus every trap named in the plan:
+trailing newlines that the name regexes accept, option/select, raw text, dangerous URLs, lone
+surrogates, float repr ties, colliding keys, dicts changed mid-walk) and
+`test_accel_security.py` (XSS, J111/J112 and the multipart caps and linear cost, under both
+implementations). Before release each differential function ran 1,000,000 cases without a
+difference. The Rust core has unit tests and proptest fuzzing (no panic on arbitrary bytes).
+
 ## 0.7.1 (2026-11-22)
 
 **A machine-driven test of 0.7.0.** 0.7.0's fixes came from probing by hand; this release

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jongo"
-version = "0.7.1"
+version = "0.8.0"
 description = "A full-stack Python web framework: routes, server code and reactive UI in one language."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -23,6 +23,7 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Database",
     "Topic :: Database :: Front-Ends",
     "Topic :: Internet :: WWW/HTTP :: Dynamic Content",
@@ -34,6 +35,9 @@ classifiers = [
 [project.optional-dependencies]
 # The core stays dependency-free; PostgreSQL needs a driver.
 postgres = ["psycopg[binary]>=3.1"]
+# The optional Rust accelerator (speedups/), pinned to this exact version: jongo uses it only
+# when the two versions are equal. CPython only (a no-op on PyPy).
+fast = ["jongo-speedups==0.8.0; implementation_name == 'cpython'"]
 
 [project.urls]
 Homepage = "https://github.com/slimboi34/jongo"

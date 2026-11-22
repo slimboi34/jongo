@@ -35,6 +35,7 @@ This guide is the long version. The [README](../README.md) is the short one, and
 - [24. Rate limits and revocable sessions](#24-rate-limits-and-revocable-sessions)
 - [25. OpenAPI and JSON Schema](#25-openapi-and-json-schema)
 - [26. MCP: the app as tools for a coding agent](#26-mcp-the-app-as-tools-for-a-coding-agent)
+- [27. Optional speed-ups](#27-optional-speed-ups)
 
 ---
 
@@ -945,7 +946,7 @@ hints produce an OpenAPI document for everything else that speaks HTTP
   ! migrations       1 pending migration(s): Add column "todo"."due" [J302]
 ```
 
-It checks Python and Jongo, that the app imports, that every component compiles and every
+It checks Python and Jongo, whether the optional Rust accelerator is in use (§27), that the app imports, that every component compiles and every
 server function's hints resolve, that the database is reachable (without creating it) and
 whether migrations are pending, the static directory, an admin user when the admin is mounted,
 optionally a port (`--port`), and — when judged as production — the secret key, dev mode,
@@ -1497,3 +1498,59 @@ server answers protocol revisions 2024-11-05 to 2025-11-25, and offers tools and
 
 [15_agent_tools.py](../examples/patterns/15_agent_tools.py) mounts the endpoint and shows the
 tool list an agent sees.
+
+---
+
+## 27. Optional speed-ups
+
+```bash
+pip install "jongo[fast]"
+```
+
+installs `jongo-speedups`, a compiled extension written in Rust that takes over two hot paths:
+
+- **rendering a tree to HTML**: every page, and `str()` of a VNode;
+- **encoding JSON**: `json_response` and so every server-call result and route that returns
+  data, the tree a page embeds for hydration, and navigation responses.
+
+Jongo itself stays pure Python with no dependencies; the extension is a separate distribution,
+pinned by the extra to Jongo's exact version. There are wheels for Linux (x86_64, aarch64,
+musl), macOS (arm64, x86_64) and Windows (x64), one per platform for CPython 3.10 and later;
+elsewhere pip builds it from source, which needs a Rust toolchain. On PyPy the extra installs
+nothing.
+
+**Nothing changes but the speed.** Each accelerated function has a Python twin, and the two
+give the same output: the same HTML and JSON, byte for byte; the same errors, whose codes and
+messages come from the Python code; and the same calls into your code (`__str__`, `to_dict()`,
+components) in the same order. Whatever the extension doesn't model exactly (subclasses,
+unusual values, trees nested past 64 levels) it hands to the Python twin. The test suite runs
+the two against each other on generated inputs, and the release was checked on a million per
+function.
+
+**When it is used.** Jongo decides once, when it is imported, and uses the extension only if:
+
+- `JONGO_PURE` isn't set to `1`, `true`, `yes` or `on` (set it to switch the extension off
+  without uninstalling it);
+- the interpreter isn't free-threaded (3.13t, 3.14t): the extension would switch the GIL back
+  on, so it isn't even loaded;
+- it imports, its version is exactly Jongo's, and so is its interface number;
+- a short self-test at start-up agrees with Python.
+
+`jongo doctor` says which way it went:
+
+```text
+  ✓ accelerator      Rust accelerator jongo-speedups 0.8.0 active (json, render)
+  ✓ accelerator      pure Python (install "jongo[fast]" for the Rust accelerator)
+  ! accelerator      jongo-speedups 0.7.9 is installed but not used: it must be the same version as jongo (0.8.0) [J516]
+      hint: pip install -U "jongo[fast]"
+```
+
+A `J516` is also logged once at start-up. The usual cause is upgrading `jongo` on its own, which
+leaves the old extension behind; `pip install -U "jongo[fast]"` moves both. From Python,
+`jongo._accel.status()` returns the same verdict as a dict.
+
+**What it is for.** Pages with large trees, and server calls that return many rows. It doesn't
+touch the HTTP server, sessions, CSRF, the ORM or form parsing, and on small endpoints the
+server in front of Jongo is most of the time a request takes, so expect little there. The
+measured numbers, and how to measure on your own hardware (`python benchmarks/accel.py`), are in
+[benchmarks/README.md](../benchmarks/README.md).
