@@ -248,3 +248,19 @@ def test_keys_are_not_repr_d_unless_an_error_needs_them():
 
     assert vdom.to_json_data({Key("a"): [1, 2]}) == {"a": [1, 2]}
     assert calls == []
+
+
+# ------------------------------------------------------------ _escape_key's pre-check --
+
+
+def test_escape_key_matches_the_regex_on_every_shape():
+    """The "$" slice test only skips the regex; the answers, traps included, stay the same."""
+    shapes = ["", "v", "$", "$v", "$$v", "$$$v", "$v\n", "$$v\n", "$v\n\n", "$V", "$vv", "a$v", " $v", "$\nv",
+              "$v", "$v ", "$$", "key", "é$v"]
+    rng = random.Random(80)
+    alphabet = "$v\n a"
+    shapes += ["".join(rng.choice(alphabet) for _ in range(rng.randrange(6))) for _ in range(2000)]
+    for key in shapes:
+        expected = "$" + key if re.match(r"^\$+v$", key) else key
+        assert vdom._escape_key(key) == expected, key
+    assert vdom._escape_key("$v\n") == "$$v\n"  # `$` accepts one trailing newline: kept as it was

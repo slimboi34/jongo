@@ -604,7 +604,8 @@ _SENTINEL_KEY = re.compile(r"^\$+v$")
 
 
 def _escape_key(k: str) -> str:
-    return "$" + k if _SENTINEL_KEY.match(k) else k
+    # The slice test first: almost no key starts with "$", and it is far cheaper than the regex.
+    return "$" + k if k[:1] == "$" and _SENTINEL_KEY.match(k) else k
 
 
 def _unescape_key(k: str) -> str:
