@@ -86,6 +86,21 @@ class SubNode(VNode):
     __slots__ = ()
 
 
+class Kids:
+    """An iterable of children that isn't a list or tuple (with a repr that has no address in it,
+    since the two runs of a case build separate objects)."""
+
+    def __init__(self, items):
+        self.items = items
+
+    def __iter__(self):
+        CALLS.append(("iter", len(self.items)))
+        return iter(self.items)
+
+    def __repr__(self):
+        return f"Kids({len(self.items)})"
+
+
 @component
 def GenCard(title="", n=0, children=None):
     CALLS.append(("GenCard", str(title)))
@@ -278,7 +293,7 @@ def gen_children(rng, depth, tag):
     if r < 0.1:
         return tuple(kids)
     if r < 0.13:
-        return rng.choice([None, "abc", Loud("kids"), [[kids]], (k for k in kids)])
+        return rng.choice([None, "abc", Loud("kids"), [[kids]], Kids(kids)])
     return kids
 
 
