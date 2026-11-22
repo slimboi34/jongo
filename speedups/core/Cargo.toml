@@ -1,0 +1,19 @@
+[package]
+name = "jongo-speedups-core"
+description = "The Python-free part of jongo-speedups: HTML, CSS, JSON and multipart rules."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[dependencies]
+memchr.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

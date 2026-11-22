@@ -1,0 +1,45 @@
+# jongo-speedups: the optional Rust accelerator for Jongo (pip install "jongo[fast]").
+# core/ is plain Rust with no Python in it (escaping, attribute and URL rules, CSS, the JSON
+# string writer, the multipart splitter); python/ is the PyO3 extension module that walks
+# Python objects with it. maturin builds python/ (see [tool.maturin] in pyproject.toml).
+[workspace]
+members = ["core", "python"]
+resolver = "3"
+
+[workspace.package]
+# Always jongo's version: jongo uses the extension only when the two are equal, and
+# publish.yml refuses a release where they differ.
+version = "0.7.1"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+rust-version = "1.85"
+repository = "https://github.com/slimboi34/jongo"
+homepage = "https://github.com/slimboi34/jongo"
+publish = false
+
+[workspace.dependencies]
+jongo-speedups-core = { path = "core" }
+memchr = "2.7"
+# abi3-py310: one wheel per platform for CPython 3.10 and later.
+pyo3 = { version = "0.29.3", features = ["abi3-py310"] }
+proptest = { version = "1.5", default-features = false, features = ["std"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+# A panic inside a PyO3 call surfaces as PanicException, a BaseException that would escape
+# the app's `except Exception`; so no unwrap, no expect, no unchecked indexing, no panic!.
+unwrap_used = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+panic = "deny"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+# Unwind, not abort: a panic becomes a Python exception rather than killing the process.
+panic = "unwind"
+# Arithmetic overflow panics (and so raises) instead of wrapping silently.
+overflow-checks = true

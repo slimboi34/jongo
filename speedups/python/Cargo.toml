@@ -1,0 +1,22 @@
+[package]
+name = "jongo-speedups"
+description = "PyO3 bindings: the jongo_speedups extension module."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lib]
+# The library name is the extension module's name: jongo_speedups.
+name = "jongo_speedups"
+crate-type = ["cdylib"]
+
+[dependencies]
+jongo-speedups-core.workspace = true
+pyo3.workspace = true
+
+[lints]
+workspace = true
