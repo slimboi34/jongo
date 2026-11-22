@@ -137,6 +137,23 @@ def _query_argument(query, name: str, hint):
         return coerce(word, hint, name)
 
 
+def _handler_hints(route, handler) -> dict:
+    """A route handler's resolved annotations, worked out once and kept on the route.
+
+    A failure isn't kept: an annotation naming something defined later (a forward reference)
+    resolves on a later request, once that name exists.
+    """
+    cached = route.__dict__.get("_hints")
+    if cached is not None and cached[0] is handler:
+        return cached[1]
+    try:
+        hints = typing.get_type_hints(handler)
+    except Exception:
+        return {}
+    route._hints = (handler, hints)
+    return hints
+
+
 class _LiveWatch(typing.NamedTuple):
     ids: dict = {}  # login_session= and user= for hub.subscribe(); never mutated
     alive: typing.Callable[[], bool] | None = None
@@ -445,22 +462,29 @@ class Jongo:
 
     def call_handler(self, route: Route, request: Request, params: dict):
         handler = route.handler
-        signature = inspect.signature(handler)
-        try:
-            hints = typing.get_type_hints(handler)
-        except Exception:
-            hints = {}
+        # inspect.signature cost about 8 µs of a 20 µs request when it ran every time. The
+        # parameters only change if the handler does, so they are read once per handler.
+        plan = route.__dict__.get("_call_plan")
+        if plan is None or plan[0] is not handler:
+            parameters = inspect.signature(handler).parameters.values()
+            plan = (
+                handler,
+                tuple(p.name for p in parameters if p.kind not in (p.VAR_POSITIONAL, p.VAR_KEYWORD)),
+                any(p.kind is p.VAR_KEYWORD for p in parameters),
+            )
+            route._call_plan = plan
+        _, names, takes_kwargs = plan
+        hints = None
         kwargs = {}
-        takes_kwargs = any(p.kind is p.VAR_KEYWORD for p in signature.parameters.values())
-        for name, param in signature.parameters.items():
-            if param.kind in (param.VAR_POSITIONAL, param.VAR_KEYWORD):
-                continue
+        for name in names:
             if name == "request":
                 kwargs[name] = request
             elif name in params:
                 kwargs[name] = params[name]
             elif name in request.query:
                 raw = request.query[name]
+                if hints is None:
+                    hints = _handler_hints(route, handler)
                 try:
                     kwargs[name] = _query_argument(request.query, name, hints.get(name, typing.Any))
                 except HTTPError as exc:
