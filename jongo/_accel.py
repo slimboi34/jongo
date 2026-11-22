@@ -175,13 +175,13 @@ def _warn_if_unused() -> None:
 
 
 # -- the known-answer self-test ---------------------------------------------------------------
-# About 10 µs, once per process: one call per feature, compared with the Python twin. It catches
+# About 10 microseconds, once per process: one call per feature, compared with the Python twin. It catches
 # a mis-built or mismatched extension before it renders a single page.
 
 _SELFTEST_BODY = (b"preamble\r\n--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1 & \xc3\xa9\r\n"
                   b"--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"x.txt\"\r\n"
                   b"Content-Type: text/plain\r\n\r\nhi\r\n--b--\r\n")
-_SELFTEST_PARTS = [(0, "a", "1 & é"), (1, "f", "x.txt", "text/plain", b"hi")]
+_SELFTEST_PARTS = [(0, "a", "1 & \xe9"), (1, "f", "x.txt", "text/plain", b"hi")]
 
 
 def _selftest(module, features) -> bool:
@@ -196,7 +196,7 @@ def _selftest(module, features) -> bool:
                 if module.render_html(node, vdom.HOOKS) != vdom._render_to_string_py(node):
                     return False
             elif feature == "json":
-                data = {"a": [1, 2.5, None, True, "é \ud800"], "$v": 1, "n": float("inf")}
+                data = {"a": [1, 2.5, None, True, "\xe9\u2028\ud800"], "$v": 1, "n": float("inf")}
                 if module.encode_json(data, "value", True, vdom.HOOKS) != json.dumps(
                         vdom.to_json_data(data, browser=True), separators=(",", ":")):
                     return False

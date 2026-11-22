@@ -6,6 +6,7 @@
 //! keeps global mutable state.
 #![forbid(unsafe_code)]
 
+mod json;
 mod render;
 mod text;
 
@@ -20,6 +21,8 @@ mod jongo_speedups {
     use pyo3::types::PyFrozenSet;
 
     #[pymodule_export]
+    use super::json::{dumps, encode_json};
+    #[pymodule_export]
     use super::render::render_html;
 
     #[pymodule_init]
@@ -27,7 +30,7 @@ mod jongo_speedups {
         let py = m.py();
         m.add("__version__", env!("CARGO_PKG_VERSION"))?;
         m.add("ABI", super::ABI)?;
-        m.add("FEATURES", PyFrozenSet::new(py, ["render"])?)?;
+        m.add("FEATURES", PyFrozenSet::new(py, ["render", "json"])?)?;
         m.add(
             "BUILD_PROFILE",
             if cfg!(debug_assertions) {

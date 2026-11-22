@@ -18,6 +18,7 @@ import json
 import logging
 import math
 import re
+import sys
 import uuid
 
 from . import _accel
@@ -690,8 +691,7 @@ def _to_json(value, where: str, path, browser: bool):
         for k, v in value.items():
             key = _escape_key(str(k))
             if key in out:  # distinct keys must not silently collide as JSON strings
-                raise JongoError(f"{_where_text(where, path)}: dict keys collide as the JSON string {key!r}",
-                                 code="J111")
+                _key_collision(where, path, key)
             out[key] = _to_json(v, where, (path, k), browser)
         return out
     if isinstance(value, (list, tuple, set, frozenset)):
@@ -718,6 +718,26 @@ def _to_json(value, where: str, path, browser: bool):
         return [_to_json(v, where, (path, i), browser) for i, v in enumerate(value)]
     raise JongoError(f"{_where_text(where, path)} ({type(value).__name__}) can't be sent to the browser; convert "
                      "it to dict/list/str", code="J111")
+
+
+def to_json_text(value, where: str = "value", *, browser: bool = False) -> str:
+    """``json.dumps(to_json_data(value, where, browser=browser), separators=(",", ":"))``.
+
+    With jongo-speedups active the conversion and the encoding are one walk in Rust; the text,
+    and any error, are the same either way.
+    """
+    fast = _accel.encode_json
+    if fast is not None:
+        return fast(value, where, browser, HOOKS)
+    return json.dumps(to_json_data(value, where, browser=browser), separators=(",", ":"))
+
+
+def compact_json(data) -> str:
+    """``json.dumps(data, separators=(",", ":"))``, in Rust when jongo-speedups is active."""
+    fast = _accel.dumps
+    if fast is not None:
+        return fast(data, _dumps_fallback)
+    return json.dumps(data, separators=(",", ":"))
 
 
 def serialize(node):
@@ -837,6 +857,23 @@ def _dict_changed(what):
     raise RuntimeError(f"dictionary {what} during iteration")
 
 
+def _key_text(key) -> str:
+    return _escape_key(str(key))
+
+
+def _key_collision(where, path, key):
+    raise JongoError(f"{_where_text(where, path)}: dict keys collide as the JSON string {key!r}", code="J111")
+
+
+def _json_notes(exc, steps):
+    """The notes Python 3.14's json encoder adds to an error as it unwinds (``when serializing
+    dict item 'a'``), for an error the Rust encoder held until the conversion finished.
+    ``steps`` run from the innermost container out."""
+    if sys.version_info >= (3, 14):
+        for kind, key in steps:
+            exc.add_note(f"when serializing {kind} item {key!r}")
+
+
 def _dumps_fallback(value) -> str:
     """Compact JSON for one value the Rust encoder doesn't model (a dict subclass, a non-str
     key, an int subclass...): the standard library's answer, spliced into the output."""
@@ -850,7 +887,8 @@ class _Hooks:
 
     __slots__ = ("VNode", "Component", "AttrDict", "render_component", "component_from_data", "flatten",
                  "render_py", "render_attr", "option_selected", "inner_html", "textarea_text", "raw_text",
-                 "escape_text", "bad_tag", "dict_changed", "to_json_data")
+                 "escape_text", "bad_tag", "dict_changed", "to_json_at", "key_text", "key_collision",
+                 "json_notes", "dumps_fallback")
 
     def __init__(self, **hooks):
         for name, value in hooks.items():
@@ -861,5 +899,6 @@ HOOKS = _Hooks(
     VNode=VNode, Component=Component, AttrDict=AttrDict, render_component=render_component,
     component_from_data=_component_from_data, flatten=flatten, render_py=_render_py, render_attr=_render_attr,
     option_selected=_option_selected, inner_html=_inner_html, textarea_text=_textarea_text, raw_text=_raw_text,
-    escape_text=_escape_text, bad_tag=_bad_tag, dict_changed=_dict_changed, to_json_data=to_json_data,
+    escape_text=_escape_text, bad_tag=_bad_tag, dict_changed=_dict_changed, to_json_at=_to_json,
+    key_text=_key_text, key_collision=_key_collision, json_notes=_json_notes, dumps_fallback=_dumps_fallback,
 )

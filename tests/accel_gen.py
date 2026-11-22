@@ -165,19 +165,19 @@ TAGS = ["div", "span", "p", "a", "ul", "li", "b", "section", "td"]
 SPECIAL_TAGS = ["option", "select", "optgroup", "textarea", "script", "style", "br", "img", "input", "hr", "Option",
                 "SCRIPT", "TextArea"]
 TRAP_TAGS = ["div\n", "DIV", "my-el", "x1", "br\n", "script\n"]
-BAD_TAGS = ["1a", "a b", "", "div\n\n", "dív", "\ud800", "a>b", 5, None, b"div"]
+BAD_TAGS = ["1a", "a b", "", "div\n\n", "d\xedv", "\ud800", "a>b", 5, None, b"div"]
 
 NAMES = ["id", "title", "class", "style", "href", "src", "value", "selected", "checked", "data-x", "aria-label",
          "xlink:href", "formaction", "poster", "Data", "HREF", "name", "for"]
 TRAP_NAMES = ["on:click", "onclick", "ONLOAD", "oN", "ref", "inner_html", "srcdoc", "SRCDOC", "srcdoc\n", "title\n",
-              "href\n", "a b", "\"q", "é", "", "x\ud800", "_x", ":y", "-z", "a\n\n"]
+              "href\n", "a b", "\"q", "\xe9", "", "x\ud800", "_x", ":y", "-z", "a\n\n"]
 URLS = ["/ok?a=1&b=2", "https://x.test/p", "javascript:alert(1)", " JaVa\tScRipt:x", "vbscript:x",
         "data:image/png;base64,AA", "data:text/html,<b>", "data: Image/GIF,x", "data:image/svg+xml,<svg>",
-        "jav\u212aascript:x", "data:imagé/png,", "mailto:x@y", "\x01javascript:x", "java\nscript:x", "data:",
+        "jav\u212aascript:x", "data:imag\xe9/png,", "mailto:x@y", "\x01javascript:x", "java\nscript:x", "data:",
         "data:image/pngx,", ":", "x:\ud800"]
-STRINGS = ["", "plain", "<&>\"'", "\ud800x", "é€", "a\nb", "\ud83d", "\ude00", "</script>", "a</b", "   "]
+STRINGS = ["", "plain", "<&>\"'", "\ud800x", "\xe9\u20ac", "a\nb", "\ud83d", "\ude00", "</script>", "a</b", "   "]
 STYLE_KEYS = ["color", "marginTop", "zIndex", "opacity", "--brand", "--Brand_X", "font_size", "backgroundColor",
-              "colör", "color\n", "WebkitX", "a1B", "lineHeight", "-moz-x", "--a b", "1x", "Z"]
+              "col\xf6r", "color\n", "WebkitX", "a1B", "lineHeight", "-moz-x", "--a b", "1x", "Z"]
 
 
 def _text(rng):
@@ -223,7 +223,7 @@ def gen_class(rng, depth):
         items = [gen_class(rng, depth + 1) for _ in range(rng.randrange(4))]
         return items if rng.random() < 0.7 else tuple(items)
     if r < 0.85:
-        keys = ["on", "off", "", "x<", "é"] + ([5] if rng.random() < 0.1 else [])
+        keys = ["on", "off", "", "x<", "\xe9"] + ([5] if rng.random() < 0.1 else [])
         flags = [True, False, None, 0, 1, "", "y", 0.0, Loud("flag", truth=rng.random() < 0.5)]
         d = {rng.choice(keys): rng.choice(flags) for _ in range(rng.randrange(4))}
         return AttrDict(d) if rng.random() < 0.15 else d
@@ -240,7 +240,7 @@ def gen_style(rng):
     if r < 0.2:
         return rng.choice(["color: red", "", "a;b", "\ud800"])
     if r < 0.9:
-        values = [None, False, True, "red", "red; x", "url(a)", "'q", "é", "a(b", "{", 0, 3, -2, 1.5, 0.0, -0.0,
+        values = [None, False, True, "red", "red; x", "url(a)", "'q", "\xe9", "a(b", "{", 0, 3, -2, 1.5, 0.0, -0.0,
                   float("nan"), float("inf"), Level.HIGH, Loud("blue"), "\ud800", "x\\y", 2 ** 70]
         d = {rng.choice(STYLE_KEYS): rng.choice(values) for _ in range(rng.randrange(5))}
         if rng.random() < 0.02:
@@ -390,3 +390,172 @@ def gen_tree(seed, index):
         except Exception:  # noqa: BLE001 - handlers and refs can't be serialised; keep the live tree
             return root
     return root
+
+
+# ---------------------------------------------------------------------------------- JSON --
+
+import dataclasses
+import datetime
+import decimal
+import struct
+import uuid
+
+
+class SubFloatPlain(float):
+    """A float subclass with nothing overridden: json writes float.__repr__ of its value."""
+
+
+class SubInt(int):
+    def __repr__(self):
+        CALLS.append(("SubInt.repr", int(self)))
+        return "subint"
+
+    def __str__(self):
+        CALLS.append(("SubInt.str", int(self)))
+        return "subint-str"
+
+
+class LoudList(list):
+    def __iter__(self):
+        CALLS.append(("LoudList.iter", len(self)))
+        return super().__iter__()
+
+
+class LoudDict(dict):
+    def items(self):
+        CALLS.append(("LoudDict.items", len(self)))
+        return super().items()
+
+
+class Row:
+    """Has to_dict(), as a model does; the call is recorded."""
+
+    def __init__(self, data, mutate=None):
+        self.data, self.mutate = data, mutate
+
+    def to_dict(self):
+        CALLS.append(("to_dict", len(self.data)))
+        if self.mutate is not None:
+            self.mutate()
+        return self.data
+
+
+class KeyObj:
+    """A dict key whose str() is recorded (and may collide with a str key)."""
+
+    def __init__(self, text):
+        self.text = text
+
+    def __str__(self):
+        CALLS.append(("KeyObj.str", self.text))
+        return self.text
+
+    def __hash__(self):
+        return hash(("KeyObj", self.text))
+
+    def __eq__(self, other):
+        return isinstance(other, KeyObj) and other.text == self.text
+
+    def __repr__(self):
+        CALLS.append(("KeyObj.repr", self.text))
+        return f"KeyObj({self.text!r})"
+
+
+@dataclasses.dataclass
+class Point:
+    x: object
+    y: object = 0
+
+
+JSON_STRINGS = ["", "plain", "a\"b\\c", "\n\r\t\x08\x0c\x01\x1f", "\x7f", "\xe9€", "\U0001f600", "\ud800",
+                "\udfff", "😀", "x\ud83d", "  ", "</script>", "$v", "$$v", "$v\n"]
+JSON_KEYS = ["a", "b", "id", "", "$v", "$$v", "$$$v", "$v\n", "$v\n\n", "v", "\ud800", "\xe9", "1", "None", "True",
+             "1.5", "nan"]
+
+
+def _float(rng):
+    r = rng.random()
+    if r < 0.4:  # any double, from its bits (subnormals, huge and tiny exponents included)
+        return struct.unpack("<d", rng.getrandbits(64).to_bytes(8, "little"))[0]
+    if r < 0.7:
+        return rng.choice([0.0, -0.0, 1.0, -1.5, 0.1, 1e16, 9999999999999998.0, 1e15, 1e-4, 1e-5, 0.0001234,
+                           123456789.125, 5e-324, 1.7976931348623157e308, float("nan"), float("inf"),
+                           float("-inf"), 2.5e-7, 1e22, 1e21])
+    return round(rng.uniform(-1e6, 1e6), rng.randrange(8))
+
+
+def _int(rng):
+    return rng.choice([0, 1, -1, 7, 2 ** 31, 2 ** 63 - 1, -2 ** 63, 2 ** 63, -2 ** 63 - 1, 2 ** 70, -(10 ** 30),
+                       rng.randrange(-10 ** 6, 10 ** 6)])
+
+
+def gen_json_leaf(rng, odd=True):
+    r = rng.random()
+    if r < 0.3:
+        return rng.choice(JSON_STRINGS)
+    if r < 0.45:
+        return _int(rng)
+    if r < 0.65:
+        return _float(rng)
+    if r < 0.75 or not odd:
+        return rng.choice([None, True, False])
+    return rng.choice([
+        lambda: SubStr("sub\x7f"), lambda: SubInt(5), lambda: Level.HIGH, lambda: SubFloatPlain(1.25),
+        lambda: SubFloatPlain(float("inf")), lambda: datetime.date(2026, 11, rng.randrange(1, 29)),
+        lambda: datetime.datetime(2026, 1, 2, 3, 4, 5, 6), lambda: datetime.time(1, 2),
+        lambda: decimal.Decimal(rng.choice(["1.10", "NaN", "-Infinity", "1E+400"])),
+        lambda: uuid.UUID(int=rng.getrandbits(128)), lambda: vdom.State(rng.choice([1, "s", [2]])),
+        lambda: VNode("b", {"title": "t"}, ["x"]), lambda: Point(1, "y"), lambda: rng.choice([print, len]),
+        lambda: b"bytes", lambda: bytearray(b"ba"), lambda: Loud("obj"), lambda: {1, 2}, lambda: frozenset("ab"),
+        lambda: Kids([1, "a"]), lambda: 10 ** 4400,
+    ])()
+
+
+def gen_json_value(rng, depth=0, odd=True):
+    """A value for to_json_data (``odd``: anything) or for json.dumps (plain-ish)."""
+    if depth > 4 or rng.random() < 0.35:
+        return gen_json_leaf(rng, odd)
+    r = rng.random()
+    if r < 0.4:
+        d = {}
+        for _ in range(rng.randrange(6)):
+            if odd and rng.random() < 0.12:
+                key = rng.choice([1, 1.5, None, True, False, 2 ** 70, float("nan"), KeyObj("a"), KeyObj("1"),
+                                  (1, 2), SubStr("a")])
+            else:
+                key = rng.choice(JSON_KEYS)
+            d[key] = gen_json_value(rng, depth + 1, odd)
+        if odd and rng.random() < 0.05:
+            d["zz"] = Row({"m": 1}, mutate=lambda: d.__setitem__(f"k{len(d)}", 1))  # RuntimeError
+        if rng.random() < 0.05:
+            return LoudDict(d) if not odd or rng.random() < 0.5 else vdom.AttrDict(d)
+        return d
+    if r < 0.7:
+        items = [gen_json_value(rng, depth + 1, odd) for _ in range(rng.randrange(6))]
+        if odd and rng.random() < 0.04:
+            items.append(Row({"g": 1}, mutate=lambda: len(items) < 12 and items.append("grown")))
+        pick = rng.random()
+        if pick < 0.15:
+            return tuple(items)
+        if pick < 0.2:
+            return LoudList(items)
+        return items
+    if r < 0.8 and odd:
+        return Row(gen_json_value(rng, depth + 1, odd))
+    if r < 0.85:  # nesting past the Rust walk's depth cap
+        value = gen_json_leaf(rng, odd)
+        for i in range(rng.randrange(60, 90)):
+            value = [value] if i % 2 else {"n": value}
+        return value
+    if r < 0.88 and not odd:  # a cycle: json raises ValueError (to_json_data would recurse)
+        cyclic = [1]
+        cyclic.append(cyclic)
+        return cyclic
+    return gen_json_leaf(rng, odd)
+
+
+def gen_json(seed, index, odd=True):
+    """``(value, where, browser)`` for JSON case ``index`` under ``seed``."""
+    rng = random.Random(f"json:{odd}:{seed}:{index}")
+    value = gen_json_value(rng, 0, odd)
+    return value, rng.choice(["value", "props", "<Card> props", "data"]), rng.random() < 0.5

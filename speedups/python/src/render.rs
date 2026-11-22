@@ -68,6 +68,9 @@ enum Children<'py> {
     Tuple(Bound<'py, PyTuple>),
 }
 
+/// One `(key, value)` pair of a dict.
+pub(crate) type Item<'py> = (Bound<'py, PyAny>, Bound<'py, PyAny>);
+
 /// Iterates a dict as Python's `dict.items()` iterator does, raising (through the hooks)
 /// CPython's RuntimeError where it would, instead of PyO3's panic.
 pub(crate) struct DictItems<'a, 'py> {
@@ -87,24 +90,27 @@ impl<'a, 'py> DictItems<'a, 'py> {
         }
     }
 
-    pub(crate) fn next_item(
-        &mut self,
-        hooks: &Bound<'py, PyAny>,
-    ) -> PyResult<Option<(Bound<'py, PyAny>, Bound<'py, PyAny>)>> {
+    /// The next item, or Err(what changed) where CPython's iterator would raise.
+    pub(crate) fn next_raw(&mut self) -> Result<Option<Item<'py>>, &'static str> {
         // Checked before PyO3's iterator would see it (and panic).
         if self.dict.len() != self.expected {
-            return Err(dict_changed(hooks, "changed size"));
+            return Err("changed size");
         }
         match self.iter.next() {
             None => Ok(None),
             Some(item) => {
                 if self.seen == self.expected {
-                    return Err(dict_changed(hooks, "keys changed"));
+                    return Err("keys changed");
                 }
                 self.seen += 1;
                 Ok(Some(item))
             }
         }
+    }
+
+    /// The next item, raising CPython's RuntimeError (through the hooks) where it would.
+    pub(crate) fn next_item(&mut self, hooks: &Bound<'py, PyAny>) -> PyResult<Option<Item<'py>>> {
+        self.next_raw().map_err(|what| dict_changed(hooks, what))
     }
 }
 

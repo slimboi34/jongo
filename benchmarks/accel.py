@@ -259,18 +259,13 @@ def main(argv=None) -> int:
             return request.form, request.files
         return run
 
-    compact = (",", ":")
     functions = {
         "render rows tree (303 nodes)": lambda: vdom.render_to_string(rows_data),
         "render big tree (1,412 nodes)": lambda: vdom.render_to_string(big_data),
-        "dumps rows tree": lambda: vdom.dumps_compact(rows_data) if hasattr(vdom, "dumps_compact")
-        else json.dumps(rows_data, separators=compact),
-        "dumps big tree": lambda: vdom.dumps_compact(big_data) if hasattr(vdom, "dumps_compact")
-        else json.dumps(big_data, separators=compact),
-        "dumps 100 plain row dicts": lambda: vdom.dumps_compact(plain_rows) if hasattr(vdom, "dumps_compact")
-        else json.dumps(plain_rows, separators=compact),
-        "encode_json 100 row dicts": lambda: vdom.to_json_text(row_dicts) if hasattr(vdom, "to_json_text")
-        else json.dumps(vdom.to_json_data(row_dicts), separators=compact),
+        "dumps rows tree": lambda: vdom.compact_json(rows_data),
+        "dumps big tree": lambda: vdom.compact_json(big_data),
+        "dumps 100 plain row dicts": lambda: vdom.compact_json(plain_rows),
+        "encode_json 100 row dicts": lambda: vdom.to_json_text(row_dicts),
         "multipart 10 fields + 100 KB file": parse(mp_small),
         "multipart 10 fields + 4 MB file": parse(mp_big),
         "multipart 900 fields": parse(mp_many),

@@ -835,9 +835,9 @@ def _header_value(name: str, value) -> str:
 
 
 def json_response(data, status: int = 200, headers=None) -> Response:
-    from .vdom import to_json_data
+    from .vdom import to_json_text
 
-    text = json.dumps(to_json_data(data), separators=(",", ":"))
+    text = to_json_text(data)
     return Response(text, status, headers, content_type="application/json")
 
 

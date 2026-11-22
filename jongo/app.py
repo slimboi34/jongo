@@ -44,7 +44,7 @@ from .ratelimit import parse as _parse_rate
 from .routing import Route, Router
 from .rpc import SERVER_FUNCTIONS, _label, coerce
 from .styles import collect_css
-from .vdom import VNode, render_to_string, serialize
+from .vdom import VNode, compact_json, render_to_string, serialize
 
 log = logging.getLogger("jongo")
 SAFE_METHODS = frozenset(("GET", "HEAD", "OPTIONS"))
@@ -526,12 +526,12 @@ class Jongo:
         # extra pass and an extra tree per request, and reading the data itself is the
         # stronger guarantee anyway.
         data = serialize(tree)
-        encoded = json.dumps(data, separators=(",", ":"))
+        encoded = compact_json(data)
         body_html = render_to_string(data)
         _, build_hash = self.bundle()
         headers = {"Vary": "X-Jongo-Nav", "Cache-Control": "no-store"}
         if request.is_navigation:
-            payload = json.dumps({"title": title, "tree": data, "build": build_hash}, separators=(",", ":"))
+            payload = compact_json({"title": title, "tree": data, "build": build_hash})
             return Response(payload, page.status, {**headers, "X-Jongo-Page": "1"}, content_type="application/json")
         return Response(self.document(request, title, body_html, encoded, page), page.status, headers)
 

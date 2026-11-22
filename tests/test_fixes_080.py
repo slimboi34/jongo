@@ -179,7 +179,7 @@ class _HasToDict:
 
 def _random_value(rng, depth=0):
     leaves = [
-        lambda: rng.choice(["", "a", "$v", "$$v", "é", "\ud800"]),
+        lambda: rng.choice(["", "a", "$v", "$$v", "\xe9", "\ud800"]),
         lambda: rng.randint(-5, 5),
         lambda: rng.choice([0.5, -0.0, float("inf"), float("nan")]),
         lambda: rng.choice([True, False, None]),
@@ -256,7 +256,7 @@ def test_keys_are_not_repr_d_unless_an_error_needs_them():
 def test_escape_key_matches_the_regex_on_every_shape():
     """The "$" slice test only skips the regex; the answers, traps included, stay the same."""
     shapes = ["", "v", "$", "$v", "$$v", "$$$v", "$v\n", "$$v\n", "$v\n\n", "$V", "$vv", "a$v", " $v", "$\nv",
-              "$v", "$v ", "$$", "key", "é$v"]
+              "$v", "$v ", "$$", "key", "\xe9$v"]
     rng = random.Random(80)
     alphabet = "$v\n a"
     shapes += ["".join(rng.choice(alphabet) for _ in range(rng.randrange(6))) for _ in range(2000)]
