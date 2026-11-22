@@ -7,8 +7,8 @@ it on its own; ask for it through Jongo's extra, which pins the matching version
 pip install "jongo[fast]"
 ```
 
-It provides faster versions of three hot paths: rendering a page's tree to HTML, encoding
-JSON responses and the page's hydration data, and parsing multipart forms. Jongo works the
+It provides faster versions of two hot paths: rendering a page's tree to HTML, and encoding
+JSON responses and the page's hydration data. Jongo works the
 same without it: every accelerated function has a pure-Python twin, the two give identical
 results, and Jongo checks the extension against Python at start-up before it uses it.
 

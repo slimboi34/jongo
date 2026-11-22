@@ -1,6 +1,6 @@
 # jongo-speedups: the optional Rust accelerator for Jongo (pip install "jongo[fast]").
 # core/ is plain Rust with no Python in it (escaping, attribute and URL rules, CSS, the JSON
-# string writer, the multipart splitter); python/ is the PyO3 extension module that walks
+# writers); python/ is the PyO3 extension module that walks
 # Python objects with it. maturin builds python/ (see [tool.maturin] in pyproject.toml).
 [workspace]
 members = ["core", "python"]

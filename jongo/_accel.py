@@ -1,8 +1,7 @@
 """Chooses between the optional Rust accelerator and pure Python, once, when jongo is imported.
 
 The accelerator is a separate distribution, ``jongo-speedups`` (``pip install "jongo[fast]"``),
-that provides faster versions of a few hot paths: rendering a tree to HTML, encoding JSON
-and parsing multipart forms. Jongo works the same without it; every accelerated function
+that provides faster versions of two hot paths: rendering a tree to HTML, and encoding JSON. Jongo works the same without it; every accelerated function
 has its Python twin, and the two give identical results.
 
 The extension is used only when all of these hold, checked in this order:
@@ -36,7 +35,6 @@ ABI = 1
 FEATURE_FUNCTIONS = {
     "render": ("render_html",),
     "json": ("dumps", "encode_json"),
-    "multipart": ("parse_multipart",),
 }
 _FUNCTIONS = tuple(name for names in FEATURE_FUNCTIONS.values() for name in names)
 
@@ -44,7 +42,6 @@ _FUNCTIONS = tuple(name for names in FEATURE_FUNCTIONS.values() for name in name
 render_html = None
 dumps = None
 encode_json = None
-parse_multipart = None
 
 _module = None  # jongo_speedups, while it is the active implementation
 _status: dict = {"active": False, "implementation": "python", "reason": "not-selected", "version": None,
@@ -178,12 +175,6 @@ def _warn_if_unused() -> None:
 # About 10 microseconds, once per process: one call per feature, compared with the Python twin. It catches
 # a mis-built or mismatched extension before it renders a single page.
 
-_SELFTEST_BODY = (b"preamble\r\n--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1 & \xc3\xa9\r\n"
-                  b"--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"x.txt\"\r\n"
-                  b"Content-Type: text/plain\r\n\r\nhi\r\n--b--\r\n")
-_SELFTEST_PARTS = [(0, "a", "1 & \xe9"), (1, "f", "x.txt", "text/plain", b"hi")]
-
-
 def _selftest(module, features) -> bool:
     from . import vdom
 
@@ -202,9 +193,6 @@ def _selftest(module, features) -> bool:
                     return False
                 plain = {"k": [1, "x", -0.0, float("nan")]}
                 if module.dumps(plain, vdom._dumps_fallback) != json.dumps(plain, separators=(",", ":")):
-                    return False
-            elif feature == "multipart":
-                if list(module.parse_multipart(_SELFTEST_BODY, b"--b", 16 * 1024)) != _SELFTEST_PARTS:
                     return False
             else:
                 return False  # a feature this jongo doesn't know: the extension is newer than this file

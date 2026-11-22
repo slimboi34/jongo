@@ -1,6 +1,6 @@
 [package]
 name = "jongo-speedups-core"
-description = "The Python-free part of jongo-speedups: HTML, CSS, JSON and multipart rules."
+description = "The Python-free part of jongo-speedups: HTML, CSS and JSON rules."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -157,14 +157,14 @@ def _render_ok(node, hooks):
     _stub(features=frozenset({"teleport"})),                     # a feature this jongo doesn't know
     _stub(features=["render"], render_html=_render_ok),          # FEATURES must be a set
     _stub(features=frozenset({"json"}), encode_json=lambda *a: "{}", dumps=lambda *a: "{}"),
-    _stub(features=frozenset({"multipart"}), parse_multipart=lambda *a: []),
+    _stub(features=frozenset({"multipart"}), parse_multipart=lambda *a: []),  # not a feature this jongo uses
 ], ids=["wrong-html", "raises", "missing-function", "unknown-feature", "not-a-set", "wrong-json",
-        "wrong-multipart"])
+        "unknown-multipart"])
 def test_a_failed_self_test_keeps_python(reselect, module):
     _install(reselect, module)
     status = _accel.select()
     assert status["reason"] == "selftest-failed" and not status["active"] and _accel.unused()
-    assert _accel.render_html is None and _accel.encode_json is None and _accel.parse_multipart is None
+    assert _accel.render_html is None and _accel.encode_json is None and _accel.dumps is None
 
 
 def test_active_with_no_features(reselect):
@@ -184,10 +184,6 @@ def _good_dumps(data, fallback):
     return json.dumps(data, separators=(",", ":"))
 
 
-def _good_multipart(body, delimiter, limit):
-    return list(_accel._SELFTEST_PARTS)
-
-
 def test_active_features_are_bound_and_used(reselect):
     calls = []
 
@@ -196,12 +192,12 @@ def test_active_features_are_bound_and_used(reselect):
         assert hooks is vdom.HOOKS
         return vdom._render_to_string_py(node)
 
-    _install(reselect, _stub(features=frozenset({"render", "json", "multipart"}), render_html=render,
-                             encode_json=_good_json, dumps=_good_dumps, parse_multipart=_good_multipart))
+    _install(reselect, _stub(features=frozenset({"render", "json"}), render_html=render,
+                             encode_json=_good_json, dumps=_good_dumps))
     status = _accel.select()
-    assert status["active"] and status["features"] == {"render", "json", "multipart"}
+    assert status["active"] and status["features"] == {"render", "json"}
     assert _accel.render_html is render and _accel.dumps is _good_dumps
-    assert _accel.encode_json is _good_json and _accel.parse_multipart is _good_multipart
+    assert _accel.encode_json is _good_json
     calls.clear()
     assert vdom.render_to_string(vdom.VNode("p", {}, ["hi"])) == "<p>hi</p>" and len(calls) == 1
     with _accel.override("python"):
