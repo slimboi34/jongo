@@ -351,6 +351,16 @@ Jongo:
   Put a reverse proxy in front of any non-loopback bind.
 - **The agent CLI keeps descriptor 1 on stderr until the process exits**, so an `atexit` handler
   can no longer print a second, forged envelope after the real one.
+- **A plain `print()` from a tool is redacted on every transport.** Round 1 wrapped stderr, but
+  stdio and the CLI had already pointed `sys.stdout` at the unwrapped stream (and HTTP's stdout
+  was never wrapped), so `print(secret)` went out as written. `sys.stdout`, `sys.stderr`,
+  `sys.__stdout__` and `sys.__stderr__` all scrub from the first tool call.
+- **The output cap measures the bytes each transport sends:** the text as a JSON string plus the
+  structured copy, UTF-8 on stdio, ASCII-escaped over HTTP (a 1 MiB cap let 6 MB of emoji
+  through), the compact envelope in the CLI.
+- **Coded errors:** a prompt's strict-mode refusal reaches the client as `J459` (it was "Server
+  error"), and a JSON-RPC error from an untrusted resource carries `"untrusted": true` in
+  `error.data`.
 
 ### Known limits
 

@@ -514,6 +514,17 @@ class McpServer:
         if found is None or call.principal.missing(found[0].scopes):
             raise _RpcError(*unknown)
         resource, raw = found
+        if not resource.untrusted:
+            return self._read_app(resource, uri, raw, call, unknown)
+        try:
+            return self._read_app(resource, uri, raw, call, unknown)
+        except _RpcError as exc:  # its error can quote what came from outside: marked like its result
+            data = exc.data if exc.data is not None else (
+                {"code": exc.code, "hint": hint_for(exc.code), "explain": f"jongo explain {exc.code}"} if exc.code else {})
+            exc.data = {**data, "untrusted": True}
+            raise
+
+    def _read_app(self, resource, uri, raw, call: _Call, unknown) -> dict:
         request = self._request(call.request, principal=call.principal)
         try:
             contents = resource.read(uri, raw, request)
@@ -548,10 +559,22 @@ class McpServer:
         if prompt is None or call.principal.missing(prompt.scopes):
             raise _RpcError(_INVALID_PARAMS, f"no prompt named {name!r}", "J421")
         arguments = params.get("arguments") or {}
+        from .guard import GuardError
+
         try:
             return prompt.get(arguments)
+        except GuardError as exc:  # a refusal (strict mode, a helper) keeps its code and words
+            error = failure(self.app, exc, False)
+            raise _RpcError(_INTERNAL, error["message"], error["code"]) from None
         except JongoError as exc:
+            if getattr(exc, "guard", None) is not None:
+                error = failure(self.app, exc, False)
+                raise _RpcError(_INTERNAL, error["message"], error["code"]) from None
             raise _RpcError(_INVALID_PARAMS if exc.code == "J422" else _INTERNAL, str(exc), exc.code) from None
+        except Exception as exc:  # the prompt's own bug: coded, and only as much text as the mode allows
+            detail = self.app._status_open() if self.detail is None else self.detail
+            error = failure(self.app, exc, detail)
+            raise _RpcError(_INTERNAL, error["message"], error["code"]) from None
 
     # -- JSON-RPC --------------------------------------------------------------------------
 

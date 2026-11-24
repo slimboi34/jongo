@@ -1,13 +1,15 @@
 """Redacted stderr for tool servers (review round 1, D2).
 
 A tool server's results, errors and notifications already pass through the redactor. What tool
-code writes to stderr itself (``print(..., file=sys.stderr)``, a library's warning, a logging
+code writes itself (``print()``, ``print(..., file=sys.stderr)``, a library's warning, a logging
 call) went out as written: a secret in it reached the harness's log. :func:`install` (called
 once, by the first tool call of a tool server) closes that:
 
-* ``sys.stderr`` becomes a :class:`RedactingStream`: each complete line is scrubbed (registered
-  secrets, credential patterns, invisible characters) before it is written; ANSI colour codes
-  are kept.
+* ``sys.stderr`` and ``sys.stdout`` (and ``sys.__stderr__``/``sys.__stdout__``) become
+  :class:`RedactingStream` objects: each complete line is scrubbed (registered secrets,
+  credential patterns, invisible characters) before it is written; ANSI colour codes are kept.
+  On stdio and in the CLI, where ``sys.stdout`` already points at stderr, it points at the
+  scrubbing stderr; the protocol and the CLI envelope use descriptors of their own.
 * every logging record is scrubbed when it is made: its message (formatted then), its traceback
   and stack text, and its string ``extra`` fields.
 
@@ -115,8 +117,19 @@ def install() -> None:
     with _LOCK:
         if _INSTALLED["done"]:
             return
+        original = sys.stderr
         if not isinstance(sys.stderr, RedactingStream) and sys.stderr is not None:
             sys.stderr = RedactingStream(sys.stderr)
+        # print() goes to sys.stdout: on stdio and in the CLI that is (a name for) stderr, set before
+        # this ran; over HTTP it is the real stdout. Either way it is scrubbed from now on.
+        if sys.stdout is original and original is not None:
+            sys.stdout = sys.stderr
+        elif sys.stdout is not None and not isinstance(sys.stdout, RedactingStream):
+            sys.stdout = RedactingStream(sys.stdout)
+        for name, current in (("__stderr__", sys.stderr), ("__stdout__", sys.stdout)):
+            raw = getattr(sys, name, None)
+            if raw is not None and not isinstance(raw, RedactingStream):
+                setattr(sys, name, current if getattr(current, "wrapped", None) is raw else RedactingStream(raw))
         previous = logging.getLogRecordFactory()
         if not getattr(previous, "_jongo_redacting", False):
             logging.setLogRecordFactory(_redacting_factory(previous))

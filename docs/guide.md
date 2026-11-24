@@ -1632,7 +1632,8 @@ message, log line and audit record, in any of its forms: upper- or lower-cased, 
 percent-encoded (in part or whole), JSON-escaped, base64 at any alignment (a Basic header),
 interleaved with invisible characters. On a tool server what tool code writes to stderr itself
 (`print(..., file=sys.stderr)`, a library's warning, any logging call) is redacted line by line
-too; a C extension or a child process writing to descriptor 2 directly is not. A secret split
+too, and so is a plain `print()` on every transport (stdio and the CLI point it at stderr, HTTP
+at stdout); a C extension or a child process writing to descriptor 1 or 2 directly is not. A secret split
 across two separate messages isn't recognised. `.reveal()` gives the value or `J453` (missing,
 shorter than `min_length`, or a placeholder such as `changeme`). The name, never the value, is
 in the manifest, so `mcp install` and `doctor` know about it. A required secret that is
@@ -1658,9 +1659,12 @@ the server answers `J457`. If every slot stays held by timed-out bodies for `stu
 exits with status 7 and one line on stderr, so the harness starts a fresh one.
 
 A result over the cap is `J456` ("page it or narrow the query"), or, with
-`on_overflow="truncate"`, a cut string or list marked `truncated`. The cap measures the result
-as it is sent: stripped and redacted first, then as UTF-8 JSON with the 2-space indent of the
-text an agent reads. Error messages are capped at 2,000 characters. A stdio line is capped at
+`on_overflow="truncate"`, a cut string or list marked `truncated`. The cap measures the bytes
+the result takes on the wire, for the transport it goes out on, after it is stripped and
+redacted: over MCP its text (JSON with a 2-space indent) as a JSON string plus the structured
+copy, in UTF-8 on stdio and ASCII with `\u` escapes over HTTP (a CJK character takes 6 bytes
+there, an emoji 12); in the CLI the envelope's compact UTF-8 value. Error messages are capped
+at 2,000 characters. A stdio line is capped at
 4 MiB (`J458`). These limits apply to every `@app.tool`, in web apps too.
 
 ### Untrusted results

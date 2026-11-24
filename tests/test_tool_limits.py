@@ -132,7 +132,9 @@ def test_output_over_the_cap_is_an_error_not_a_cut(app):
     assert error["code"] == "J456" and "1000 bytes" in error["message"] and "page it" in error["hint"]
     cli = run_cli(app, ["huge"])
     assert (cli.exit_code, cli.json["error"]["code"]) == (1, "J456")
-    assert len(call(app, "huge", {"n": 900})["structuredContent"]["result"]) == 900
+    # Round 2 (J3): the cap counts the bytes sent, the text and the structured copy: about half for the value.
+    assert len(call(app, "huge", {"n": 450})["structuredContent"]["result"]) == 450
+    assert call(app, "huge", {"n": 520})["isError"] is True
     assert len(call(app, "roomy")["structuredContent"]["result"]) == 5000
 
 

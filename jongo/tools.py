@@ -851,7 +851,8 @@ def _run_tool(app, tool: Tool, arguments: dict, *, request, principal: Principal
             _UNTRUSTED.reset(token)
         ctx.flush()
         value = _out(value)  # D2: invisible characters stripped and secrets redacted, then measured as sent
-        value, truncated, size = _cap_output(tool, value, tool_max_output(app, tool))
+        transport = "cli" if surface == "cli" else ("http" if getattr(ctx, "transport", None) == "http" else "stdio")
+        value, truncated, size = _cap_output(tool, value, tool_max_output(app, tool), transport)
         schema = tool.value_schema()
         if schema is not None:
             problems = conforms(value, schema)
@@ -1100,25 +1101,44 @@ def _await_until(awaitable, deadline, name):
                 loop.close()
 
 
-def _measure(value, limit: int) -> int:
-    """Bytes of ``value`` as it is sent (UTF-8 JSON with ``indent=2``, the text an agent reads),
-    stopping (with limit + 1) as soon as it passes ``limit``."""
+def _measure(value, limit: int, transport: str = "stdio") -> int:
+    """Bytes ``value`` takes on the wire, stopping (with limit + 1) as soon as it passes ``limit``.
+
+    ``transport`` is how it is sent. Over MCP (``"stdio"``, ``"http"``) a result is its text (JSON
+    with ``indent=2``) as a JSON string, plus the structured copy, encoded as that transport
+    encodes the message: UTF-8 on stdio, ASCII with ``\\u`` escapes over HTTP (a CJK character
+    is 6 bytes there, an emoji 12). In the CLI (``"cli"``) it is the compact UTF-8 envelope value.
+    """
     if isinstance(value, str) and len(value) > limit:
         return limit + 1
+    ascii_only = transport == "http"
     total = 0
-    encoder = json.JSONEncoder(ensure_ascii=False, indent=2, default=str, check_circular=False)
-    for chunk in encoder.iterencode(value):
+    if transport != "cli":
+        text = json.JSONEncoder(ensure_ascii=False, indent=2, default=str, check_circular=False)
+        for chunk in text.iterencode(value):
+            escaped = json.dumps(chunk, ensure_ascii=ascii_only)   # the text, as a JSON string on the wire
+            total += (len(escaped) if escaped.isascii() else len(escaped.encode("utf-8"))) - 2
+            if total > limit:
+                return limit + 1
+        total += 2 if isinstance(value, dict) else 2 + len('{"result":}')
+    copy = json.JSONEncoder(ensure_ascii=ascii_only, separators=(",", ":"), default=str, check_circular=False)
+    for chunk in copy.iterencode(value):
         total += len(chunk) if chunk.isascii() else len(chunk.encode("utf-8"))
         if total > limit:
             return limit + 1
     return total
 
 
-def _cap_output(tool, value, limit: int | None):
-    """``(value, truncated, size)``: the value within ``limit`` bytes, cut when the tool allows it, else J456."""
+def _cap_output(tool, value, limit: int | None, transport: str = "stdio"):
+    """``(value, truncated, size)``: the value within ``limit`` bytes as sent (see :func:`_measure`),
+    cut when the tool allows it, else J456."""
     if not limit:
         return value, False, 0
-    size = _measure(value, limit)
+
+    def measure(item, cap):  # the transport is fixed for this call
+        return _measure(item, cap, transport)
+
+    size = measure(value, limit)
     if size <= limit:
         return value, False, size
     if tool.on_overflow == "truncate":
@@ -1126,22 +1146,22 @@ def _cap_output(tool, value, limit: int | None):
             low, high = 0, min(len(value), limit)
             while low < high:  # the longest prefix that fits, cut on a character boundary
                 mid = (low + high + 1) // 2
-                if _measure(value[:mid], limit) <= limit:
+                if measure(value[:mid], limit) <= limit:
                     low = mid
                 else:
                     high = mid - 1
             cut = value[:low]
-            return cut, True, _measure(cut, limit)
+            return cut, True, measure(cut, limit)
         if isinstance(value, list):
             low, high = 0, len(value)
             while low < high:
                 mid = (low + high + 1) // 2
-                if _measure(value[:mid], limit) <= limit:
+                if measure(value[:mid], limit) <= limit:
                     low = mid
                 else:
                     high = mid - 1
             cut = value[:low]
-            return cut, True, _measure(cut, limit)
+            return cut, True, measure(cut, limit)
     raise JongoError(f"{tool.name}() returned more than {limit} bytes; nothing was sent", code="J456",
                      hint="page it or narrow the query (or set max_output= / on_overflow=\"truncate\" on @app.tool)")
 

@@ -153,3 +153,12 @@ pre-authentication header deadline is 5 s. The built-in server is not meant to f
 alone: put a reverse proxy in front of any non-loopback bind. The agent CLI no longer points
 descriptor 1 back at the original stdout when a command ends, so an `atexit` handler can't write
 a second, forged envelope after the real one.
+
+**Review round 2:** the tripwire refuses `ATTACH` of an expression and guards `_sqlite3`; every
+Unicode default-ignorable character is invisible (and masked when it splits a secret); a
+cross-origin redirect keeps only Accept, Accept-Language, Content-Type and User-Agent; trimmed dot
+segments are refused; Root streams can't seek or truncate past `max_bytes`; `argv[0]` is the path
+found and the group dies with the program; wrapped base64, HTML references and double
+percent-encoding are redacted; more lint evasions are caught; `print()` from a tool is redacted
+on every transport; the output cap measures the bytes each transport sends; a prompt's refusal
+keeps its code and an untrusted resource's errors are marked.
