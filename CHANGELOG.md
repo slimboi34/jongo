@@ -172,6 +172,12 @@ WebCortex. See guide §26 and `examples/patterns/18_tool_server.py`.
   current directory (never site-packages, `J474`), the key stays in memory, the header is
   single-quoted.
 - The manifest and agents-md named a file inside site-packages; they now name the module.
+- A server whose stderr is a pipe nobody reads stopped answering: `jongo dev` logs every
+  request, and once the pipe was full each logging request blocked. Jongo's log handler on
+  stderr now hands records to a writer thread through a bounded queue (dropped and counted,
+  never blocking, when the stream isn't read; flushed for up to a second at exit), and lines a
+  stranger can cause (warnings, errors, 4xx) are rate-limited per kind: a burst of 20, then
+  one a second, with a count of the lines suppressed.
 
 ### Known limits
 
