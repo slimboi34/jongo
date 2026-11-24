@@ -799,15 +799,39 @@ class Response:
         return f"<Response {self.status}>"
 
 
-def _encoded_chunks(body):
+class _encoded_chunks:  # noqa: N801 - it was a generator function; the name stays
     """A streaming body's chunks as bytes; closing this closes the body too (the WSGI server
-    closes what it was given when the client goes, and the body's cleanup must run then)."""
-    iterator = iter(body)
-    try:
-        for chunk in iterator:
-            yield chunk.encode("utf-8") if isinstance(chunk, str) else chunk
-    finally:
-        close = getattr(iterator, "close", None)
+    closes what it was given when the client goes, and the body's cleanup must run then).
+
+    A class rather than a generator so that closing it before the first chunk still closes
+    the body (a generator that never started skips its ``finally``)."""
+
+    def __init__(self, body):
+        self._body = body
+        self._iterator = None
+        self._closed = False
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self._closed:
+            raise StopIteration
+        if self._iterator is None:
+            self._iterator = iter(self._body)
+        try:
+            chunk = next(self._iterator)
+        except BaseException:
+            self.close()
+            raise
+        return chunk.encode("utf-8") if isinstance(chunk, str) else chunk
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        target = self._iterator if self._iterator is not None else self._body
+        close = getattr(target, "close", None)
         if close is not None:
             close()
 

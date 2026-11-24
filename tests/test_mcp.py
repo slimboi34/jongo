@@ -513,22 +513,32 @@ def cli(tmp_path, *args, stdin=None):
 def talk(tmp_path, messages, *args):
     done = cli(tmp_path, "mcp", *args, stdin="".join(json.dumps(m) + "\n" for m in messages))
     assert done.returncode == 0, done.stderr
-    return [json.loads(line) for line in done.stdout.splitlines()], done.stderr
+    # Since 0.9.0 tool calls run on a worker pool, so replies come in the order they finish
+    # (JSON-RPC matches them by id).
+    return sorted((json.loads(line) for line in done.stdout.splitlines()), key=lambda r: r.get("id") or 0), \
+        done.stderr
 
 
 def test_jongo_mcp_is_a_working_stdio_server(tmp_path):
     (tmp_path / "app.py").write_text(APP)
     assert cli(tmp_path, "migrate").returncode == 0
+    hello = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+             "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}}
     replies, stderr = talk(tmp_path, [
-        {"jsonrpc": "2.0", "id": 1, "method": "initialize",
-         "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}},
+        hello,
         {"jsonrpc": "2.0", "method": "notifications/initialized"},
         {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
         {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "add_note", "arguments": {"text": "a"}}},
+    ])
+    # Since 0.9.0 pipelined tool calls run concurrently, so the page is read in a second session,
+    # once the note is written (the database is a file).
+    later, _ = talk(tmp_path, [
+        hello,
         {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "jongo_get", "arguments": {"path": "/"}}},
         {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "add_note", "arguments": {"text": 1}}},
         {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "mine"}},
     ])
+    replies += later[1:]
     assert [r["id"] for r in replies] == [1, 2, 3, 4, 5, 6], "stdout holds protocol messages and nothing else"
     assert "booting the app" in stderr and "adding a" in stderr
     assert replies[0]["result"]["serverInfo"]["title"] == "Stdio notes"

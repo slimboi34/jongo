@@ -453,7 +453,7 @@ def cmd_mcp(args):
         if args.list:
             out.write(json.dumps({"server": f"jongo-{app.name}", "tools": server.tools()}, indent=2) + "\n")
             return
-        serve_stdio(server, sys.stdin, out)
+        serve_stdio(server, sys.stdin.buffer, out.buffer)
     finally:
         sys.stdout = out
 

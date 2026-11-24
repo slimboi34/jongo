@@ -635,12 +635,29 @@ class McpServer:
         return self.call(name, arguments, call.request, _call=call)
 
     def _cancel(self, params: dict, call: _Call) -> None:
-        """``notifications/cancelled``: flag the call, so its tool can stop and no reply is sent."""
+        """``notifications/cancelled``: flag the call, so its tool can stop and no reply is sent.
+
+        The table of calls in flight is this process's own, keyed by the caller and the request
+        id. Behind several server processes the notification may reach another one; then only
+        a closed stream cancels.
+        """
         request_id = params.get("requestId")
         with self._inflight_lock:
             event = self._inflight.get((call.principal.name, _id_key(request_id)))
         if event is not None:
             event.set()
+
+    def _register(self, principal: Principal, request_id) -> threading.Event:
+        event = threading.Event()
+        with self._inflight_lock:
+            self._inflight[(principal.name, _id_key(request_id))] = event
+        return event
+
+    def _unregister(self, principal: Principal, request_id, event: threading.Event) -> None:
+        with self._inflight_lock:
+            key = (principal.name, _id_key(request_id))
+            if self._inflight.get(key) is event:
+                del self._inflight[key]
 
     def _page(self, key: str, items: list[dict], params: dict, field: str) -> dict:
         """One page of a list, with ``nextCursor`` when there is more (a cursor carries a fingerprint)."""
@@ -703,6 +720,9 @@ class McpServer:
                                                                  "(batches aren't supported)", "J422"), 400, headers)
         lowered = {k.lower(): v for k, v in request.headers.items()}
         call = _Call(transport="http", principal=self.principal, request=request, headers=lowered)
+        streamed = self._maybe_stream(message, call, headers)
+        if streamed is not None:
+            return streamed
         response = self._handle(message, call)
         if response is None:
             return Response(b"", 202, headers, content_type=None)
@@ -710,6 +730,110 @@ class McpServer:
         if call.era == "modern" and "error" in response:
             status = _MODERN_STATUS.get(response["error"]["code"], 200)
         return json_response(response, status, headers)
+
+
+    def _maybe_stream(self, message, call: _Call, headers: dict):
+        """An event-stream response for a tools/call that asked for progress or log messages, else None.
+
+        Only when the client accepts ``text/event-stream``, and at most :data:`MAX_STREAMS` at
+        once per process (beyond that the call gets a plain JSON reply, without progress). The
+        tool runs on a worker thread; the response streams its notifications and then the
+        result. A client that disconnects closes the stream, and that cancels the call.
+        """
+        from .http import Response, json_response
+
+        if not isinstance(message, dict) or message.get("method") != "tools/call" or "id" not in message:
+            return None
+        params = message.get("params")
+        meta = params.get("_meta") if isinstance(params, dict) and isinstance(params.get("_meta"), dict) else {}
+        wants = meta.get("progressToken") is not None or (PV_META in meta and meta.get(LOG_META) is not None)
+        if not wants or "text/event-stream" not in (call.headers or {}).get("accept", ""):
+            return None
+        try:
+            self._settle_era("tools/call", params, call)
+        except _RpcError as exc:  # refused before anything streams: a plain error with its status
+            status = _MODERN_STATUS.get(exc.number, 200) if call.era == "modern" else 200
+            return json_response(_error(message.get("id"), exc.number, exc.message, exc.code, exc.data), status,
+                                 headers)
+        if not _STREAM_SLOTS.acquire(blocking=False):
+            return None
+        return Response(_SseBody(self, message, call), 200, {**headers, "X-Accel-Buffering": "no"},
+                        content_type="text/event-stream")
+
+
+#: The most calls streaming progress at once, per process.
+MAX_STREAMS = 32
+_STREAM_SLOTS = threading.BoundedSemaphore(MAX_STREAMS)
+#: Seconds between ``: ping`` comments on a quiet stream, so a dead connection is noticed.
+PING_SECONDS = 5.0
+
+
+class _SseBody:
+    """The body of a streamed tools/call: notifications as they come, then the response.
+
+    Closing it (the WSGI server does, when the client goes) cancels the call and frees its slot.
+    """
+
+    def __init__(self, server: McpServer, message: dict, call: _Call):
+        import queue
+
+        from .tools import worker_scope
+
+        self._queue = queue.SimpleQueue()
+        self._empty = queue.Empty
+        self._call = call
+        self._closed = False
+        self._done = False
+        call.emit = self._queue.put
+        cancel = server._register(call.principal, message["id"])
+        call.cancel = cancel
+        context = contextvars.copy_context()  # log lines from the tool keep the request id
+
+        def work():
+            reply = None
+            try:
+                with worker_scope():
+                    reply = context.run(server._handle, message, call)
+            except Exception:
+                reply = _error(message.get("id"), _INTERNAL, "Server error")
+            finally:
+                server._unregister(call.principal, message["id"], cancel)
+                self._queue.put(("done", reply))
+
+        threading.Thread(target=work, daemon=True, name="jongo-mcp-stream").start()
+
+    def __iter__(self):
+        return self
+
+    def __next__(self) -> bytes:
+        if self._done or self._closed:
+            self.close()
+            raise StopIteration
+        while True:
+            try:
+                item = self._queue.get(timeout=PING_SECONDS)
+            except self._empty:
+                return b": ping\n\n"
+            if isinstance(item, tuple):
+                self._done = True
+                reply = item[1]
+                if reply is None or self._call.cancel.is_set():
+                    self.close()
+                    raise StopIteration
+                return _frame(reply)
+            if not self._call.cancel.is_set():
+                return _frame(item)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._call.cancel.set()  # the client went away, or the stream ended: a running tool can stop
+        _STREAM_SLOTS.release()
+
+
+def _frame(message: dict) -> bytes:
+    return ("event: message\ndata: " + json.dumps(message, separators=(",", ":"), default=str) + "\n\n").encode()
 
 
 def _id_key(request_id):
@@ -925,65 +1049,141 @@ def _read_resource(server, uri: str) -> str:
 
 # ---------------------------------------------------------------------------------- stdio --
 
+#: Methods a stdio server runs on its worker pool, so the reader keeps reading (and a
+#: ``notifications/cancelled`` can arrive) while they run.
+_POOLED = ("tools/call", "resources/read", "prompts/get")
 
-def _stdio_reply(server: McpServer, line: str) -> dict | None:
-    """The reply to one line of stdio input. Nothing a client sends may end the read loop."""
+
+def _parse_line(line):
+    """``(message, None)`` for a line of stdio input, or ``(None, error reply)``."""
+    if isinstance(line, (bytes, bytearray)):
+        try:
+            line = bytes(line).decode("utf-8")
+        except UnicodeDecodeError:
+            return None, _error(None, _PARSE_ERROR, "the line isn't UTF-8", "J422")
+    line = line.strip()
+    if not line:
+        return None, None
     try:
         message = json.loads(line)
     except (ValueError, RecursionError):  # RecursionError: nested deeper than json's C decoder goes
-        return _error(None, _PARSE_ERROR, "the line isn't valid JSON (or is nested too deeply)", "J422")
+        return None, _error(None, _PARSE_ERROR, "the line isn't valid JSON (or is nested too deeply)", "J422")
     if isinstance(message, list):
-        return _error(None, _INVALID_REQUEST, "send one JSON-RPC message per line (batches aren't supported)",
-                      "J422")
+        return None, _error(None, _INVALID_REQUEST, "send one JSON-RPC message per line (batches aren't supported)",
+                            "J422")
+    return message, None
+
+
+def _handle_on(server: McpServer, message, channel) -> dict | None:
+    """``server.handle(message)`` with ``channel`` as the stdio connection. Never raises."""
+    token = _CHANNEL.set(channel)
     try:
         return server.handle(message)
     except Exception as exc:  # handle() answers errors itself; this is the last line of defence
         id_ = message.get("id") if isinstance(message, dict) else None
         return _error(id_, _INTERNAL, f"{type(exc).__name__} while handling the message")
+    finally:
+        _CHANNEL.reset(token)
 
 
-def serve_stdio(server: McpServer, stdin=None, stdout=None) -> None:
+def _stdio_reply(server: McpServer, line) -> dict | None:
+    """The reply to one line of stdio input, handled inline. Nothing a client sends may end the read loop."""
+    message, error = _parse_line(line)
+    if message is None:
+        return error
+    return _handle_on(server, message, lambda: _Call(transport="stdio", principal=server.principal))
+
+
+def serve_stdio(server: McpServer, stdin=None, stdout=None, *, workers: int = 4) -> None:
     """Speak MCP over stdin/stdout until the input closes: one JSON message per line.
 
-    This is what ``jongo mcp`` runs. Anything the app prints goes to stderr, because
-    stdout carries only protocol messages.
+    This is what ``jongo mcp`` and ``jongo mcp serve`` run. stdin and stdout are read and
+    written as UTF-8 bytes with ``\\n`` line ends on every platform. Anything the app prints goes
+    to stderr, because stdout carries only protocol messages.
+
+    Tool calls, resource reads and prompt gets run on a pool of ``workers`` threads, so the
+    reader keeps reading: a ``notifications/cancelled`` reaches a running tool (which stops
+    where it checks ``ctx.cancelled``) and no response is sent for that request. Writes go
+    out one whole line at a time. ``workers=0`` answers everything in order, inline.
 
     Parameters:
         server: the :class:`McpServer` to serve.
-        stdin, stdout: text streams (default: the process's own).
+        stdin, stdout: binary or text streams (default: the process's own, as bytes).
+        workers: the size of the worker pool.
 
     Example::
 
         serve_stdio(McpServer(app, tools="all", detail=True))
     """
-    stdin = stdin if stdin is not None else sys.stdin
-    out = stdout if stdout is not None else sys.stdout
+    import concurrent.futures
+    import io
+
+    from .tools import worker_scope
+
+    reader = stdin if stdin is not None else sys.stdin.buffer
+    out = stdout if stdout is not None else sys.stdout.buffer
+    text_out = isinstance(out, io.TextIOBase)
     redirect = stdout is None
     if redirect:
         sys.stdout = sys.stderr  # a stray print() in app code must not corrupt the protocol
-    level = {"value": None}
+    lock = threading.Lock()
+    gone = threading.Event()          # the reader of our stdout went away
+    level = {"value": None}           # logging/setLevel, for this connection
 
-    def channel():
-        call = _Call(transport="stdio", principal=server.principal)
-        call.log_level = level["value"]
-        call.set_level = lambda value: level.__setitem__("value", value)
-        return call
-
-    token = _CHANNEL.set(channel)
-    try:
-        for line in stdin:
-            line = line.strip()
-            if not line:
-                continue
-            response = _stdio_reply(server, line)
-            if response is not None:
-                try:
-                    text = json.dumps(response, separators=(",", ":"), default=str)
-                except Exception as exc:  # e.g. a result (or an echoed id) nested too deeply to encode
-                    text = json.dumps(_error(None, _INTERNAL, f"the reply couldn't be encoded: {type(exc).__name__}"))
-                out.write(text + "\n")
+    def write(message: dict) -> None:
+        try:
+            text = json.dumps(message, separators=(",", ":"), default=str, ensure_ascii=False)
+        except Exception as exc:  # e.g. a result (or an echoed id) nested too deeply to encode
+            text = json.dumps(_error(None, _INTERNAL, f"the reply couldn't be encoded: {type(exc).__name__}"))
+        line = text + "\n"
+        with lock:
+            if gone.is_set():
+                return
+            try:
+                out.write(line if text_out else line.encode("utf-8"))
                 out.flush()
+            except (OSError, ValueError):  # a closed pipe: BrokenPipeError, or EINVAL on Windows
+                gone.set()
+
+    def channel_for(cancel=None):
+        def channel():
+            call = _Call(transport="stdio", principal=server.principal, emit=write, cancel=cancel)
+            call.log_level = level["value"]
+            call.set_level = lambda value: level.__setitem__("value", value)
+            return call
+        return channel
+
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers, thread_name_prefix="jongo-mcp") \
+        if workers else None
+
+    def run(message, cancel, context):
+        try:
+            with worker_scope():
+                reply = context.run(_handle_on, server, message, channel_for(cancel))
+        finally:
+            server._unregister(server.principal, message["id"], cancel)
+        if reply is not None and not cancel.is_set():  # a cancelled request gets no response
+            write(reply)
+
+    try:
+        for raw in reader:
+            message, error = _parse_line(raw)
+            if message is None:
+                if error is not None:
+                    write(error)
+                continue
+            if pool is not None and isinstance(message, dict) and message.get("method") in _POOLED \
+                    and "id" in message:
+                cancel = server._register(server.principal, message["id"])
+                pool.submit(run, message, cancel, contextvars.copy_context())
+                continue
+            reply = _handle_on(server, message, channel_for())
+            if reply is not None:
+                write(reply)
+            if gone.is_set():
+                break
     finally:
-        _CHANNEL.reset(token)
+        if pool is not None:
+            pool.shutdown(wait=True)
         if redirect:
-            sys.stdout = out
+            sys.stdout = sys.__stdout__ if out is getattr(sys.__stdout__, "buffer", None) else sys.stdout
