@@ -225,3 +225,33 @@ def test_monitor_redact_leaves_ordinary_text_alone():
 
     for text in ("the token expired", "Basic auth is off", "keyboard=us", "a b c"):
         assert redact(text, 500) == text
+
+
+# ------------------------------------------------------------------------------ S0.4 logging --
+
+
+def test_a_failing_tool_is_logged_on_stderr_redacted(tmp_path):
+    app = '''
+from jongo import Jongo
+app = Jongo(__name__, title="t")
+
+@app.tool(read_only=True)
+def boom() -> dict:
+    """Fails."""
+    raise RuntimeError("kaboom token=sk-live-SHOULD-NOT-SHOW-123456")
+'''
+    lines, stderr = _stdio_lines(tmp_path, app, [_init(), _call(1, "boom")])
+    reply = json.loads(lines[-1])
+    assert reply["result"]["isError"] is True
+    assert "boom" in stderr and "kaboom" in stderr and "J407" in stderr
+    assert "SHOULD-NOT-SHOW" not in stderr and "SHOULD-NOT-SHOW" not in b"".join(lines).decode()
+
+
+def test_failure_logs_through_the_tools_logger(leaky_app, caplog):
+    from jongo.mcp import McpServer
+
+    caplog.set_level("ERROR", logger="jongo.tools")
+    result = McpServer(leaky_app, tools=None, detail=False).call("leak", {})
+    assert result["isError"] is True
+    records = [r for r in caplog.records if r.name == "jongo.tools"]
+    assert records and "leak" in records[0].getMessage() and TOKEN not in records[0].getMessage()

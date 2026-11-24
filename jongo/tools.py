@@ -486,11 +486,14 @@ def detail_for(app, detail: bool | None) -> bool:
     return app._status_open() if detail is None else bool(detail)
 
 
-def failure(app, exc: BaseException, detail: bool, *, surface: str = "mcp") -> dict:
+def failure(app, exc: BaseException, detail: bool, *, surface: str = "mcp", tool: str | None = None) -> dict:
     """The error dict for an exception: what a browser would be told, plus the code and hint.
 
     In production an exception from the app's own code says only "Server error" and its code;
-    in dev the message, file, line and (redacted) traceback are added.
+    in dev the message, file, line and (redacted) traceback are added. Either way an
+    unexpected exception is logged at ERROR on the ``jongo.tools`` logger (stderr), redacted,
+    with the tool's name, the code and the traceback: the operator can act on it even when
+    the caller was told only "Server error".
     """
     from .monitor import redact
 
@@ -533,7 +536,23 @@ def failure(app, exc: BaseException, detail: bool, *, surface: str = "mcp") -> d
                                      code=code, hint=hint)
         except Exception:
             pass
+        if surface != "cli":  # the CLI's envelope already carries it (and --debug shows the traceback)
+            _log_failure(exc, code, tool, surface)
     return error
+
+
+def _log_failure(exc: BaseException, code: str, tool: str | None, surface: str) -> None:
+    """One ERROR line for a tool that raised, on stderr: never a secret (it is redacted), never silent."""
+    from . import log as jlog
+    from .monitor import redact
+
+    try:
+        trace = redact("".join(traceback.format_exception(exc))[-4000:], 4000)
+        text = redact(f"{type(exc).__name__}: {exc}", 2000)
+        jlog.get_logger("tools").error("tool %s failed [%s] on %s: %s\n%s", tool or "?", code, surface, text,
+                                       trace.rstrip(), extra=jlog.fields(code=code, tool=tool, surface=surface))
+    except Exception:  # logging must never turn one failure into two
+        pass
 
 
 def _shown_arguments(function, bound) -> dict:
@@ -638,7 +657,7 @@ def run_tool(app, tool: Tool, arguments: dict, *, request, principal: Principal,
                 raise JongoError(message, code="J425", hint=hint_for("J425") if detail else None)
         return Outcome(True, value)
     except Exception as exc:  # noqa: BLE001 - every failure becomes data
-        return Outcome(False, error=failure(app, exc, detail, surface=surface))
+        return Outcome(False, error=failure(app, exc, detail, surface=surface, tool=tool.name))
 
 
 # ------------------------------------------------------------------------------- resources --

@@ -1225,8 +1225,10 @@ def serve_stdio(server: McpServer, stdin=None, stdout=None, *, workers: int = 4)
     import concurrent.futures
     import io
 
+    from . import log as jlog
     from .tools import worker_scope
 
+    jlog.configure()  # a failing tool is logged on stderr (unless the app configured logging itself)
     claimed = _claim_stdio() if stdin is None and stdout is None else None
     if claimed is not None:
         reader, out = claimed[0], claimed[1]
