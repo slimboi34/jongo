@@ -1125,6 +1125,27 @@ code is never reused. `jongo explain CODE` has the explanation and an example fo
 | `J430` | Return value can't be serialised | Return dicts, lists, str, int, float, bool or None (Model rows: .to_dict()); annotate the return type to match. |
 | `J431` | Call cancelled | Nothing to fix; call it again if it was cancelled by mistake. A long tool should check ctx.cancelled as it goes. |
 | `J432` | Protocol version or request headers refused | Use an MCP client that speaks 2026-07-28 or 2025-11-25 and earlier; don't rewrite MCP headers in a proxy. |
+| `J440` | Capability not declared | Declare the capability at module level (app.upstream(...), app.files(...), app.program(...), app.secret(...)) and use it through the returned helper. |
+| `J441` | Origin not declared | Declare the API with app.upstream("name", "https://api.example.com"), and call it through the returned upstream (upstream.get("/path/{id}", id=...)). |
+| `J442` | Address refused | For a service on this machine or the local network, declare it with allow_private=True (and allow_http=True for plain http); metadata addresses are never allowed. |
+| `J443` | Redirect refused | Call the final URL directly, or declare app.upstream(..., redirects=1) (and the redirect's origin, if it is another one). |
+| `J444` | Upstream response too large | Ask the API for less (a page, a filter), or raise max_response_bytes= on app.upstream() if the size is expected. |
+| `J445` | Upstream unreachable or timed out | Check the service is up and its certificate valid (ca_file= for a private CA); retry later, or raise timeout= on app.upstream(). |
+| `J446` | Upstream answered an error status | Read the status: fix the request (4xx), the credentials (401/403), or retry after the time given (429/5xx). |
+| `J447` | File name refused | Pass a plain relative name such as "notes/today.md"; list the root to see what is there. |
+| `J448` | Link or special file refused | Use the real file's name; declare the root with symlinks=True to follow links that stay inside it. |
+| `J449` | File too large | Read less, or declare app.files(..., max_bytes=...) with the size you expect. |
+| `J450` | File root is read-only | Declare the root with app.files("name", path, write=True) if the tool is meant to write there. |
+| `J451` | Program refused | Declare it: git = app.program("git"); then git.run("log", "-n", "5"). Put user values after "--" (guard.after_options) so they can't be read as options. |
+| `J452` | Program timed out or wrote too much | Narrow what the program does, or raise timeout= / max_output= on .run(). |
+| `J453` | Secret missing or unusable | Set NAME (or NAME_FILE) in the environment the server runs in; for Claude Desktop, use mcp serve --env-file with a file only you can read. |
+| `J454` | Secret file permissions | chmod 600 the file (and keep it out of the repository). |
+| `J455` | Tool timed out | Make the tool faster or paginate it, or give it timeout= on @app.tool; long work should check ctx.remaining() or ctx.cancelled. |
+| `J456` | Tool output too large | Page it or narrow the query; or set max_output= on @app.tool, or on_overflow="truncate" to send a cut result marked truncated. |
+| `J457` | Too many calls at once | Retry shortly; raise tool_max_concurrent= on the app if the machine can take more. |
+| `J458` | Input too large | Send less: page the input, or pass a reference (a name, an id) instead of the content. |
+| `J459` | Strict mode tripwire | Do it through the guard helper (upstream, files, program), or declare the capability it needs. |
+| `J460` | File not found | Check the name (list the root to see what is there); create the root, or declare it with create=True. |
 
 **Configuration, CLI and deployment**
 

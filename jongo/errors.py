@@ -580,6 +580,111 @@ CATALOGUE: dict[str, dict] = {
         "An MCP request named a protocol revision this server doesn't serve (JSON-RPC -32022, with the supported list), or its MCP-Protocol-Version, Mcp-Method or Mcp-Name header disagrees with the body (-32020), or a 2026-07-28 request used a method that revision removed (initialize, ping).",
         "Use an MCP client that speaks 2026-07-28 or 2025-11-25 and earlier; don't rewrite MCP headers in a proxy.",
     ),
+    "J440": _e(
+        'Capability not declared',
+        'A tool server declares what its tools may reach (app.upstream, app.files, app.program, app.secret); the guard helpers refuse anything else, and strict mode watches the rest during a call. This is the generic form: a declaration made inside a tool call (declarations belong at module level), a header the tool built with a forbidden character, or another policy refusal.',
+        'Declare the capability at module level (app.upstream(...), app.files(...), app.program(...), app.secret(...)) and use it through the returned helper.',
+    ),
+    "J441": _e(
+        'Origin not declared',
+        "A tool asked the guard's HTTP client for a URL whose scheme, host or port no app.upstream() declares, or the URL itself is refused: user info (https://a@b/), a backslash, a control character or space, an empty host, a host ending in a dot, a scheme other than http/https, or http where only https is declared.",
+        'Declare the API with app.upstream("name", "https://api.example.com"), and call it through the returned upstream (upstream.get("/path/{id}", id=...)).',
+    ),
+    "J442": _e(
+        'Address refused',
+        'The host is (or resolves to) an address a tool may not reach: loopback, private, link-local, CGNAT, multicast, reserved, or a cloud metadata address (169.254.169.254 and the like, never allowed). Every DNS answer is checked, and one bad answer refuses the lookup, so a name that rebinds between public and private is refused. IPv4 written in decimal, octal or hex shorthand is refused outright.',
+        'For a service on this machine or the local network, declare it with allow_private=True (and allow_http=True for plain http); metadata addresses are never allowed.',
+    ),
+    "J443": _e(
+        'Redirect refused',
+        "The upstream answered with a redirect. Redirects aren't followed unless the upstream is declared with redirects=N; when they are, each hop must stay within declared origins, an https-to-http hop is refused, and credentials are dropped when the scheme, host or port changes.",
+        "Call the final URL directly, or declare app.upstream(..., redirects=1) (and the redirect's origin, if it is another one).",
+    ),
+    "J444": _e(
+        'Upstream response too large',
+        "The response (or its gzip/deflate-inflated body) passed the upstream's max_response_bytes (default 1 MiB). It is cut off while reading, so a huge or compressed-bomb response can't exhaust memory.",
+        'Ask the API for less (a page, a filter), or raise max_response_bytes= on app.upstream() if the size is expected.',
+    ),
+    "J445": _e(
+        'Upstream unreachable or timed out',
+        "The guard's HTTP client couldn't connect (DNS failure, connection refused, TLS verification failed) or the exchange passed its time budget: the upstream's timeout, cut to what is left of the tool's own timeout. A server that trickles bytes is cut at the deadline too.",
+        'Check the service is up and its certificate valid (ca_file= for a private CA); retry later, or raise timeout= on app.upstream().',
+    ),
+    "J446": _e(
+        'Upstream answered an error status',
+        'The upstream answered with a status outside 2xx. The status is in the error (upstream_status) and decides the exit status: 401/403 -> 4, 404 -> 3, 429 -> 6 (with retry_after), 400/422 -> 2, 5xx and others -> 1. upstream.get(..., check=False) returns the response instead.',
+        'Read the status: fix the request (4xx), the credentials (401/403), or retry after the time given (429/5xx).',
+    ),
+    "J447": _e(
+        'File name refused',
+        "A tool asked a file root for a name the guard refuses: '..', an absolute path, '~', a backslash or ':' (drives, UNC paths, NTFS streams), a control character, an empty component, a reserved Windows device name (CON, NUL, COM1...), a component ending in a dot or space, or a name over 255 bytes. Names are relative to the root and percent-encoding is not decoded.",
+        'Pass a plain relative name such as "notes/today.md"; list the root to see what is there.',
+    ),
+    "J448": _e(
+        'Link or special file refused',
+        "The name leads through a symbolic link, or to something that isn't a regular file (a directory, FIFO, socket or device), or onto another device mounted inside the root. Each component is opened with O_NOFOLLOW relative to the one before, so a link swapped in mid-call can't redirect it.",
+        "Use the real file's name; declare the root with symlinks=True to follow links that stay inside it.",
+    ),
+    "J449": _e(
+        'File too large',
+        "The file is larger than the root's max_bytes (default 1 MiB), or grew past it while being read, or the data to write is.",
+        'Read less, or declare app.files(..., max_bytes=...) with the size you expect.',
+    ),
+    "J450": _e(
+        'File root is read-only',
+        'A tool tried to write to a root declared without write=True. Roots are read-only unless declared otherwise.',
+        'Declare the root with app.files("name", path, write=True) if the tool is meant to write there.',
+    ),
+    "J451": _e(
+        'Program refused',
+        "A tool tried to run a program that isn't declared (app.program), passed a command as one string (there is no shell), named a declared program by another path, passed an argument with NUL, or the declared program isn't installed.",
+        "Declare it: git = app.program(\"git\"); then git.run(\"log\", \"-n\", \"5\"). Put user values after \"--\" (guard.after_options) so they can't be read as options.",
+    ),
+    "J452": _e(
+        'Program timed out or wrote too much',
+        "A declared program ran past its timeout (cut to what is left of the tool's own) or wrote more than max_output bytes; its whole process group was killed.",
+        'Narrow what the program does, or raise timeout= / max_output= on .run().',
+    ),
+    "J453": _e(
+        'Secret missing or unusable',
+        'A secret declared with app.secret("NAME") is not set (neither NAME nor the file named by NAME_FILE), is shorter than its min_length (default 8), or holds a placeholder such as changeme or <your token>. Its value is never shown.',
+        'Set NAME (or NAME_FILE) in the environment the server runs in; for Claude Desktop, use mcp serve --env-file with a file only you can read.',
+    ),
+    "J454": _e(
+        'Secret file permissions',
+        'The env file given to mcp serve --env-file (or another secret store) can be read by other users: group or other permission bits are set on POSIX.',
+        'chmod 600 the file (and keep it out of the repository).',
+    ),
+    "J455": _e(
+        'Tool timed out',
+        "The tool ran past its timeout (the server default is 60 s, or timeout= on @app.tool). The caller is answered at once; the guard helpers the tool was using stop at the same deadline. A Python thread can't be killed, so a tool that ignores the deadline keeps its worker until it returns, and too many of those make the server answer J457.",
+        'Make the tool faster or paginate it, or give it timeout= on @app.tool; long work should check ctx.remaining() or ctx.cancelled.',
+    ),
+    "J456": _e(
+        'Tool output too large',
+        "The encoded result passed the tool's max_output (server default 1 MiB). Nothing was sent: an agent's context is not the place for megabytes.",
+        'Page it or narrow the query; or set max_output= on @app.tool, or on_overflow="truncate" to send a cut result marked truncated.',
+    ),
+    "J457": _e(
+        'Too many calls at once',
+        "The server is already running its maximum of concurrent tool calls (tool_max_concurrent, default 8), counting calls that timed out but haven't returned yet. Retryable.",
+        'Retry shortly; raise tool_max_concurrent= on the app if the machine can take more.',
+    ),
+    "J458": _e(
+        'Input too large',
+        'A message or argument object passed its cap: a stdio line over 4 MiB, an HTTP body over 16 MiB, or a request body for an upstream over max_request_bytes.',
+        'Send less: page the input, or pass a reference (a name, an id) instead of the content.',
+    ),
+    "J459": _e(
+        'Strict mode tripwire',
+        "In strict mode an audit hook watches each tool call, and it refused something the declarations don't allow: a connection to an undeclared host or address, a program that isn't declared, or a file write outside the write roots. It is a tripwire, not a sandbox: ctypes, a C extension or a child process can step around it, and threads started inside a tool aren't watched unless started with the call's context.",
+        'Do it through the guard helper (upstream, files, program), or declare the capability it needs.',
+    ),
+    "J460": _e(
+        'File not found',
+        "The name is valid but nothing is there (or a directory on the way is missing), or the root itself doesn't exist.",
+        'Check the name (list the root to see what is there); create the root, or declare it with create=True.',
+    ),
     # -- J5xx configuration, CLI and deployment -----------------------------------------------
     "J501": _e(
         "Secret key not set (or too weak) for production",

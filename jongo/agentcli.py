@@ -57,7 +57,17 @@ _BY_CODE = {
     "J518": 7, "J300": 7, "J301": 7, "J302": 7, "J303": 7,
     "J503": 8, "J504": 8, "J509": 8, "J505": 8,
     "J431": 130,
+    # capability refusals (contract 10.4): declared-or-not is a permission matter
+    "J440": 4, "J441": 4, "J442": 4, "J443": 4, "J447": 4, "J448": 4, "J450": 4, "J451": 4, "J459": 4,
+    "J445": 7, "J455": 7,                 # unreachable, timed out
+    "J444": 1, "J449": 1, "J456": 1,      # over a cap
+    "J457": 6,                            # too many calls at once: retry
+    "J458": 2,                            # input too large
+    "J453": 8, "J454": 8,                 # the server's own setup: a secret
+    "J460": 3,                            # file not found
 }
+#: J446 (the upstream answered an error status): the exit status follows the upstream's status.
+_UPSTREAM_EXIT = {401: 4, 403: 4, 404: 3, 429: 6, 400: 2, 422: 2}
 
 BUILTINS = ("list", "describe", "schema", "manifest", "call", "agents-md", "help", "version")
 MARK_START = "<!-- jongo:agent-surfaces:start -->"
@@ -86,6 +96,10 @@ CONVENTIONS = {
 def exit_status(error: dict) -> int:
     """The exit status for an error dict: by its Jongo code, else by its HTTP status, else 1."""
     code = error.get("code")
+    if code == "J446":
+        return _UPSTREAM_EXIT.get(error.get("upstream_status"), 1)
+    if code == "J452":  # a program: timed out (unavailable) or wrote too much (failed)
+        return 7 if error.get("reason") == "timeout" else 1
     if code in _BY_CODE:
         return _BY_CODE[code]
     status = error.get("status")
@@ -601,7 +615,9 @@ def _run_remote(source: _Source, command: Command, arguments: dict, *, dry_run: 
         return False, _envelope_error(exc.error)
     if dry_run and isinstance(value, dict) and value.get("dry_run"):
         return True, value.get("arguments", arguments)
-    return True, value
+    from .guard import clean
+
+    return True, clean(value)  # another server's text: invisible characters out, known secrets scrubbed
 
 
 def _mcp_error(exc, command: Command | None = None) -> dict:

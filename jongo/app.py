@@ -24,7 +24,7 @@ from pathlib import Path
 from . import live as live_module
 from . import vdom
 from . import log as jlog
-from .errors import CompileError, HTTPError, NotFound, app_location, classify, hint_for
+from .errors import CompileError, HTTPError, JongoError, NotFound, app_location, classify, hint_for
 from .http import (
     CSRF_COOKIE,
     IN_PROCESS_HOST,
@@ -254,6 +254,13 @@ class Jongo:
         self.resources: dict = {}
         self.prompts: dict = {}
         self.cli_entry = None
+        #: What the app's tools may reach (see :meth:`capabilities`): a jongo.guard.Policy, made on first use.
+        self._policy = None
+        self._capabilities_declared = False
+        #: ``app.upstream()`` / ``app.files()`` / ``app.program()`` declarations by name.
+        self.upstreams: dict = {}
+        self.file_roots: dict = {}
+        self.programs: dict = {}
         self._bundle: tuple[str, str] | None = None
         self._bundle_lock = threading.Lock()
         self.monitor = Monitor()
@@ -1061,6 +1068,149 @@ class Jongo:
             return define_prompt(self, f, name=name, title=title, description=description, scopes=scopes)
 
         return decorator(fn) if fn is not None else decorator
+
+    # -- capabilities: what tools may reach ------------------------------------------------------------
+
+    #: Strict mode by default: False on an ordinary app (its tools are not watched); True on a ToolServer.
+    default_strict = False
+
+    @property
+    def policy(self):
+        """The :class:`jongo.guard.Policy` built from this app's declarations."""
+        if self._policy is None:
+            from .guard import Policy
+
+            self._policy = Policy(enforce="strict" if self.default_strict else "helpers")
+        return self._policy
+
+    def _declaring(self, what: str) -> None:
+        from .tools import in_tool_call
+
+        if in_tool_call():
+            raise JongoError(f"app.{what}() is a declaration: call it at module level, not inside a tool call",
+                             code="J440", hint="declare upstreams, files, programs and secrets once, when the module "
+                                               "loads, and use the returned helper inside the tool")
+
+    def capabilities(self, *, strict: bool | None = None) -> None:
+        """Say how the app's tools are held to their declarations.
+
+        ``strict=True`` installs the tripwire when a surface starts (an audit hook that refuses,
+        during a tool call, connections, programs and file writes nothing declares; a tripwire,
+        not a sandbox). ``strict=False`` relies on the guard helpers alone. The default is
+        strict on a :class:`jongo.ToolServer` and not on an ordinary app. Call it once (J423).
+
+        Example::
+
+            app.capabilities(strict=True)
+        """
+        self._declaring("capabilities")
+        if self._capabilities_declared:
+            raise JongoError("app.capabilities() was called twice", code="J423",
+                             hint="say it once, next to the other declarations")
+        self._capabilities_declared = True
+        if strict is not None:
+            self.policy.enforce = "strict" if strict else "helpers"
+
+    def secret(self, name: str, *, required: bool = True, min_length: int = 8):
+        """A secret the tools need, read from the environment variable ``name`` (or the file named
+        by ``NAME_FILE``). Returns a :class:`jongo.guard.Secret`: ``.reveal()`` gives the value;
+        it never prints, and its value is scrubbed from every result, error, log and audit
+        record (``[secret:NAME]``). The name (never the value) is listed in the manifest, so
+        ``mcp install`` and ``doctor`` know about it. A missing required secret is ``J453``.
+
+        Example::
+
+            token = app.secret("ACME_API_TOKEN")
+        """
+        from .guard import GuardError, Secret, to_error
+
+        self._declaring("secret")
+        try:
+            secret = Secret(name, required=required, min_length=min_length)
+        except GuardError as exc:
+            raise to_error(exc) from None
+        self.policy.secrets[name] = secret
+        return secret
+
+    def upstream(self, name: str, base_url: str, *, bearer=None, headers: dict | None = None, basic=None,
+                 timeout: float = 30.0, max_response_bytes: int = 1_048_576, max_request_bytes: int = 1_048_576,
+                 redirects: int = 0, allow_private: bool = False, allow_http: bool = False,
+                 ca_file: str | None = None):
+        """Declare an HTTP API the tools call, and get the client for it (a :class:`jongo.guard.Upstream`).
+
+        Its origin becomes the only one the guard lets the tools reach (plus any other
+        ``app.upstream``). Credentials are injected by name (``bearer=app.secret("X")``,
+        ``headers={"X-Api-Key": secret}``, ``basic=(user, secret)``) and sent only to this
+        origin. ``upstream.get("/issues/{id}", id=7)`` encodes each path variable as one
+        segment. Not followed unless ``redirects=N``; private and loopback addresses need
+        ``allow_private=True``, plain http ``allow_http=True`` (``jongo check`` lists both).
+
+        Example::
+
+            acme = app.upstream("acme", "https://api.acme.com/v1", bearer=app.secret("ACME_API_TOKEN"))
+            acme.get("/issues/{id}", id=7).json()
+        """
+        from .guard import GuardError, Upstream, to_error
+
+        self._declaring("upstream")
+        if name in self.upstreams:
+            raise JongoError(f"two upstreams are called {name!r}", code="J423")
+        try:
+            client = Upstream(self.policy, name, base_url, bearer=bearer, headers=headers, basic=basic,
+                              timeout=timeout, max_response_bytes=max_response_bytes,
+                              max_request_bytes=max_request_bytes, redirects=redirects, allow_private=allow_private,
+                              allow_http=allow_http, ca_file=ca_file)
+        except GuardError as exc:
+            raise to_error(exc) from None
+        self.upstreams[name] = client
+        return client
+
+    def files(self, name: str, path, *, write: bool = False, max_bytes: int = 1_048_576, symlinks: bool = False,
+              create: bool = False):
+        """Declare a directory the tools may use, and get it (a :class:`jongo.guard.Root`).
+
+        Read-only unless ``write=True``. Names are relative (``data.read_text("notes/a.md")``);
+        ``..``, absolute paths, links (unless ``symlinks=True``) and special files are refused.
+
+        Example::
+
+            data = app.files("data", "~/acme-data")
+            data.read_text("notes/today.md")
+        """
+        from .guard import GuardError, Root, to_error
+
+        self._declaring("files")
+        if name in self.file_roots:
+            raise JongoError(f"two file roots are called {name!r}", code="J423")
+        try:
+            root = Root(name, path, write=write, max_bytes=max_bytes, symlinks=symlinks, create=create)
+        except GuardError as exc:
+            raise to_error(exc) from None
+        self.file_roots[name] = root
+        self.policy.roots[name] = root
+        return root
+
+    def program(self, name: str, path: str | None = None):
+        """Declare a program the tools may run, and get it (a :class:`jongo.guard.Program`).
+
+        It is found once (``shutil.which``, or the absolute ``path``) and pinned to that path.
+        ``.run(*args)`` takes a list (never a shell), with a timeout, capped output and a
+        rebuilt environment.
+
+        Example::
+
+            git = app.program("git")
+            git.run("log", "-n", "5").stdout
+        """
+        from .guard import GuardError, Program, to_error
+
+        self._declaring("program")
+        try:
+            program = Program(self.policy, name, path)
+        except GuardError as exc:
+            raise to_error(exc) from None
+        self.programs[name] = program
+        return program
 
     def cli(self, name: str | None = None, *, tools=None, version: str | None = None):
         """The app's agent CLI: every tool marked with ``@app.tool`` as a command.

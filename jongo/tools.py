@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import contextvars
 import inspect
 import json
 import re
@@ -50,6 +51,24 @@ class Cancelled(JongoError):
     """Raised by :meth:`ToolContext.check_cancelled` once the caller has cancelled the call."""
 
     code = "J431"
+
+
+#: Set while a tool, resource or prompt function runs (step 7 of :func:`run_tool`).
+_IN_CALL: contextvars.ContextVar = contextvars.ContextVar("jongo_in_tool_call", default=None)
+
+
+def in_tool_call() -> bool:
+    """Whether a tool (resource, prompt) function is running in this context right now."""
+    return _IN_CALL.get() is not None
+
+
+@contextlib.contextmanager
+def _calling(name: str):
+    token = _IN_CALL.set(name)
+    try:
+        yield
+    finally:
+        _IN_CALL.reset(token)
 
 
 # ------------------------------------------------------------------------------ principal --
@@ -229,8 +248,18 @@ class ToolContext:
 
 
 def _clean(text: str) -> str:
-    """Remove control characters (keeping newlines and tabs) from text that goes to an agent."""
-    return _CONTROL.sub("", text)
+    """Remove control characters (keeping newlines and tabs) and invisible characters (the Unicode
+    tag block, bidi controls, zero-width characters) from declared text that goes to an agent."""
+    from .guard import strip_invisible
+
+    return strip_invisible(_CONTROL.sub("", text))
+
+
+def _out(value):
+    """What leaves a tool, resource or prompt: secrets scrubbed, invisible characters removed."""
+    from .guard import clean
+
+    return clean(value)
 
 
 def _where(fn) -> tuple[str | None, int | None]:
@@ -495,19 +524,27 @@ def failure(app, exc: BaseException, detail: bool, *, surface: str = "mcp", tool
     with the tool's name, the code and the traceback: the operator can act on it even when
     the caller was told only "Server error".
     """
+    from .guard import GuardError, error_fields
     from .monitor import redact
 
+    guard = exc if isinstance(exc, GuardError) else getattr(exc, "guard", None)
+    if isinstance(guard, GuardError):
+        # A capability refusal: the framework's own words (already scrubbed), shown in full even
+        # in production, with what it is about and whether a retry can help.
+        error = error_fields(guard)
+        error["explain"] = f"jongo explain {error['code']}"
+        _log_refusal(error, tool, surface)
+        return error
     code, hint = classify(exc)
     expected = isinstance(exc, HTTPError) or type(exc).__name__ == "ValidationError" or code in (
-        "J425", "J430", "J431", "J423", "J424")
+        "J425", "J430", "J431", "J423", "J424", "J455", "J456", "J457", "J458", "J459")
     if code == "J000":
         code, hint = "J407", hint_for("J407")
     error: dict[str, Any] = {"code": code, "type": type(exc).__name__}
     if expected or detail:
         message = getattr(exc, "message", None)
         error["message"] = message if isinstance(message, str) else str(exc)
-        if not expected:
-            error["message"] = redact(error["message"], 2000)
+        error["message"] = redact(error["message"], 2000) if not expected else _out(error["message"])
         if hint:
             # Argument hints are written for browser code; an agent reads the tool's inputSchema instead.
             error["hint"] = hint.replace(" (convert it in the browser before the call)", " (see the tool's input "
@@ -539,6 +576,18 @@ def failure(app, exc: BaseException, detail: bool, *, surface: str = "mcp", tool
         if surface != "cli":  # the CLI's envelope already carries it (and --debug shows the traceback)
             _log_failure(exc, code, tool, surface)
     return error
+
+
+def _log_refusal(error: dict, tool: str | None, surface: str) -> None:
+    """One WARNING line for a capability refusal, so the operator sees what a tool tried."""
+    from . import log as jlog
+
+    try:
+        jlog.get_logger("tools").warning("tool %s refused [%s] on %s: %s", tool or "?", error["code"], surface,
+                                         error["message"], extra=jlog.fields(code=error["code"], tool=tool,
+                                                                             capability=error.get("capability")))
+    except Exception:
+        pass
 
 
 def _log_failure(exc: BaseException, code: str, tool: str | None, surface: str) -> None:
@@ -630,7 +679,8 @@ def run_tool(app, tool: Tool, arguments: dict, *, request, principal: Principal,
         bound = function.bind(request, [], arguments, ctx)
         if dry_run:
             return Outcome(True, _shown_arguments(function, bound), dry_run=True)
-        result = function.call(bound)
+        with _calling(tool.name):
+            result = function.call(bound)
         ctx.flush()
         if isinstance(result, Response):
             location = result.headers.get("Location")
@@ -642,6 +692,7 @@ def run_tool(app, tool: Tool, arguments: dict, *, request, principal: Principal,
         except JongoError as exc:
             raise JongoError(f"{tool.name}() returned something that isn't JSON: {exc}", code="J430",
                              hint=hint_for("J430")) from None
+        value = _out(value)  # every text leaving a tool: secrets scrubbed, invisible characters removed
         schema = tool.value_schema()
         if schema is not None:
             problems = conforms(value, schema)
@@ -737,13 +788,14 @@ class Resource:
         params = inspect.signature(self.fn).parameters
         if "request" in params and "request" not in kwargs:
             kwargs["request"] = request
-        result = self.fn(**kwargs)
-        if inspect.isawaitable(result):
-            from .rpc import _run_sync
+        with _calling(self.name):
+            result = self.fn(**kwargs)
+            if inspect.isawaitable(result):
+                from .rpc import _run_sync
 
-            result = _run_sync(result)
+                result = _run_sync(result)
         if isinstance(result, str):
-            return [{"uri": uri, "mimeType": self.mime_type or "text/plain", "text": result}]
+            return [{"uri": uri, "mimeType": self.mime_type or "text/plain", "text": _out(result)}]
         if isinstance(result, (bytes, bytearray)):
             return [{"uri": uri, "mimeType": self.mime_type or "application/octet-stream",
                      "blob": base64.b64encode(bytes(result)).decode("ascii")}]
@@ -752,7 +804,7 @@ class Resource:
         except JongoError as exc:
             raise JongoError(f"resource {self.uri} returned something that isn't JSON: {exc}", code="J430") from None
         return [{"uri": uri, "mimeType": self.mime_type or "application/json",
-                 "text": json.dumps(data, ensure_ascii=False, indent=2)}]
+                 "text": json.dumps(_out(data), ensure_ascii=False, indent=2)}]
 
 
 def _template_overlap(a: str, b: str) -> bool:
@@ -923,7 +975,8 @@ class Prompt:
             raise JongoError(f"prompt {self.name!r} needs the argument(s) {', '.join(missing)}", code="J422")
         if not all(isinstance(v, str) for v in arguments.values()):
             raise JongoError(f"prompt arguments are text; {self.name!r} was sent another type", code="J422")
-        result = self.fn(**arguments)
+        with _calling(self.name):
+            result = self.fn(**arguments)
         if isinstance(result, str):
             messages = [{"role": "user", "content": result}]
         elif isinstance(result, list):
@@ -936,7 +989,7 @@ class Prompt:
                     and isinstance(message.get("content"), str)):
                 raise JongoError(f"prompt {self.name!r} returned a message that isn't "
                                  "{\"role\": \"user\" | \"assistant\", \"content\": str}", code="J428")
-            out.append({"role": message["role"], "content": {"type": "text", "text": message["content"]}})
+            out.append({"role": message["role"], "content": {"type": "text", "text": _out(message["content"])}})
         result_out: dict[str, Any] = {"messages": out}
         if self.description:
             result_out["description"] = self.description
