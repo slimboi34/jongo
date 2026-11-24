@@ -29,10 +29,14 @@ PINNED = ["uvx", "--from", "acme-tools==1.2.0", "acme", "mcp", "serve"]
 EXT = {"json": "json", "toml": "toml", "yaml": "yaml", "text": "txt"}
 #: (client, transport) pairs each emitter supports; the golden-file test runs every one.
 CASES = [("claude-code", "stdio"), ("claude-code", "http"), ("claude-desktop", "stdio"), ("cursor", "stdio"),
-         ("cursor", "http"), ("codex", "stdio"), ("codex", "http"), ("vscode", "stdio"), ("vscode", "http")]
+         ("cursor", "http"), ("codex", "stdio"), ("codex", "http"), ("vscode", "stdio"), ("vscode", "http"),
+         ("gemini", "stdio"), ("gemini", "http"), ("windsurf", "stdio"), ("windsurf", "http"), ("goose", "stdio"),
+         ("goose", "http"), ("agent-sdk", "stdio"), ("agent-sdk", "http"), ("json", "stdio"), ("json", "http")]
 #: (client, scope) pairs whose file the install writes.
 WRITTEN = [("claude-code", "project"), ("claude-desktop", "user"), ("cursor", "project"), ("cursor", "user"),
-           ("codex", "user"), ("vscode", "project")]
+           ("codex", "user"), ("vscode", "project"), ("gemini", "project"), ("gemini", "user")]
+#: Clients the install only prints (their file or format isn't settled enough to write).
+PRINTED = ("windsurf", "goose", "agent-sdk", "json")
 
 
 # ------------------------------------------------------------------ the write watcher --
@@ -314,6 +318,8 @@ def test_written_files_parse_back_and_user_files_are_private(installed, client, 
     path = Path(result["file"])
     assert result["written"] and path.exists()
     text = path.read_text(encoding="utf-8")
+    if client == "gemini":
+        assert json.loads(text)["mcpServers"]["acme"]["env"] == {"ACME_FAKE_TOKEN": "${ACME_FAKE_TOKEN}"}
     if path.suffix == ".toml":
         if sys.version_info >= (3, 11):
             import tomllib
@@ -524,3 +530,50 @@ def test_cli_exit_statuses_and_user_files(tmp_path):
         assert stat.S_IMODE(target.stat().st_mode) == 0o600
     shown = _jongo("config", "--client", "claude-code", "--text", cwd=tmp_path, env=env)
     assert "'CLI_INSTALL_TOKEN=${CLI_INSTALL_TOKEN}'" in shown.stdout
+
+
+# --------------------------------------------------------------- the print-only clients --
+
+
+@pytest.mark.parametrize("client", PRINTED)
+def test_print_only_clients_write_nothing_and_say_where(installed, client):
+    app, _, project = installed
+    for scope in ("project", "user"):
+        result = configure(app, sub="install", clients=[client], scope=scope, write=True)["result"][0]
+        assert result["file"] is None and result["written"] is False and result["note"]
+        assert "acme" in result["text"] and PLANTED not in json.dumps(result)
+    assert sorted(p.name for p in project.iterdir()) == []
+
+
+def test_goose_yaml_shape():
+    text = _emit("goose", "stdio")["text"]
+    lines = text.splitlines()
+    assert lines[:2] == ["extensions:", '  "acme":']
+    assert '    env_keys: ["ACME_API_TOKEN"]' in lines and '    cmd: "uvx"' in lines and "    enabled: true" in lines
+    http = _emit("goose", "http")
+    assert '    type: "streamable_http"' in http["text"].splitlines() and "Authorization" not in http["text"]
+    assert any("goose configure" in n for n in http["notes"])
+
+
+def test_agent_sdk_snippets_read_secrets_from_the_environment():
+    text = _emit("agent-sdk", "stdio")["text"]
+    python, typescript = text.split("// TypeScript")
+    tree = ast.parse(python)
+    assert any(isinstance(n, ast.Subscript) and ast.unparse(n) == "os.environ['ACME_API_TOKEN']"
+               for n in ast.walk(tree))
+    assert "process.env.ACME_API_TOKEN!" in typescript
+    http = _emit("agent-sdk", "http")["text"]
+    assert 'os.environ["ACME_MCP_TOKEN"]' in http and "process.env.ACME_MCP_TOKEN" in http
+
+
+def test_gemini_http_uses_httpurl_and_windsurf_serverurl():
+    assert _emit("gemini", "http")["entry"]["httpUrl"] == "https://acme.example.com/mcp"
+    assert _emit("windsurf", "http")["entry"]["serverUrl"] == "https://acme.example.com/mcp"
+    assert _emit("gemini", "stdio", scope="user")["path"] == "/home/dev/.gemini/settings.json"
+    assert _emit("gemini", "stdio")["path"] == "/work/acme/.gemini/settings.json"
+    command = _emit("gemini", "http")["command"]
+    assert "-H 'Authorization: Bearer ${ACME_MCP_TOKEN}'" in command
+
+
+def test_every_client_is_covered():
+    assert sorted({c for c, _ in CASES}) == sorted(_install.CLIENTS)

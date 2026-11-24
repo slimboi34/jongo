@@ -24,7 +24,7 @@ The rules (agent-CLI contract 10.10):
   prints (``path`` is None) and the notes say where the entry goes.
 
 Formats were checked against each client's documentation on 2026-11-24 (Claude Code, Claude
-Desktop, Cursor, Codex, VS Code).
+Desktop, Cursor, Codex, VS Code, Gemini CLI, Windsurf, Goose, the Claude Agent SDK).
 """
 from __future__ import annotations
 
@@ -41,11 +41,12 @@ __all__ = ["INSTALL_VERSION", "CLIENTS", "LAUNCHERS", "InstallError", "resolve_l
            "target_path", "default_env_file", "user_config_path"]
 
 INSTALL_VERSION = 1
-CLIENTS = ("claude-code", "claude-desktop", "cursor", "codex", "vscode")
+CLIENTS = ("claude-code", "claude-desktop", "cursor", "codex", "vscode", "gemini", "windsurf", "goose", "agent-sdk",
+           "json")
 LAUNCHERS = ("uvx", "pipx", "path", "python")
 #: Clients whose file this module writes, by scope. The rest only print.
 WRITES = {"claude-code": ("project",), "claude-desktop": ("user",), "cursor": ("project", "user"),
-          "codex": ("user",), "vscode": ("project",)}
+          "codex": ("user",), "vscode": ("project",), "gemini": ("project", "user")}
 
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 _ENV = re.compile(r"[A-Z][A-Z0-9_]{0,127}")
@@ -170,10 +171,13 @@ def user_config_path(client: str, *, home: str, platform: str | None = None, env
         return join(home, ".cursor", "mcp.json")
     if client == "codex":
         return join(home, ".codex", "config.toml")
+    if client == "gemini":
+        return join(home, ".gemini", "settings.json")
     return None
 
 
-_PROJECT_FILES = {"claude-code": (".mcp.json",), "cursor": (".cursor", "mcp.json"), "vscode": (".vscode", "mcp.json")}
+_PROJECT_FILES = {"claude-code": (".mcp.json",), "cursor": (".cursor", "mcp.json"), "vscode": (".vscode", "mcp.json"),
+                  "gemini": (".gemini", "settings.json")}
 
 
 def _project_path(client: str, project_dir: str):
@@ -349,6 +353,84 @@ def emit(client: str, *, name: str, argv=None, env_refs=(), env_file: str | None
         if scope == "user":
             notes.append("For your user profile, run 'MCP: Open User Configuration' in VS Code and paste the entry "
                          "under \"servers\".")
+    elif client == "gemini":
+        scope_flag = ["-s", "user"] if scope == "user" else []
+        if transport == "stdio":
+            out["entry"] = {"command": argv[0], "args": argv[1:], "env": {ref: f"${{{ref}}}" for ref in env_refs}}
+            flags = [x for ref in env_refs for x in ("-e", f"{ref}=${{{ref}}}")]
+            out["command"] = shlex.join(["gemini", "mcp", "add", *scope_flag, *flags, name, *argv])
+        else:
+            out["entry"] = {"httpUrl": url,
+                            **({"headers": {"Authorization": bearer(f"${{{token_env}}}")}} if token_env else {})}
+            header = ["-H", f"Authorization: Bearer ${{{token_env}}}"] if token_env else []
+            out["command"] = shlex.join(["gemini", "mcp", "add", *scope_flag, "-t", "http", *header, name, url])
+        notes.append("Gemini CLI expands $VAR and ${VAR} in settings.json, and hides other *TOKEN*/*KEY* variables "
+                     "from servers unless listed in env.")
+    elif client == "windsurf":
+        if transport == "stdio":
+            out["entry"] = {"command": argv[0], "args": argv[1:], "env": {ref: f"${{env:{ref}}}" for ref in env_refs}}
+        else:
+            out["entry"] = {"serverUrl": url,
+                            **({"headers": {"Authorization": bearer(f"${{env:{token_env}}}")}} if token_env else {})}
+        notes.append("Paste it under mcpServers in ~/.codeium/windsurf/mcp_config.json (Windsurf expands "
+                     "${env:VAR}). Printed only: Windsurf's documentation is moving to Devin's.")
+    elif client == "goose":
+        out["format"], out["key_path"] = "yaml", ["extensions", name]
+        if transport == "stdio":
+            out["entry"] = {"type": "stdio", "name": name, "enabled": True, "cmd": argv[0], "args": argv[1:],
+                            "env_keys": env_refs, "timeout": 300}
+        else:
+            out["entry"] = {"type": "streamable_http", "name": name, "enabled": True, "uri": url,
+                            "env_keys": [token_env] if token_env else [], "timeout": 300}
+            if token_env:
+                notes.append(f"Goose's documentation doesn't say headers expand variables: add the header "
+                             f"'Authorization: Bearer <{token_env}>' with goose configure.")
+        lines = ["extensions:", f"  {_yaml_string(name)}:"]
+        for key, value in out["entry"].items():
+            if isinstance(value, bool):
+                shown = "true" if value else "false"
+            elif isinstance(value, int):
+                shown = str(value)
+            elif isinstance(value, list):
+                shown = "[" + ", ".join(_yaml_string(v) for v in value) + "]"
+            else:
+                shown = _yaml_string(value)
+            lines.append(f"    {key}: {shown}")
+        out["text"] = "\n".join(lines) + "\n"
+        notes.append("Add it under extensions: in ~/.config/goose/config.yaml (Windows: %APPDATA%\\Block\\goose\\"
+                     "config\\config.yaml); env_keys names variables Goose reads from its environment or secret "
+                     "store. Printed only.")
+    elif client == "agent-sdk":
+        out["format"], out["key_path"] = "text", ["mcp_servers", name]
+        if transport == "stdio":
+            out["entry"] = {"type": "stdio", "command": argv[0], "args": argv[1:],
+                            "env": {r: f"${{{r}}}" for r in env_refs}}
+            py_env = "{" + ", ".join(f"{json.dumps(r)}: os.environ[{json.dumps(r)}]" for r in env_refs) + "}"
+            ts_env = "{ " + ", ".join(f"{r}: process.env.{r}!" for r in env_refs) + " }"
+            py_entry = (f'{{"type": "stdio", "command": {json.dumps(argv[0])}, "args": {json.dumps(argv[1:])}, '
+                        f'"env": {py_env}}}')
+            ts_entry = f"{{ command: {json.dumps(argv[0])}, args: {json.dumps(argv[1:])}, env: {ts_env} }}"
+        else:
+            out["entry"] = {"type": "http", "url": url,
+                            **({"headers": {"Authorization": bearer(f"${{{token_env}}}")}} if token_env else {})}
+            py_headers = (f', "headers": {{"Authorization": "Bearer " + os.environ[{json.dumps(token_env)}]}}'
+                          if token_env else "")
+            ts_headers = f", headers: {{ Authorization: `Bearer ${{process.env.{token_env}}}` }}" if token_env else ""
+            py_entry = f'{{"type": "http", "url": {json.dumps(url)}{py_headers}}}'
+            ts_entry = f'{{ type: "http", url: {json.dumps(url)}{ts_headers} }}'
+        out["text"] = ("# Python (claude-agent-sdk)\nimport os\nfrom claude_agent_sdk import ClaudeAgentOptions\n\n"
+                       f"options = ClaudeAgentOptions(mcp_servers={{{json.dumps(name)}: {py_entry}}})\n\n"
+                       "// TypeScript (@anthropic-ai/claude-agent-sdk)\n"
+                       f"const options = {{ mcpServers: {{ {json.dumps(name)}: {ts_entry} }} }};\n")
+        notes.append("Secrets come from the program's own environment (os.environ / process.env), never written in.")
+    elif client == "json":  # the generic mcpServers object
+        if transport == "stdio":
+            out["entry"] = {"command": argv[0], "args": argv[1:], "env": {ref: f"${{{ref}}}" for ref in env_refs}}
+        else:
+            out["entry"] = {"type": "http", "url": url,
+                            **({"headers": {"Authorization": bearer(f"${{{token_env}}}")}} if token_env else {})}
+        notes.append("The generic mcpServers form: check how your client references environment variables "
+                     "(${VAR} here) before pasting it.")
     if out["format"] == "json":
         document = _nest(out["key_path"], out["entry"])
         document.update(out["extra"])
