@@ -93,7 +93,7 @@ that can be steered by anything it reads. The controls, by threat:
 | path traversal, links, special files, TOCTOU | `O_NOFOLLOW` + `dir_fd` walk, regular files only, same device | `_core.Root` |
 | command injection | argument lists only, declared programs pinned to absolute paths, `--` | `_core.run_program` |
 | local HTTP: browser, rebinding, LAN | 127.0.0.1 by default, Host check (`J471`) for every loopback spelling, Origin check, tokens (`J470` beyond loopback), `--scopes` bounding every principal, unauthenticated `/health` says only `{"ok": ...}` | `jongo/toolserver.py`, `McpServer._bounded` |
-| connection exhaustion (idle, trickling, crowding clients) | 64 connections at most (503 beyond, no thread), header deadline 10 s and body deadline 30 s measured from the start, not per byte | `toolserver._http_server_classes` |
+| connection exhaustion (idle, trickling, crowding clients) | 64 connections at most and 8 per peer address (503 and close beyond, from the accept loop, no thread), header deadline 5 s (before authentication) and body deadline 30 s measured from the start, not per byte; many peers, bandwidth floods and TLS are a reverse proxy's job | `toolserver._http_server_classes` |
 | rug pull across versions | definitions digest, `tools.lock`, `--expect-digest` (`J472`) | `jongo/lockfile.py` |
 | exhaustion | per-tool timeout, output cap, concurrency cap, stdio line cap | `tools.run_limited` |
 | no record | the audit log (0600, O_APPEND, no values unless declared, never secrets) | `jongo/audit.py` |
@@ -145,3 +145,11 @@ out of the definitions digest; the output cap measures the text as sent and erro
 a timeout says the call may still be running (not retryable for destructive tools) and is
 audited twice; a stuck server exits 7; untrusted marking covers errors and sits beside
 `structuredContent`; stderr and logging from tool code are redacted.
+
+**Review round 2, serving and the CLI:** one peer address may hold at most 8 of the standalone
+HTTP server's 64 connections (round 1's total cap let one unauthenticated client hold all 64 and
+starve a token holder), refused connections are closed by the accept loop at once, and the
+pre-authentication header deadline is 5 s. The built-in server is not meant to face the internet
+alone: put a reverse proxy in front of any non-loopback bind. The agent CLI no longer points
+descriptor 1 back at the original stdout when a command ends, so an `atexit` handler can't write
+a second, forged envelope after the real one.

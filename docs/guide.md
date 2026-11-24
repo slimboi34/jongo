@@ -1717,11 +1717,21 @@ records are dropped and counted, a line on stderr says how many once it moves ag
 Over HTTP a non-loopback bind needs a token (`J470`, exit 8); on loopback (`127.0.0.1`,
 `localhost`, `::1` or `[::1]`) the `Host` header must name this machine (`J471`, which stops DNS
 rebinding) and a browser `Origin` from another site is refused even with a token. `--scopes`
-bounds every caller: a bearer token keeps only the scopes it has among them. The server holds at
-most 64 connections at once (more are answered `503`, `J457`, without a thread), and a request's
-line and headers must arrive within 10 s and its body within 30 s, so idle or trickling clients
-can't use up its threads; set `app.http_max_connections`, `app.http_header_timeout` or
-`app.http_body_timeout` to change that. `GET /health` answers `{"ok": true}` without a token,
+bounds every caller: a bearer token keeps only the scopes it has among them.
+
+The built-in HTTP server holds at most 64 connections at once and at most 8 from one peer
+address (loopback counts as one peer like any other); a connection over either cap is answered
+`503` (`J457`) and closed at once by the accept loop, without a thread. A request's line and
+headers must arrive within 5 s of the connection (nobody is authenticated yet), its body within
+30 s of the headers, both as deadlines, so trickling a byte at a time doesn't extend them. Set
+`app.http_max_connections`, `app.http_max_per_peer`, `app.http_header_timeout` or
+`app.http_body_timeout` (or the same names without `http_` as `serve()` arguments) to change
+them. So one peer that opens idle, slow or many connections can't stop another peer's
+authorised requests. What it does **not** withstand: many peers at once (more than 64 / 8
+addresses, a botnet), bandwidth floods, and anything TLS would protect (it speaks plain HTTP).
+Two local programs share the loopback address, so on `127.0.0.1` they share its 8 slots. **For
+any non-loopback exposure, put a reverse proxy in front** (TLS, per-client rate limits,
+connection limits, request size limits) and bind the server to loopback behind it. `GET /health` answers `{"ok": true}` without a token,
 and nothing else. Responses never set a cookie. `jongo run` and `app.run()` serve a
 ToolServer's tools on no route; `app.mcp()` on a web app needs a token except under `jongo dev`
 from this machine. `jongo mcp serve
@@ -2154,7 +2164,11 @@ quietly.
 An error carries `code`, `message` and, where they apply, `hint`, `type`, `status`, `errors`
 (per field), `retry_after` and `explain`. `--raw` prints the result value alone (a string as
 plain text); a failure still prints the envelope. In text mode an error goes to stderr as
-`error: [J403] ...` with its hint.
+`error: [J403] ...` with its hint. Stdout carries the envelope and nothing else: from the start
+of a command descriptor 1 points at stderr, and stays there until the process exits (so a
+tool's `print()`, `os.write(1, ...)`, a child process or an `atexit` handler writes to stderr,
+never a second envelope); the envelope has a private copy of the original stdout, closed as
+soon as it is written.
 
 **Exit status.** These numbers never change once released:
 

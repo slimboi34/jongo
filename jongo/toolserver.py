@@ -38,14 +38,18 @@ from .errors import JongoError, hint_for
 
 __all__ = ["ToolServer", "serve", "load_env_file", "ServeError"]
 
-#: The standalone HTTP server's limits (``mcp serve --http``): at most this many connections at
-#: once (more are answered 503 at once, without a thread); the request line and headers must
-#: arrive within ``HEADER_TIMEOUT`` seconds of the connection, the body within ``BODY_TIMEOUT``
-#: seconds of the headers. A slow or idle client (or a crowd of them) can't hold threads or file
-#: descriptors. Set ``app.http_max_connections``, ``app.http_header_timeout`` or
-#: ``app.http_body_timeout`` to change them for one server.
+#: The standalone HTTP server's limits (``mcp serve --http``): at most ``MAX_CONNECTIONS``
+#: connections at once, and at most ``MAX_PER_PEER`` from one peer address (loopback included);
+#: a connection over either cap is answered 503 and closed at once, without a thread. The request
+#: line and headers must arrive within ``HEADER_TIMEOUT`` seconds of the connection (before
+#: anyone is authenticated), the body within ``BODY_TIMEOUT`` seconds of the headers. One slow,
+#: idle or crowding peer can't hold the threads or descriptors other peers need. Set
+#: ``app.http_max_connections``, ``app.http_max_per_peer``, ``app.http_header_timeout`` or
+#: ``app.http_body_timeout`` to change them for one server. Many peers at once (a botnet), TLS
+#: and bandwidth floods are a reverse proxy's job: put one in front of any non-loopback bind.
 MAX_CONNECTIONS = 64
-HEADER_TIMEOUT = 10.0
+MAX_PER_PEER = 8
+HEADER_TIMEOUT = 5.0
 BODY_TIMEOUT = 30.0
 #: Seconds one write of the response may block (a client that stops reading).
 WRITE_TIMEOUT = 60.0
@@ -140,6 +144,7 @@ class ToolServer(Jongo):
 
         return stuck_report(self) is None
     http_max_connections = MAX_CONNECTIONS
+    http_max_per_peer = MAX_PER_PEER
     http_header_timeout = HEADER_TIMEOUT
     http_body_timeout = BODY_TIMEOUT
 
@@ -270,7 +275,7 @@ def serve(app, *, http: bool = False, host: str = "127.0.0.1", port: int = 8765,
           no_token: bool = False, read_only: bool = False, tools=None, scopes=None, audit_log=None,
           env_file=None, expect_digest: str | None = None, user: str | None = None, out=None, ready=None,
           max_connections: int | None = None, header_timeout: float | None = None,
-          body_timeout: float | None = None) -> int:
+          body_timeout: float | None = None, max_per_peer: int | None = None) -> int:
     """``mcp serve``: stdio (default) or HTTP. Returns the exit status; refusals raise ServeError.
 
     Environment variables and flags only ever tighten (principle P1): --read-only, --tools,
@@ -311,7 +316,7 @@ def serve(app, *, http: bool = False, host: str = "127.0.0.1", port: int = 8765,
         return 0
     return _serve_http(app, server, host=host, port=port, token_env=token_env, no_token=no_token, out=out,
                        ready=ready, max_connections=max_connections, header_timeout=header_timeout,
-                       body_timeout=body_timeout)
+                       body_timeout=body_timeout, max_per_peer=max_per_peer)
 
 
 class _Handler:
@@ -428,8 +433,31 @@ _BUSY = (b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\
          b"Connection: close\r\nContent-Length: " + str(len(_BUSY_BODY)).encode() + b"\r\n\r\n" + _BUSY_BODY)
 
 
-def _http_server_classes(host: str, *, max_connections: int, header_timeout: float, body_timeout: float):
-    """The standalone server and handler classes, with the connection cap and read deadlines."""
+def _peer_key(client_address) -> str:
+    """The peer a connection counts against for the per-peer cap: its IP address (an IPv4-mapped
+    IPv6 address counts as the IPv4 one; the port is ignored)."""
+    address = str(client_address[0]) if client_address else ""
+    address = address.split("%", 1)[0]
+    if address.lower().startswith("::ffff:") and "." in address:
+        address = address[7:]
+    return address
+
+
+def _refuse_connection(request) -> None:
+    """A 503 written without blocking (a fresh socket's send buffer takes it), then the close."""
+    try:
+        request.setblocking(False)
+        request.send(_BUSY)
+        for _ in range(16):   # read what already arrived, so the close isn't a reset
+            if not request.recv(65536):
+                break
+    except OSError:
+        pass
+
+
+def _http_server_classes(host: str, *, max_connections: int, header_timeout: float, body_timeout: float,
+                         max_per_peer: int = MAX_PER_PEER):
+    """The standalone server and handler classes, with the connection caps and read deadlines."""
     import socket
     import socketserver
     from wsgiref.simple_server import WSGIRequestHandler, WSGIServer
@@ -442,33 +470,48 @@ def _http_server_classes(host: str, *, max_connections: int, header_timeout: flo
 
         def __init__(self, *args, **kwargs):
             self.slots = threading.BoundedSemaphore(max_connections)
+            self.peers: dict = {}
+            self.peers_lock = threading.Lock()
             super().__init__(*args, **kwargs)
 
+        def _take(self, key) -> bool:
+            with self.peers_lock:
+                held = self.peers.get(key, 0)
+                if held >= max_per_peer:
+                    return False
+                if not self.slots.acquire(blocking=False):
+                    return False
+                self.peers[key] = held + 1
+                return True
+
+        def _give_back(self, key) -> None:
+            with self.peers_lock:
+                held = self.peers.get(key, 0) - 1
+                if held > 0:
+                    self.peers[key] = held
+                else:
+                    self.peers.pop(key, None)
+            self.slots.release()
+
         def process_request(self, request, client_address):
-            # Over the cap: answer 503 at once (a fresh socket's send buffer takes it without
-            # blocking) and close, without starting a thread.
-            if not self.slots.acquire(blocking=False):
-                try:
-                    request.setblocking(False)
-                    request.send(_BUSY)
-                    for _ in range(16):   # read what already arrived, so the close isn't a reset
-                        if not request.recv(65536):
-                            break
-                except OSError:
-                    pass
+            # Over a cap (this peer's, or the server's): answer 503 and close at once, from the
+            # accept loop, without starting a thread.
+            key = _peer_key(client_address)
+            if not self._take(key):
+                _refuse_connection(request)
                 self.shutdown_request(request)
                 return
             try:
                 super().process_request(request, client_address)
             except BaseException:
-                self.slots.release()  # the thread never started
+                self._give_back(key)  # the thread never started
                 raise
 
         def process_request_thread(self, request, client_address):
             try:
                 super().process_request_thread(request, client_address)
             finally:
-                self.slots.release()
+                self._give_back(_peer_key(client_address))
 
         def handle_error(self, request, client_address):
             from . import log as jlog
@@ -505,7 +548,7 @@ def _http_server_classes(host: str, *, max_connections: int, header_timeout: flo
 
 def _serve_http(app, server, *, host: str, port: int, token_env: str | None, no_token: bool, out, ready,
                 max_connections: int | None = None, header_timeout: float | None = None,
-                body_timeout: float | None = None) -> int:
+                body_timeout: float | None = None, max_per_peer: int | None = None) -> int:
     from .mcp import MIN_TOKEN, _LocalPrincipalServer
 
     loopback = _is_loopback(host)
@@ -541,6 +584,7 @@ def _serve_http(app, server, *, host: str, port: int, token_env: str | None, no_
 
     Server, Handler = _http_server_classes(
         host, max_connections=limit(max_connections, "http_max_connections", MAX_CONNECTIONS, int),
+        max_per_peer=limit(max_per_peer, "http_max_per_peer", MAX_PER_PEER, int),
         header_timeout=limit(header_timeout, "http_header_timeout", HEADER_TIMEOUT, float),
         body_timeout=limit(body_timeout, "http_body_timeout", BODY_TIMEOUT, float))
     httpd = Server((host.strip("[]"), port), Handler)

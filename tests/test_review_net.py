@@ -215,7 +215,7 @@ def test_a_body_that_never_arrives_is_cut_at_the_body_deadline(running, monkeypa
 def test_limits_can_be_set_per_server():
     from jongo import toolserver
 
-    assert (toolserver.MAX_CONNECTIONS, toolserver.HEADER_TIMEOUT, toolserver.BODY_TIMEOUT) == (64, 10.0, 30.0)
+    assert (toolserver.MAX_CONNECTIONS, toolserver.HEADER_TIMEOUT, toolserver.BODY_TIMEOUT) == (64, 5.0, 30.0)  # round 2: 5 s
     app = build(max_connections=200)
     assert app.http_max_connections == 200 and app.http_header_timeout == toolserver.HEADER_TIMEOUT
 

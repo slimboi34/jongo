@@ -342,6 +342,16 @@ regression test that failed before):
   written through `SourceFileLoader.set_data` must hold its source's own bytecode. The rest
   (functions captured before install, threads started before the call) is listed in the docs.
 
+Jongo:
+
+- **One peer can't hold every connection:** the standalone HTTP server takes at most 8
+  connections per peer address beside its 64 in total; a connection over either cap is answered
+  503 and closed by the accept loop at once, and the pre-authentication header deadline is 5 s.
+  Round 1's total cap let one unauthenticated client hold every slot and starve a token holder.
+  Put a reverse proxy in front of any non-loopback bind.
+- **The agent CLI keeps descriptor 1 on stderr until the process exits**, so an `atexit` handler
+  can no longer print a second, forged envelope after the real one.
+
 ### Known limits
 
 - Strict mode is a tripwire, not a sandbox: it doesn't limit reads, and ctypes, C extensions,
