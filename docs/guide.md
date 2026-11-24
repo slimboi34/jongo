@@ -1654,14 +1654,22 @@ call; `doctor` reports it. The record's id is `_meta["jongo/audit_id"]` and the 
 | `--http [--host 127.0.0.1] [--port N]` | serve only the MCP endpoint, at `/mcp` |
 | `--token-env VAR` | the bearer token for HTTP (16+ characters) |
 | `--no-token` | HTTP on a loopback bind without a token |
-| `--read-only`, `--tools a,b`, `--scopes a,b` | offer less |
+| `--read-only`, `--tools a,b`, `--scopes a,b` | offer less (`--scopes` bounds every caller, a token's too) |
 | `--audit-log PATH\|-` | the audit log |
 | `--env-file PATH` | `KEY=VALUE` lines loaded first; refused if others can read it (`J454`) |
 | `--expect-digest sha256:HEX` | refuse to start if the definitions changed (`J472`) |
 
-Over HTTP a non-loopback bind needs a token (`J470`, exit 8); on loopback the `Host` header
-must name this machine (`J471`, which stops DNS rebinding) and a browser `Origin` from
-another site is refused even with a token. Responses never set a cookie. `jongo mcp serve
+Over HTTP a non-loopback bind needs a token (`J470`, exit 8); on loopback (`127.0.0.1`,
+`localhost`, `::1` or `[::1]`) the `Host` header must name this machine (`J471`, which stops DNS
+rebinding) and a browser `Origin` from another site is refused even with a token. `--scopes`
+bounds every caller: a bearer token keeps only the scopes it has among them. The server holds at
+most 64 connections at once (more are answered `503`, `J457`, without a thread), and a request's
+line and headers must arrive within 10 s and its body within 30 s, so idle or trickling clients
+can't use up its threads; set `app.http_max_connections`, `app.http_header_timeout` or
+`app.http_body_timeout` to change that. `GET /health` answers `{"ok": true}` without a token,
+and nothing else. Responses never set a cookie. `jongo run` and `app.run()` serve a
+ToolServer's tools on no route; `app.mcp()` on a web app needs a token except under `jongo dev`
+from this machine. `jongo mcp serve
 module` takes the same flags. The CLI built-ins `resource list|read URI`, `prompt list|get
 NAME --arg value` and `doctor` sit next to the tools.
 

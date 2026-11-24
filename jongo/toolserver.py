@@ -24,17 +24,31 @@ and its package's version). :func:`serve` runs ``mcp serve`` for it (and for any
 """
 from __future__ import annotations
 
+import io
 import ipaddress
 import os
 import secrets as _secrets
 import sys
 import threading
+import time
 from pathlib import Path
 
 from .app import Jongo
 from .errors import JongoError, hint_for
 
 __all__ = ["ToolServer", "serve", "load_env_file", "ServeError"]
+
+#: The standalone HTTP server's limits (``mcp serve --http``): at most this many connections at
+#: once (more are answered 503 at once, without a thread); the request line and headers must
+#: arrive within ``HEADER_TIMEOUT`` seconds of the connection, the body within ``BODY_TIMEOUT``
+#: seconds of the headers. A slow or idle client (or a crowd of them) can't hold threads or file
+#: descriptors. Set ``app.http_max_connections``, ``app.http_header_timeout`` or
+#: ``app.http_body_timeout`` to change them for one server.
+MAX_CONNECTIONS = 64
+HEADER_TIMEOUT = 10.0
+BODY_TIMEOUT = 30.0
+#: Seconds one write of the response may block (a client that stops reading).
+WRITE_TIMEOUT = 60.0
 
 _NAME_OK = __import__("re").compile(r"[a-z][a-z0-9_-]{0,63}")
 
@@ -114,6 +128,9 @@ class ToolServer(Jongo):
 
     tool_server = True
     default_strict = True
+    http_max_connections = MAX_CONNECTIONS
+    http_header_timeout = HEADER_TIMEOUT
+    http_body_timeout = BODY_TIMEOUT
 
     def __init__(self, name: str, *, version: str | None = None, title: str | None = None,
                  instructions: str | None = None, package: str | None = None, audit=None, prog: str | None = None,
@@ -236,11 +253,16 @@ def check_startup(app, *, expect_digest: str | None = None) -> None:
 
 def serve(app, *, http: bool = False, host: str = "127.0.0.1", port: int = 8765, token_env: str | None = None,
           no_token: bool = False, read_only: bool = False, tools=None, scopes=None, audit_log=None,
-          env_file=None, expect_digest: str | None = None, user: str | None = None, out=None, ready=None) -> int:
+          env_file=None, expect_digest: str | None = None, user: str | None = None, out=None, ready=None,
+          max_connections: int | None = None, header_timeout: float | None = None,
+          body_timeout: float | None = None) -> int:
     """``mcp serve``: stdio (default) or HTTP. Returns the exit status; refusals raise ServeError.
 
     Environment variables and flags only ever tighten (principle P1): --read-only, --tools,
     --scopes and --expect-digest narrow what is offered; nothing here loosens a declaration.
+    ``scopes`` bounds every caller: the local one (stdio, ``--no-token``) holds exactly these,
+    and an HTTP token (``--token-env``, ``JONGO_MCP_TOKEN``, ``tokens=``, ``auth=``) keeps only
+    the ones it has among them.
     """
     from . import log as jlog
     from .mcp import McpServer, serve_stdio
@@ -266,19 +288,22 @@ def serve(app, *, http: bool = False, host: str = "127.0.0.1", port: int = 8765,
     server = McpServer(app, tools=None, principal=principal, dev_tools=False, read_only=read_only,
                        name=getattr(app, "server_name", None), instructions=getattr(app, "instructions", None),
                        only=tools)
+    server.scope_limit = frozenset(scopes) if scopes else None
     if not http:
         if ready is not None:
             ready(None)
         serve_stdio(server)
         return 0
     return _serve_http(app, server, host=host, port=port, token_env=token_env, no_token=no_token, out=out,
-                       ready=ready)
+                       ready=ready, max_connections=max_connections, header_timeout=header_timeout,
+                       body_timeout=body_timeout)
 
 
 class _Handler:
     """The WSGI app of a standalone HTTP server: the MCP endpoint and nothing else."""
 
     PATHS = ("/mcp", "/_jongo/mcp")
+    HEALTH = "/health"
 
     def __init__(self, app, server, *, local_only: bool, port: int, no_token: bool):
         self.app = app
@@ -320,11 +345,21 @@ class _Handler:
                 # A web page in a browser on this machine, token or not: MCP clients send no Origin.
                 return refuse("403 Forbidden", "J420", "the MCP endpoint refuses requests from a web page on "
                                                        "another site")
+        if path == self.HEALTH:
+            # Unauthenticated, so it says nothing else: no name, version, tool count or state.
+            check = getattr(self.app, "healthy", None)
+            ok = bool(check()) if callable(check) else True
+            body = json.dumps({"ok": ok}).encode()
+            start_response("200 OK" if ok else "503 Service Unavailable",
+                           headers + [("Content-Length", str(len(body)))])
+            return [body]
         if path not in self.PATHS:
             return refuse("404 Not Found", "J421", f"nothing at {path}; the MCP endpoint is /mcp")
         request = Request(environ, self.app)
         try:
             response = self.server.http(request)
+        except TimeoutError:
+            return refuse("408 Request Timeout", "J420", "the request body didn't arrive in time")
         except Exception as exc:  # an HTTPError from the endpoint (403 Origin, 429 rate limit, 413 body)
             status = getattr(exc, "status", 500)
             code = getattr(exc, "code", None) or "J420"
@@ -338,10 +373,124 @@ class _Handler:
         return response(environ, start_response)
 
 
-def _serve_http(app, server, *, host: str, port: int, token_env: str | None, no_token: bool, out, ready) -> int:
+class _DeadlineReader(io.RawIOBase):
+    """The socket's read side, against a deadline (``time.monotonic()``) set by the handler: each
+    read may wait only for what is left, so a client that trickles one byte at a time is cut at
+    the deadline, not after a timeout per byte. Writes get ``write_timeout`` per call."""
+
+    def __init__(self, sock, write_timeout: float):
+        super().__init__()
+        self._sock = sock
+        self._write_timeout = write_timeout
+        self.deadline: float | None = None
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer) -> int:
+        left = None if self.deadline is None else self.deadline - time.monotonic()
+        if left is not None and left <= 0:
+            raise TimeoutError("the request took too long to arrive")
+        self._sock.settimeout(left)
+        try:
+            return self._sock.recv_into(buffer)
+        finally:
+            self._sock.settimeout(self._write_timeout)
+
+
+class _Quiet:
+    """Where wsgiref's handler writes tracebacks (a client that went away mid-response)."""
+
+    def write(self, text):
+        return len(text)
+
+    def flush(self):
+        pass
+
+
+_BUSY_BODY = b'{"error": {"code": "J457", "message": "the server has too many connections open; try again"}}'
+_BUSY = (b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nRetry-After: 1\r\n"
+         b"Connection: close\r\nContent-Length: " + str(len(_BUSY_BODY)).encode() + b"\r\n\r\n" + _BUSY_BODY)
+
+
+def _http_server_classes(host: str, *, max_connections: int, header_timeout: float, body_timeout: float):
+    """The standalone server and handler classes, with the connection cap and read deadlines."""
+    import socket
     import socketserver
     from wsgiref.simple_server import WSGIRequestHandler, WSGIServer
 
+    class Server(socketserver.ThreadingMixIn, WSGIServer):
+        daemon_threads = True
+        allow_reuse_address = True
+        request_queue_size = 128
+        address_family = socket.AF_INET6 if ":" in host else socket.AF_INET
+
+        def __init__(self, *args, **kwargs):
+            self.slots = threading.BoundedSemaphore(max_connections)
+            super().__init__(*args, **kwargs)
+
+        def process_request(self, request, client_address):
+            # Over the cap: answer 503 at once (a fresh socket's send buffer takes it without
+            # blocking) and close, without starting a thread.
+            if not self.slots.acquire(blocking=False):
+                try:
+                    request.setblocking(False)
+                    request.send(_BUSY)
+                    for _ in range(16):   # read what already arrived, so the close isn't a reset
+                        if not request.recv(65536):
+                            break
+                except OSError:
+                    pass
+                self.shutdown_request(request)
+                return
+            try:
+                super().process_request(request, client_address)
+            except BaseException:
+                self.slots.release()  # the thread never started
+                raise
+
+        def process_request_thread(self, request, client_address):
+            try:
+                super().process_request_thread(request, client_address)
+            finally:
+                self.slots.release()
+
+        def handle_error(self, request, client_address):
+            from . import log as jlog
+
+            jlog.get_logger("mcp").debug("a connection ended with %s", sys.exc_info()[0].__name__)
+
+    class Handler(WSGIRequestHandler):
+        def setup(self):
+            super().setup()
+            self.rfile.close()
+            self.reader = _DeadlineReader(self.connection, WRITE_TIMEOUT)
+            self.reader.deadline = time.monotonic() + header_timeout
+            self.rfile = io.BufferedReader(self.reader)
+
+        def parse_request(self):
+            ok = super().parse_request()
+            self.reader.deadline = time.monotonic() + body_timeout   # the headers are in: now the body
+            return ok
+
+        def handle(self):
+            try:
+                super().handle()
+            except (TimeoutError, ConnectionError, OSError):
+                self.close_connection = True   # slow, idle or gone: drop it quietly
+
+        def get_stderr(self):
+            return _Quiet()
+
+        def log_message(self, *args):
+            pass
+
+    return Server, Handler
+
+
+def _serve_http(app, server, *, host: str, port: int, token_env: str | None, no_token: bool, out, ready,
+                max_connections: int | None = None, header_timeout: float | None = None,
+                body_timeout: float | None = None) -> int:
     from .mcp import MIN_TOKEN, _LocalPrincipalServer
 
     loopback = _is_loopback(host)
@@ -367,17 +516,21 @@ def _serve_http(app, server, *, host: str, port: int, token_env: str | None, no_
         sys.stderr.write("jongo: --no-token: any program on this machine that can reach the port can call the "
                          "tools; Host and Origin checks stop web pages\n")
 
-    class Server(socketserver.ThreadingMixIn, WSGIServer):
-        daemon_threads = True
-        allow_reuse_address = True
-        address_family = __import__("socket").AF_INET6 if ":" in host else __import__("socket").AF_INET
+    def limit(given, attribute, default, kind):
+        value = given if given is not None else getattr(app, attribute, default)
+        try:
+            value = kind(value)
+        except (TypeError, ValueError):
+            value = default
+        return value if value > 0 else default
 
-    class Quiet(WSGIRequestHandler):
-        def log_message(self, *args):
-            pass
-
-    httpd = Server((host.strip("[]"), port), Quiet)
+    Server, Handler = _http_server_classes(
+        host, max_connections=limit(max_connections, "http_max_connections", MAX_CONNECTIONS, int),
+        header_timeout=limit(header_timeout, "http_header_timeout", HEADER_TIMEOUT, float),
+        body_timeout=limit(body_timeout, "http_body_timeout", BODY_TIMEOUT, float))
+    httpd = Server((host.strip("[]"), port), Handler)
     httpd.set_app(_Handler(app, server, local_only=loopback, port=httpd.server_port, no_token=no_token))
+    app._http_server = httpd   # so an embedding (or a test) can call .shutdown()
     bound = httpd.server_port
     url = f"http://{host if ':' not in host else '[' + host.strip('[]') + ']'}:{bound}/mcp"
     sys.stderr.write(f"jongo: serving {getattr(app, 'server_name', app.name)} over HTTP at {url}\n")

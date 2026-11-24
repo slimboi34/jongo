@@ -92,7 +92,8 @@ that can be steered by anything it reads. The controls, by threat:
 | SSRF, metadata, DNS rebinding, redirects | resolve once, classify every address, connect to the vetted address, no redirects unless declared, credentials dropped on origin change | `_core.HttpClient` |
 | path traversal, links, special files, TOCTOU | `O_NOFOLLOW` + `dir_fd` walk, regular files only, same device | `_core.Root` |
 | command injection | argument lists only, declared programs pinned to absolute paths, `--` | `_core.run_program` |
-| local HTTP: browser, rebinding, LAN | 127.0.0.1 by default, Host check (`J471`), Origin check, tokens (`J470` beyond loopback) | `jongo/toolserver.py` |
+| local HTTP: browser, rebinding, LAN | 127.0.0.1 by default, Host check (`J471`) for every loopback spelling, Origin check, tokens (`J470` beyond loopback), `--scopes` bounding every principal, unauthenticated `/health` says only `{"ok": ...}` | `jongo/toolserver.py`, `McpServer._bounded` |
+| connection exhaustion (idle, trickling, crowding clients) | 64 connections at most (503 beyond, no thread), header deadline 10 s and body deadline 30 s measured from the start, not per byte | `toolserver._http_server_classes` |
 | rug pull across versions | definitions digest, `tools.lock`, `--expect-digest` (`J472`) | `jongo/lockfile.py` |
 | exhaustion | per-tool timeout, output cap, concurrency cap, stdio line cap | `tools.run_limited` |
 | no record | the audit log (0600, O_APPEND, no values unless declared, never secrets) | `jongo/audit.py` |
