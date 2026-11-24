@@ -447,6 +447,19 @@ def _numeric(text: str) -> bool:
 # ------------------------------------------------------------------------------------ runner --
 
 
+def stdio_target(app, app_file) -> str:
+    """What ``jongo mcp serve`` should be given to load ``app``: its module name when the app is
+    an installed package (a file inside site-packages is not something to name in a config),
+    else the file."""
+    from ._site import inside_site_packages
+
+    name = getattr(app, "name", None)
+    module = sys.modules.get(name) if isinstance(name, str) else None
+    if app_file and module is not None and name != "__main__" and inside_site_packages(app_file):
+        return name
+    return str(app_file) if app_file else (name or "app.py")
+
+
 class _Source:
     """Where commands come from and how they run: the app in this process, or a server over MCP."""
 
@@ -483,7 +496,7 @@ class _Source:
 
         stdio = None
         if self.app_file:
-            stdio = [sys.executable, "-m", "jongo", "mcp", "serve", str(self.app_file)]
+            stdio = [sys.executable, "-m", "jongo", "mcp", "serve", stdio_target(self.app, self.app_file)]
         http = self.url or (getattr(self.app, "mcp_path", None) if self.app is not None else None)
         return {
             "manifest": 1, "name": self.prog, "version": self.version,
@@ -995,9 +1008,13 @@ def agents_block(source: _Source) -> str:
              "changing a tool; `--write` replaces only this block.", "", "### MCP server", ""]
     stdio = manifest["mcp"]["stdio"]
     if stdio:
-        app_file = stdio[-1]
-        lines.append(f"- stdio: `jongo mcp serve {Path(app_file).name}` (register it with `jongo mcp config "
-                     "--client claude-code`, which prints the exact command).")
+        target = stdio[-1]
+        if target.endswith(".py"):
+            command = f"jongo mcp serve {Path(target).name}"
+        else:  # an installed module: the absolute interpreter, so the command works from anywhere
+            command = shlex.join(stdio)
+        lines.append(f"- stdio: `{command}` (register it with `jongo mcp config --client claude-code`, which "
+                     "prints the exact command).")
     if manifest["mcp"]["http"]:
         lines.append(f"- HTTP: `{manifest['mcp']['http']}` on the running app, with `Authorization: Bearer <token>`.")
     lines += ["- Tools are listed with their annotations; a destructive one changes data that can't be restored.", "",

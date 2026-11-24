@@ -255,3 +255,52 @@ def test_failure_logs_through_the_tools_logger(leaky_app, caplog):
     assert result["isError"] is True
     records = [r for r in caplog.records if r.name == "jongo.tools"]
     assert records and "leak" in records[0].getMessage() and TOKEN not in records[0].getMessage()
+
+
+# ------------------------------------------------------------------- an installed package --
+
+
+@pytest.fixture
+def fake_site_packages(tmp_path, monkeypatch):
+    """A directory Jongo treats as site-packages, holding an installed app package."""
+    import jongo._site as site_module
+
+    site_dir = tmp_path / "site-packages"
+    package = site_dir / "pkg_090_installed"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (package / "server.py").write_text(
+        "from jongo import Jongo\n"
+        "app = Jongo(__name__, title='installed')\n"
+        "@app.tool(read_only=True)\n"
+        "def hello() -> str:\n"
+        "    \"\"\"Says hello.\"\"\"\n"
+        "    return 'hi'\n"
+        "cli = app.cli(name='installed', version='1.0')\n", encoding="utf-8")
+    monkeypatch.setattr(site_module, "site_packages", lambda: [site_dir.resolve()])
+    monkeypatch.syspath_prepend(str(site_dir))
+    yield site_dir, package
+    for name in [m for m in sys.modules if m.startswith("pkg_090_installed")]:
+        del sys.modules[name]
+
+
+# ---------------------------------------------------------------------------- S0.6 manifest --
+
+
+def test_manifest_and_agents_md_name_the_module_of_an_installed_app(fake_site_packages):
+    import importlib
+
+    module = importlib.import_module("pkg_090_installed.server")
+    result = run_cli(module.app, ["manifest"])
+    stdio = result.json["result"]["mcp"]["stdio"]
+    assert stdio[-5:] == ["-m", "jongo", "mcp", "serve", "pkg_090_installed.server"]
+    block = run_cli(module.app, ["agents-md"]).json["result"]
+    (line,) = [x for x in block.splitlines() if x.startswith("- stdio:")]
+    assert "pkg_090_installed.server" in line and "server.py" not in line
+
+
+def test_manifest_of_a_project_app_still_names_its_file(tmp_path):
+    from jongo.agentcli import stdio_target
+
+    app = Jongo("project_app_090", title="p", root=tmp_path)
+    assert stdio_target(app, str(tmp_path / "app.py")) == str(tmp_path / "app.py")
