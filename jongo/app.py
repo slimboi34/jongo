@@ -1054,36 +1054,51 @@ class Jongo:
 
         return decorator(fn) if fn is not None else decorator
 
-    def mcp(self, path: str = "/_jongo/mcp", *, tools=None, act_as=None):
-        """Mount an MCP endpoint, so a coding agent can inspect and call the running app.
+    def mcp(self, path: str = "/_jongo/mcp", *, tools=None, act_as=None, tokens=None, auth=None, dev_tools=None,
+            rate_limit=None, page_size: int = 100, instructions: str | None = None, name: str | None = None):
+        """Mount an MCP endpoint (Streamable HTTP), so AI agents can use the running app.
 
-        Until this is called the app has no MCP endpoint. See :mod:`jongo.mcp` for the
-        protocol and the tools; ``jongo mcp`` serves the same thing over stdio without
-        touching the app's code.
+        Until this is called the app has no MCP endpoint. It offers the app's marked tools,
+        resources and prompts (``@app.tool``, ``@app.resource``, ``@app.prompt``) to callers
+        holding their scopes; see :mod:`jongo.mcp`. ``jongo mcp serve`` serves the same over
+        stdio without touching the app's code.
 
         Parameters:
             path: where to mount it.
-            tools: which ``@server`` functions agents may call: a list of the functions,
-                ``"all"``, or ``None`` (the default) for only the read-only ``jongo_*``
-                tools (context, check, doctor, explain, status, openapi, get).
-            act_as: who a tool call runs as: a user, or ``act_as(request) -> User | None``.
-                Default: anonymous, so ``login_required`` functions refuse (``J208``).
+            tools: unmarked ``@server`` functions to offer as well (0.6.0): a list of the
+                functions, or ``"all"``. ``None`` (the default) offers the marked tools only.
+            act_as: who a call runs as when the token names no user: a user, or
+                ``act_as(request) -> User | None``. Default anonymous, so ``login_required``
+                tools refuse (``J208``). A cookie never decides it.
+            tokens: ``{ENV_VAR_NAME: {"scopes": [...], "user": username}}``. The key is the
+                NAME of an environment variable that holds the token (16+ characters); the
+                secret never goes in the source. ``JONGO_MCP_TOKEN`` keeps working, with every scope.
+            auth: ``auth(request, token) -> jongo.tools.Principal | None`` for tokens kept
+                elsewhere (the app's own table, OAuth introspection).
+            dev_tools: the ``jongo_*`` tools: ``None`` offers them to a token holding
+                ``jongo:dev`` (``JONGO_MCP_TOKEN`` does), ``True`` to everyone, ``False`` never.
+            rate_limit: a cap on the endpoint per caller and address, e.g. ``"120/minute"``.
+            page_size: list page size; instructions: the server instructions for clients.
 
-        Access: under ``jongo dev``, this machine only (as ``localhost``/``127.0.0.1``). In production,
-        ``Authorization: Bearer $JONGO_MCP_TOKEN`` (16+ characters) is required; with the
-        variable unset the endpoint refuses everyone (``J420``).
+        Access: under ``jongo dev``, this machine only (as ``localhost``/``127.0.0.1``) without a
+        token. Otherwise a bearer token is required: no token, or a wrong one, is a 401 with
+        ``WWW-Authenticate`` (``J420``); a browser ``Origin`` from another site is a 403.
 
         Returns:
             The :class:`jongo.mcp.McpServer`.
 
         Example::
 
-            app.mcp(tools=[add_todo, toggle_todo])
-            # then, in the project:  claude mcp add --transport http myapp http://127.0.0.1:8000/_jongo/mcp
+            app.mcp(tokens={"NOTES_AGENT_TOKEN": {"scopes": ["notes:read", "notes:write"], "user": "agent"}},
+                    rate_limit="120/minute")
+            # then:  claude mcp add --transport http notes https://example.com/_jongo/mcp \\
+            #            --header "Authorization: Bearer ${NOTES_AGENT_TOKEN}"
         """
         from .mcp import McpServer
 
-        server = McpServer(self, tools=tools, act_as=act_as)
+        server = McpServer(self, tools=tools, act_as=act_as, tokens=tokens, auth=auth, dev_tools=dev_tools,
+                           rate_limit=rate_limit, page_size=page_size, instructions=instructions, name=name)
+        server.path = path
         self.mcp_server = server
         self.mcp_path = path
         self.router.add(Route(path, server.http, methods=("GET", "POST", "DELETE"), name="_jongo_mcp",

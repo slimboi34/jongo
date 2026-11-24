@@ -405,17 +405,17 @@ def test_production_needs_the_bearer_token(app, monkeypatch):
     app.dev = False
     client = TestClient(app)
     refused = post(client, CALL)
-    assert refused.status == 403 and refused.json()["error"]["code"] == "J420"
+    assert refused.status == 401 and refused.json()["error"]["code"] == "J420"   # 403 before 0.9.0
     assert "JONGO_MCP_TOKEN" in refused.json()["error"]["hint"]
 
     monkeypatch.setenv("JONGO_MCP_TOKEN", "short")
-    assert post(client, CALL, Authorization="Bearer short").status == 403, "a toy token never opens it"
+    assert post(client, CALL, Authorization="Bearer short").status == 401, "a toy token never opens it"
 
     token = "t" * 32
     monkeypatch.setenv("JONGO_MCP_TOKEN", f" {token}\n")
     assert post(client, CALL, Authorization=f"Bearer {token}").status == 200
-    assert post(client, CALL, Authorization=f"Bearer {token}x").status == 403
-    assert post(client, CALL, Authorization=token).status == 403
+    assert post(client, CALL, Authorization=f"Bearer {token}x").status == 401
+    assert post(client, CALL, Authorization=token).status == 401
     assert post(client, CALL, Authorization=f"Bearer {token}", Origin="https://agent.example",
                 Host="notes.example.com").status == 200, "a caller holding the token may come from anywhere"
     assert app.t.Note.all().count() == 2
@@ -428,13 +428,13 @@ def test_dev_mode_answers_this_machine_only(app):
     environ["REMOTE_ADDR"] = "192.168.1.50"
     seen = {}
     b"".join(app(environ, lambda status, headers, exc=None: seen.update(status=status)))
-    assert seen["status"].startswith("403"), "jongo dev --host 0.0.0.0 must not hand the LAN a tool that writes"
+    assert seen["status"].startswith("401"), "jongo dev --host 0.0.0.0 must not hand the LAN a tool that writes"
 
 
 def test_jongo_env_production_keeps_it_locked_even_with_dev_on(app, monkeypatch):
     app.mcp(tools=[app.t.add_note])
     monkeypatch.setenv("JONGO_ENV", "production")
-    assert post(TestClient(app), CALL).status == 403
+    assert post(TestClient(app), CALL).status == 401
 
 
 def test_doctor_reports_the_mounted_endpoint(app, monkeypatch):

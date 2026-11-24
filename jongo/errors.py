@@ -515,26 +515,19 @@ CATALOGUE: dict[str, dict] = {
         "@app.channel(\"prices\")\ndef prices(request):\n    return True          # was: pass",
     ),
     "J420": _e(
-        "MCP endpoint refused the request",
-        "The MCP endpoint mounted with app.mcp() answers this machine only under `jongo dev` (reached as "
-        "localhost or 127.0.0.1). In production it "
-        "requires Authorization: Bearer $JONGO_MCP_TOKEN (at least 16 characters), and with that variable "
-        "unset it refuses everyone. A request with a browser Origin from another site is always refused.",
-        "Set JONGO_MCP_TOKEN on the server and give the same token to the MCP client as a bearer token; "
-        "locally, use `jongo mcp` (stdio) or connect to 127.0.0.1.",
+        'MCP endpoint refused the request',
+        'The MCP endpoint mounted with app.mcp() needs a bearer token: JONGO_MCP_TOKEN (every scope) or a token named in app.mcp(tokens=...) (its scopes), at least 16 characters. A request without one, or with one that matches nothing, is a 401 with WWW-Authenticate. Under `jongo dev` it also answers this machine without a token (reached as localhost or 127.0.0.1). A request with a browser Origin from another site is refused with a 403.',
+        'Set JONGO_MCP_TOKEN (or a variable named in app.mcp(tokens=...)) on the server and give the same token to the MCP client as a bearer token; locally, use `jongo mcp serve` (stdio) or connect to 127.0.0.1 under `jongo dev`.',
     ),
     "J421": _e(
-        "Unknown MCP tool",
-        "An MCP client called a tool this server doesn't offer. The jongo_* tools are always there; the app's "
-        "own @server functions are tools only when exposed (all of them under `jongo mcp`, the ones passed to "
-        "app.mcp(tools=...) over HTTP).",
-        "Call tools/list to see the tools; expose a function with app.mcp(tools=[fn]) or tools=\"all\".",
+        'Unknown MCP tool, resource or prompt',
+        "An MCP client (or `jongo mcp call`) named a tool, resource or prompt this server doesn't offer to it. Only what the app marks with @app.tool, @app.resource and @app.prompt is offered, and only to a caller holding its scopes; one outside the caller's scopes gets this same answer, so a token can't probe for what it may not use. The jongo_* tools need the scope jongo:dev; the developer server (`jongo mcp`) also offers every @server function.",
+        'Call tools/list (or `jongo mcp list`) to see what this caller may use; mark the function with @app.tool, or give the token the scope.',
     ),
     "J422": _e(
-        "Malformed MCP message",
-        "The message isn't a JSON-RPC 2.0 request the MCP server understands: invalid JSON, a batch, params or "
-        "arguments that aren't an object, or a tool argument outside what the tool accepts.",
-        "Send one JSON-RPC object per request (or per line over stdio) with \"jsonrpc\": \"2.0\", a method and object params.",
+        'Malformed MCP message',
+        "The message isn't a JSON-RPC 2.0 request the MCP server understands: invalid JSON, a batch, params or arguments that aren't an object, a 2026-07-28 request without its _meta envelope, a prompt argument that is missing or isn't text, or a list cursor that is invalid or older than the list.",
+        'Send one JSON-RPC object per request (or per line over stdio) with "jsonrpc": "2.0", a method and object params; list again from the start when a cursor is refused.',
     ),
     "J423": _e(
         'Tool definition invalid',
@@ -649,11 +642,9 @@ CATALOGUE: dict[str, dict] = {
         "Write it as \"5/minute\", \"100/hour\", \"10 per 30 seconds\", or a (count, seconds) pair.",
     ),
     "J514": _e(
-        "MCP endpoint mounted but nobody can use it",
-        "app.mcp() mounts an endpoint that, in production, only accepts Authorization: Bearer $JONGO_MCP_TOKEN. "
-        "The variable is unset or shorter than 16 characters, so every request is refused (J420).",
-        "Set JONGO_MCP_TOKEN to a long random value (python -c \"import secrets; print(secrets.token_urlsafe(32))\"), "
-        "or remove app.mcp() from the production app.",
+        'MCP endpoint token missing or too short',
+        "app.mcp() mounts an endpoint that, outside `jongo dev`, only accepts a bearer token: JONGO_MCP_TOKEN or a variable named in app.mcp(tokens=...). A token variable that is unset or shorter than 16 characters is never accepted, and with none usable every request is refused (J420). app.mcp() also refuses a tokens= entry whose key isn't an UPPER_CASE variable name (the secret never goes in the source).",
+        'Set the token variable to a long random value (python -c "import secrets; print(secrets.token_urlsafe(32))"), or remove app.mcp() from the production app.',
     ),
     "J515": _e(
         "Can't write the file or directory",

@@ -211,17 +211,7 @@ def _app_checks(app, production: bool) -> list[dict]:
         checks.append(check_result("status_endpoint", "ok", f"/_jongo/status needs {how}"))
 
     if getattr(app, "mcp_server", None) is not None:
-        mcp_token = (os.environ.get("JONGO_MCP_TOKEN") or "").strip()
-        exposed = len(app.mcp_server._app_tools())
-        what = f"{app.mcp_path} (MCP, {exposed} server function{'' if exposed == 1 else 's'} exposed)"
-        if len(mcp_token) >= 16:
-            checks.append(check_result("mcp_endpoint", "ok", f"{what} needs the JONGO_MCP_TOKEN bearer token"))
-        elif not production and app.dev and not declared_production():
-            checks.append(check_result("mcp_endpoint", "ok", f"{what} answers this machine only (dev mode)"))
-        else:
-            checks.append(check_result("mcp_endpoint", "warn",
-                                       f"{what} refuses every request: JONGO_MCP_TOKEN is "
-                                       + ("shorter than 16 characters" if mcp_token else "not set"), code="J514"))
+        checks.extend(_mcp_checks(app, production))
 
     # -- code: compile + server functions ------------------------------------------------------
     try:
@@ -266,6 +256,52 @@ def _app_checks(app, production: bool) -> list[dict]:
     else:
         checks.append(check_result("static", "ok", "no static/ directory (only needed for static files)"))
     return checks
+
+
+def _mcp_checks(app, production: bool) -> list[dict]:
+    """The MCP endpoint: who can reach it, which tokens are usable, and what it exposes."""
+    from .mcp import MIN_TOKEN
+
+    server, out = app.mcp_server, []
+    tools = server._app_tools()
+    functions = sum(1 for t in tools.values() if t.implicit)
+    marked = len(tools) - functions
+    what = f"{app.mcp_path} (MCP, {functions} server function{'' if functions == 1 else 's'} exposed" \
+        + (f", {marked} marked tool{'' if marked == 1 else 's'}" if marked else "") + ")"
+    usable = []
+    for env, scopes, _user in server._configured_tokens():
+        value = (os.environ.get(env) or "").strip()
+        if len(value) >= MIN_TOKEN:
+            usable.append(env)
+        elif env != "JONGO_MCP_TOKEN" or value:
+            # The value itself is never reported, only whether it is there and long enough.
+            out.append(check_result(f"mcp_token_{env.lower()}", "warn",
+                                    f"{env} is {'shorter than 16 characters, so it is never accepted' if value else 'not set'}"
+                                    f" (an MCP token for scopes {', '.join(scopes) or 'none'})",
+                                    f"set {env} to a long random value on the server", code="J514"))
+    if usable:
+        out.insert(0, check_result("mcp_endpoint", "ok", f"{what} needs a bearer token ({', '.join(usable)})"))
+    elif not production and app.dev and not declared_production():
+        out.insert(0, check_result("mcp_endpoint", "ok", f"{what} answers this machine only (dev mode)"))
+    else:
+        out.insert(0, check_result("mcp_endpoint", "warn",
+                                   f"{what} refuses every request: JONGO_MCP_TOKEN is "
+                                   + ("shorter than 16 characters" if (os.environ.get("JONGO_MCP_TOKEN") or "").strip()
+                                      else "not set") + (" and no tokens= variable is usable" if server.tokens else ""),
+                                   code="J514"))
+    if production and server._selection == "all":
+        out.append(check_result("mcp_all_functions", "warn",
+                                f"app.mcp(tools=\"all\") offers every @server function to agents in production",
+                                "mark the functions agents may call with @app.tool instead (nothing else is exposed)"))
+    actor = server.act_as
+    if production and actor is not None and not callable(actor) and getattr(actor, "is_admin", False):
+        open_destructive = [n for n, t in tools.items() if t.is_destructive and not t.scopes]
+        if open_destructive:
+            out.append(check_result("mcp_admin_destructive", "warn",
+                                    f"destructive tools run as an admin (act_as) and need no scope: "
+                                    f"{', '.join(sorted(open_destructive)[:5])}",
+                                    "give them scopes=[...] that only some tokens hold, or act as a lesser user"))
+    return out
 
 
 def _mentions_static(app) -> bool:

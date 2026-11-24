@@ -1097,9 +1097,9 @@ code is never reused. `jongo explain CODE` has the explanation and an example fo
 | `J410` | Channel subscription refused | Declare the channel with @app.channel('pattern') and check its guard. |
 | `J411` | Model argument names a row that doesn't exist | Check the id the browser sends (the row may have been deleted); handle the 404 in the browser. |
 | `J412` | Channel guard gave no answer | Return True to allow the subscription and False to refuse it, on every path through the guard. |
-| `J420` | MCP endpoint refused the request | Set JONGO_MCP_TOKEN on the server and give the same token to the MCP client as a bearer token; locally, use `jongo mcp` (stdio) or connect to 127.0.0.1. |
-| `J421` | Unknown MCP tool | Call tools/list to see the tools; expose a function with app.mcp(tools=[fn]) or tools="all". |
-| `J422` | Malformed MCP message | Send one JSON-RPC object per request (or per line over stdio) with "jsonrpc": "2.0", a method and object params. |
+| `J420` | MCP endpoint refused the request | Set JONGO_MCP_TOKEN (or a variable named in app.mcp(tokens=...)) on the server and give the same token to the MCP client as a bearer token; locally, use `jongo mcp serve` (stdio) or connect to 127.0.0.1 under `jongo dev`. |
+| `J421` | Unknown MCP tool, resource or prompt | Call tools/list (or `jongo mcp list`) to see what this caller may use; mark the function with @app.tool, or give the token the scope. |
+| `J422` | Malformed MCP message | Send one JSON-RPC object per request (or per line over stdio) with "jsonrpc": "2.0", a method and object params; list again from the start when a cursor is refused. |
 | `J423` | Tool definition invalid | Fix the option named in the message; on a @server function give the guards once, on @server, and put @app.tool on top. |
 | `J424` | Token lacks the scope | Give the token the scope in app.mcp(tokens={"VAR": {"scopes": [...]}}), or call with a token that holds it. |
 | `J425` | Tool result doesn't match its declared output | Return what the annotation says (e.g. note.to_dict() for a TypedDict of the note's fields), or fix the annotation. |
@@ -1125,7 +1125,7 @@ code is never reused. `jongo explain CODE` has the explanation and an example fo
 | `J511` | Unsupported Python version | Install a newer Python and recreate the virtualenv. |
 | `J512` | Can't reach the running server | Start the app (`jongo dev`) and pass its address: jongo status --url http://127.0.0.1:8000 |
 | `J513` | Rate limit can't be read | Write it as "5/minute", "100/hour", "10 per 30 seconds", or a (count, seconds) pair. |
-| `J514` | MCP endpoint mounted but nobody can use it | Set JONGO_MCP_TOKEN to a long random value (python -c "import secrets; print(secrets.token_urlsafe(32))"), or remove app.mcp() from the production app. |
+| `J514` | MCP endpoint token missing or too short | Set the token variable to a long random value (python -c "import secrets; print(secrets.token_urlsafe(32))"), or remove app.mcp() from the production app. |
 | `J515` | Can't write the file or directory | Pass a path inside a directory that exists and that you can write to (create it first with mkdir -p), with a shorter name if the system says it is too long. |
 | `J516` | Rust accelerator installed but not used | Reinstall it to match: pip install -U "jongo[fast]" (or pip uninstall jongo-speedups to stop the warning). |
 

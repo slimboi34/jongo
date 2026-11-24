@@ -79,6 +79,11 @@ _NAME_BEARING = {"tools/call": "name", "prompts/get": "name", "resources/read": 
 
 _NO_ARGS = {"type": "object", "properties": {}, "additionalProperties": False}
 _LOOPBACK = ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+#: Every configured token is compared with this, all of them on every request (no early exit).
+_compare = hmac.compare_digest
+#: The shortest token ever accepted; a shorter one is ignored (and ``jongo doctor`` says so, J514).
+MIN_TOKEN = 16
+_ENV_NAME = __import__("re").compile(r"[A-Z][A-Z0-9_]*")
 
 
 class _RpcError(Exception):
@@ -157,6 +162,12 @@ class McpServer:
         detail: include exception messages, file and line in tool errors when the app's own
             code raises. Defaults to dev mode (and never when ``JONGO_ENV=production``).
         principal: who a stdio or in-process caller is (default: every scope, anonymous).
+        tokens: bearer tokens for HTTP, ``{ENV_VAR_NAME: {"scopes": [...], "user": name}}``:
+            each key names an environment variable holding the secret, never the secret.
+            ``JONGO_MCP_TOKEN`` keeps working and holds every scope.
+        auth: ``auth(request, token) -> Principal | None``, for tokens kept elsewhere (the
+            app's own table, RFC 7662 introspection). Called only when no configured token matches.
+        rate_limit: a cap on the HTTP endpoint per caller and address, on top of each tool's own.
         dev_tools: the ``jongo_*`` tools and ``jongo://`` resources: ``None`` offers them to a
             principal holding ``jongo:dev``, ``True`` to everyone, ``False`` to nobody.
         read_only: offer only read-only tools (the ``jongo_*`` tools and tools marked
@@ -173,8 +184,18 @@ class McpServer:
 
     def __init__(self, app, *, tools="all", act_as=None, detail: bool | None = None, principal: Principal | None = None,
                  dev_tools: bool | None = None, read_only: bool = False, page_size: int = 100,
-                 instructions: str | None = None, name: str | None = None):
+                 instructions: str | None = None, name: str | None = None, tokens: dict | None = None, auth=None,
+                 rate_limit=None):
+        from .ratelimit import parse as _parse_rate
+
         self.app = app
+        self.tokens = _parse_tokens(tokens)
+        if auth is not None and not callable(auth):
+            raise JongoError("auth= takes a function auth(request, token) -> Principal | None", code="J514")
+        self.auth = auth
+        self.rate_limit = _parse_rate(rate_limit)
+        #: Where ``app.mcp()`` mounted this server (None for stdio and in-process use).
+        self.path = None
         self.act_as = act_as
         self.detail = detail
         self.principal = principal or LOCAL
@@ -684,32 +705,86 @@ class McpServer:
 
     # -- HTTP ------------------------------------------------------------------------------
 
-    def allowed(self, request) -> bool:
-        """Whether an HTTP request may use the endpoint (see the module docstring)."""
-        token = (os.environ.get("JONGO_MCP_TOKEN") or "").strip()
-        supplied = request.headers.get("authorization") or ""
-        if len(token) >= 16 and hmac.compare_digest(supplied.encode(), f"Bearer {token}".encode()):
-            return True
+    def _configured_tokens(self) -> list:
+        """``(env name, scopes, user)`` for every token this endpoint accepts."""
+        return [("JONGO_MCP_TOKEN", ("*",), None), *self.tokens]
+
+    def _match_token(self, supplied: str) -> Principal | None:
+        """The principal whose token is ``supplied``. Every token is compared, every time."""
+        found = None
+        given = supplied.encode("utf-8", "replace")
+        for env, scopes, user in self._configured_tokens():
+            value = (os.environ.get(env) or "").strip()
+            matched = _compare(given, value.encode("utf-8", "replace"))
+            if matched and len(value) >= MIN_TOKEN and found is None:
+                found = Principal(env, scopes, user)
+        return found
+
+    def authenticate(self, request) -> tuple[Principal | None, int | None]:
+        """Who an HTTP request is: ``(principal, None)``, or ``(None, 401 or 403)``.
+
+        In order: a valid bearer token (``JONGO_MCP_TOKEN``, a ``tokens=`` entry, or ``auth=``)
+        is that principal, from anywhere; a foreign or ``null`` ``Origin`` is refused (403);
+        a token that matches nothing is refused (401); with no token, ``jongo dev`` answers
+        this machine only (the peer address and the ``Host`` both local); anything else is 401.
+        A token is never read from the query string, and a cookie carries no authority here.
+        """
+        supplied = request.headers.get("authorization")
+        bearer = None
+        if supplied is not None:
+            scheme, _, rest = supplied.strip().partition(" ")
+            bearer = rest.strip() if scheme.lower() == "bearer" and rest.strip() else ""
+        if bearer:
+            principal = self._match_token(bearer)
+            if principal is None and self.auth is not None:
+                try:
+                    found = self.auth(request, bearer)
+                except Exception as exc:  # a broken auth= refuses; it must not open the door
+                    from . import log as jlog
+
+                    jlog.get_logger("mcp").error("auth= raised %s; the request is refused", type(exc).__name__)
+                    found = None
+                principal = found if isinstance(found, Principal) else None
+            if principal is not None:
+                return principal, None
         origin = request.headers.get("origin")
         if origin is not None and (origin == "null" or urllib.parse.urlsplit(origin).netloc != request.host):
-            return False  # a web page on another site, reaching for a local server
+            return None, 403  # a web page on another site, reaching for a local server
+        if supplied is not None:
+            return None, 401  # a token that matches nothing is refused, even on this machine
         # Dev mode, no token: this machine only. Both ends are checked: the peer address, and
         # the Host the client asked for, because a page that rebinds its own domain to
         # 127.0.0.1 connects from loopback but still names its domain in Host.
-        return (self.app._status_open() and request.remote_addr in _LOOPBACK
-                and _hostname(request.host) in _LOCAL_NAMES)
+        if self.app._status_open() and request.remote_addr in _LOOPBACK and _hostname(request.host) in _LOCAL_NAMES:
+            return self.principal, None
+        return None, 401
+
+    def allowed(self, request) -> bool:
+        """Whether an HTTP request may use the endpoint (see :meth:`authenticate`)."""
+        return self.authenticate(request)[0] is not None
 
     def http(self, request):
         """The route handler behind ``app.mcp()``: one JSON-RPC message in, one response out."""
         from .http import Response, json_response
+        from .ratelimit import _address
+        from .ratelimit import check as _check_rate
 
         headers = {"Cache-Control": "no-store"}
-        if not self.allowed(request):
-            raise HTTPError(
-                403, "The MCP endpoint needs the bearer token in production, and only answers this machine "
-                     "under `jongo dev`.", code="J420")
+        principal, refused = self.authenticate(request)
+        if refused == 403:
+            raise HTTPError(403, "The MCP endpoint refuses requests from a web page on another site.", code="J420")
+        if refused:
+            error = {"type": "HTTPError", "message": "The MCP endpoint needs a bearer token (JONGO_MCP_TOKEN or one "
+                                                     "named in app.mcp(tokens=...)), and only answers this machine "
+                                                     "without one under `jongo dev`.",
+                     "code": "J420", "hint": hint_for("J420"), "request_id": getattr(request, "request_id", None)}
+            request.error_code = "J420"
+            return json_response({"error": error}, 401, {**headers, "WWW-Authenticate": 'Bearer realm="jongo-mcp"'})
         if request.method != "POST":
             return Response(b"", 405, {"Allow": "POST", **headers}, content_type=None)
+        if self.rate_limit is not None:
+            _check_rate(request, self.rate_limit, f"mcp {self.path or '/_jongo/mcp'}",
+                        identities=[f"principal:{principal.name}", f"ip:{_address(request)}"])
         try:
             message = json.loads(request.body or b"null")
         except (ValueError, RecursionError):  # RecursionError: nested deeper than json's C decoder goes
@@ -719,7 +794,7 @@ class McpServer:
             return json_response(_error(None, _INVALID_REQUEST, "send one JSON-RPC message per request "
                                                                  "(batches aren't supported)", "J422"), 400, headers)
         lowered = {k.lower(): v for k, v in request.headers.items()}
-        call = _Call(transport="http", principal=self.principal, request=request, headers=lowered)
+        call = _Call(transport="http", principal=principal, request=request, headers=lowered)
         streamed = self._maybe_stream(message, call, headers)
         if streamed is not None:
             return streamed
@@ -834,6 +909,34 @@ class _SseBody:
 
 def _frame(message: dict) -> bytes:
     return ("event: message\ndata: " + json.dumps(message, separators=(",", ":"), default=str) + "\n\n").encode()
+
+
+def _parse_tokens(tokens) -> list:
+    """``tokens=`` as ``[(env name, scopes, user)]``, refusing anything that looks like a secret in the source."""
+    if tokens is None:
+        return []
+    if not isinstance(tokens, dict):
+        raise JongoError("tokens= is a dict: {ENV_VAR_NAME: {\"scopes\": [...], \"user\": name}}", code="J514")
+    out = []
+    for env, spec in tokens.items():
+        if not isinstance(env, str) or not _ENV_NAME.fullmatch(env) or env == "JONGO_MCP_TOKEN":
+            raise JongoError(f"tokens= keys are names of environment variables (UPPER_CASE), never the secret; "
+                             f"got {env[:4] + '…' if isinstance(env, str) else env!r}", code="J514",
+                             hint='app.mcp(tokens={"NOTES_AGENT_TOKEN": {"scopes": ["notes:read"]}}) and set '
+                                  "NOTES_AGENT_TOKEN on the server")
+        spec = spec or {}
+        if not isinstance(spec, dict) or set(spec) - {"scopes", "user"}:
+            raise JongoError(f"tokens[{env!r}] is {{\"scopes\": [...], \"user\": name}}", code="J514")
+        scopes = spec.get("scopes") or ()
+        if isinstance(scopes, str):
+            scopes = [scopes]
+        if not all(isinstance(x, str) and x for x in scopes):
+            raise JongoError(f"tokens[{env!r}][\"scopes\"] is a list of scope names", code="J514")
+        user = spec.get("user")
+        if user is not None and not isinstance(user, str):
+            raise JongoError(f"tokens[{env!r}][\"user\"] is a username", code="J514")
+        out.append((env, tuple(scopes), user))
+    return out
 
 
 def _id_key(request_id):
