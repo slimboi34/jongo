@@ -438,7 +438,8 @@ class McpServer:
             return _result({"dry_run": True, "tool": name, "arguments": outcome.value,
                             "destructive": tool.is_destructive}, wrap=False)
         wrap = tool.wraps()
-        return _result(outcome.value, wrap=(not isinstance(outcome.value, dict)) if wrap is None else wrap)
+        meta = {"jongo/truncated": True} if outcome.truncated else None
+        return _result(outcome.value, wrap=(not isinstance(outcome.value, dict)) if wrap is None else wrap, meta=meta)
 
     def _read(self, uri, call: _Call) -> dict:
         """``resources/read``: a ``jongo://`` resource or one of the app's."""
@@ -468,8 +469,18 @@ class McpServer:
                 raise _RpcError(*unknown) from None
             raise _RpcError(_INVALID_PARAMS, exc.message, exc.code) from None
         except JongoError as exc:
-            raise _RpcError(_INTERNAL if exc.code == "J430" else _INVALID_PARAMS, str(exc), exc.code) from None
+            guard = getattr(exc, "guard", None)
+            if guard is not None or type(exc).__name__ == "GuardError":
+                error = failure(self.app, exc, False)
+                raise _RpcError(_INTERNAL, error["message"], error["code"]) from None
+            number = _INTERNAL if exc.code in ("J430", "J455", "J456", "J457") else _INVALID_PARAMS
+            raise _RpcError(number, str(exc), exc.code) from None
         except Exception as exc:
+            from .guard import GuardError
+
+            if isinstance(exc, GuardError):
+                error = failure(self.app, exc, False)
+                raise _RpcError(_INTERNAL, error["message"], error["code"]) from None
             if "DoesNotExist" in {c.__name__ for c in type(exc).__mro__}:
                 raise _RpcError(*unknown) from None
             detail = self.app._status_open() if self.detail is None else self.detail
@@ -1156,6 +1167,32 @@ def _read_resource(server, uri: str) -> str:
 #: Methods a stdio server runs on its worker pool, so the reader keeps reading (and a
 #: ``notifications/cancelled`` can arrive) while they run.
 _POOLED = ("tools/call", "resources/read", "prompts/get")
+#: The longest stdio line read (bytes, without the newline); a longer one is answered -32700/J458.
+MAX_LINE = 4 * 1024 * 1024
+_TOO_LONG = object()
+
+
+def _read_lines(reader, cap: int):
+    """The lines of ``reader``, each at most ``cap`` bytes: a longer line is read to its end in
+    pieces, discarded, and yielded as :data:`_TOO_LONG`. Never holds more than ``cap`` + 1 bytes."""
+    readline = getattr(reader, "readline", None)
+    if readline is None:  # an iterable of lines (tests)
+        for line in reader:
+            yield _TOO_LONG if len(line.rstrip(b"\r\n" if isinstance(line, bytes) else "\r\n")) > cap else line
+        return
+    while True:
+        line = readline(cap + 1)
+        if not line:
+            return
+        newline = b"\n" if isinstance(line, bytes) else "\n"
+        if line.endswith(newline) or len(line) <= cap:  # a whole line of at most cap bytes (or the last one)
+            yield line
+            continue
+        while not line.endswith(newline):  # over the cap: read the rest of it in pieces and drop it
+            line = readline(65536)
+            if not line:
+                break
+        yield _TOO_LONG
 
 
 def _parse_line(line):
@@ -1198,7 +1235,7 @@ def _stdio_reply(server: McpServer, line) -> dict | None:
     return _handle_on(server, message, lambda: _Call(transport="stdio", principal=server.principal))
 
 
-def serve_stdio(server: McpServer, stdin=None, stdout=None, *, workers: int = 4) -> None:
+def serve_stdio(server: McpServer, stdin=None, stdout=None, *, workers: int = 4, max_line: int = MAX_LINE) -> None:
     """Speak MCP over stdin/stdout until the input closes: one JSON message per line.
 
     This is what ``jongo mcp`` and ``jongo mcp serve`` run. stdin and stdout are read and
@@ -1279,7 +1316,11 @@ def serve_stdio(server: McpServer, stdin=None, stdout=None, *, workers: int = 4)
             write(reply)
 
     try:
-        for raw in reader:
+        for raw in _read_lines(reader, max_line):
+            if raw is _TOO_LONG:
+                write(_error(None, _PARSE_ERROR, f"the line is longer than {max_line} bytes and was discarded",
+                             "J458"))
+                continue
             message, error = _parse_line(raw)
             if message is None:
                 if error is not None:

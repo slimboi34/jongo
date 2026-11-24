@@ -242,7 +242,7 @@ class Secret:
                     except OSError:
                         value, source = None, "file_unreadable"
             self._value, self._source, self._loaded = (value or None), source, True
-            if value:
+            if value and not _PLACEHOLDERS.match(value.strip()):  # a placeholder isn't a secret: don't scrub it
                 REDACTOR.add(self.name, value)
                 stripped = value.strip()
                 if stripped != value:

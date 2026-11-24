@@ -259,6 +259,10 @@ class ServerFunction:
             result = _run_sync(result)
         return result
 
+    def call_raw(self, bound: inspect.BoundArguments):
+        """Run the function with arguments from :meth:`bind`; an async function's awaitable is returned."""
+        return self.fn(*bound.args, **bound.kwargs)
+
     def invoke(self, request, args, kwargs):
         """Validate browser-supplied arguments and call the function."""
         self.check_access(request)

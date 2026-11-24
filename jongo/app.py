@@ -191,6 +191,10 @@ class Jongo:
             already has a ``Content-Security-Policy``, as ``frame-ancestors``.
         trust_proxy: trust ``X-Forwarded-Proto``/``X-Forwarded-For`` (only behind a proxy you
             control).
+        tool_timeout, tool_max_output, tool_max_concurrent: limits on every ``@app.tool`` call:
+            60 seconds, 1 MiB of encoded result and 8 calls at once by default (``J455``,
+            ``J456``, ``J457``). A tool may set its own ``timeout=`` and ``max_output=``; ``None``
+            here means no limit.
     """
 
     def __init__(
@@ -210,8 +214,20 @@ class Jongo:
         trust_proxy: bool = False,
         allowed_hosts=None,
         frame_options: str | None = "SAMEORIGIN",
+        tool_timeout: float | None = 60.0,
+        tool_max_output: int | None = 1_048_576,
+        tool_max_concurrent: int | None = 8,
     ):
         self.name = name or "app"
+        #: Limits on every @app.tool call (each tool may set its own timeout= and max_output=):
+        #: seconds, bytes of the encoded result, and calls at once (None: no limit).
+        for label, value in (("tool_timeout", tool_timeout), ("tool_max_output", tool_max_output),
+                             ("tool_max_concurrent", tool_max_concurrent)):
+            if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0):
+                raise ValueError(f"{label} is a number above 0, or None for no limit")
+        self.tool_timeout = float(tool_timeout) if tool_timeout is not None else None
+        self.tool_max_output = int(tool_max_output) if tool_max_output is not None else None
+        self.tool_max_concurrent = int(tool_max_concurrent) if tool_max_concurrent is not None else None
         module = sys.modules.get(name) if name else None
         if root is not None:
             self.root = Path(root).resolve()
@@ -967,7 +983,8 @@ class Jongo:
 
     def tool(self, fn=None, *, name=None, title=None, description=None, read_only=False, destructive=None,
              idempotent=False, open_world=False, scopes=(), login_required=False, admin_required=False,
-             rate_limit=None, surfaces=("mcp", "cli"), confirm=None, examples=(), output=True):
+             rate_limit=None, surfaces=("mcp", "cli"), confirm=None, examples=(), output=True, timeout=None,
+             max_output=None, on_overflow="error"):
         """Mark a function as a tool for AI agents: an MCP tool and a command of the app's CLI.
 
         Nothing is a tool unless it is marked. On a ``@server`` function (put ``@app.tool``
@@ -992,6 +1009,11 @@ class Jongo:
             examples: argument dicts, shown in help and the manifest and checked by ``jongo check``.
             output: True derives ``outputSchema`` from the return annotation, False omits it,
                 a dict is used as given. Results are checked against it (``J425``).
+            timeout: seconds the call may take (default: the app's ``tool_timeout``, 60). Past
+                it the caller gets ``J455`` and ``ctx.cancelled`` turns true.
+            max_output: bytes the encoded result may take (default: the app's
+                ``tool_max_output``, 1 MiB); more is ``J456``, or with ``on_overflow="truncate"``
+                a str is cut (a list loses its last items) and the result is marked truncated.
 
         A parameter named ``ctx`` receives a :class:`jongo.tools.ToolContext` (progress,
         logging, cancellation, ``dry_run``); one named ``request`` receives the request.
@@ -1011,12 +1033,14 @@ class Jongo:
             return define_tool(self, f, name=name, title=title, description=description, read_only=read_only,
                                destructive=destructive, idempotent=idempotent, open_world=open_world, scopes=scopes,
                                login_required=login_required, admin_required=admin_required, rate_limit=rate_limit,
-                               surfaces=surfaces, confirm=confirm, examples=examples, output=output)
+                               surfaces=surfaces, confirm=confirm, examples=examples, output=output, timeout=timeout,
+                               max_output=max_output, on_overflow=on_overflow)
 
         return decorator(fn) if fn is not None else decorator
 
     def resource(self, uri: str, *, name=None, title=None, description=None, mime_type=None, scopes=(),
-                 login_required=False, admin_required=False, list=None):  # noqa: A002 - the documented name
+                 login_required=False, admin_required=False, list=None, timeout=None,  # noqa: A002
+                 max_output=None):
         """Declare an MCP resource: app data an agent can read by URI.
 
         A URI without braces is a fixed resource (``resources/list``); ``{name}`` variables
@@ -1031,6 +1055,7 @@ class Jongo:
             scopes: what an MCP token must hold to see and read it.
             list: for a template, a function returning the concrete resources (dicts with
                 ``uri``, ``name`` and optionally ``title``/``description``) to list.
+            timeout, max_output: as on ``@app.tool`` (default: the app's tool limits).
 
         Example::
 
@@ -1044,7 +1069,7 @@ class Jongo:
         def decorator(f):
             return define_resource(self, f, uri, name=name, title=title, description=description,
                                    mime_type=mime_type, scopes=scopes, login_required=login_required,
-                                   admin_required=admin_required, list=list)
+                                   admin_required=admin_required, list=list, timeout=timeout, max_output=max_output)
 
         return decorator
 

@@ -163,21 +163,51 @@ class ToolContext:
         self._token = progress_token
         self._log_level = log_level if log_level in LOG_LEVELS else None
         self._cancel = cancel if cancel is not None else threading.Event()
+        self._expired = threading.Event()  # the call's deadline passed (not a cancel from the caller)
         self._on_progress = on_progress
         self._last = None          # the last progress value accepted
         self._sent_at = float("-inf")
         self._pending = None       # a progress update held back by the rate cap
         self._lock = threading.Lock()
+        #: When the call must be over (a ``time.monotonic()`` instant), or None when unlimited.
+        self.deadline: float | None = None
+
+    def remaining(self) -> float | None:
+        """Seconds left before the call's deadline (None when it has none). Long work checks it."""
+        return None if self.deadline is None else max(self.deadline - time.monotonic(), 0.0)
+
+    def run_in_thread(self, fn, *args, **kwargs):
+        """Run ``fn`` on a new thread that carries this call's context (its deadline, strict-mode
+        scope and audit trail), returning a ``concurrent.futures.Future``. A thread started any
+        other way is not watched by strict mode."""
+        import concurrent.futures
+
+        future: concurrent.futures.Future = concurrent.futures.Future()
+        context = contextvars.copy_context()
+
+        def work():
+            if not future.set_running_or_notify_cancel():
+                return
+            try:
+                future.set_result(context.run(fn, *args, **kwargs))
+            except BaseException as exc:  # noqa: BLE001 - handed to the caller
+                future.set_exception(exc)
+
+        threading.Thread(target=work, daemon=True, name="jongo-tool-thread").start()
+        return future
 
     @property
     def cancelled(self) -> bool:
-        """True once the caller has cancelled this call (or disconnected)."""
-        return self._cancel.is_set()
+        """True once the caller has cancelled this call (or disconnected), or its deadline has passed."""
+        return self._cancel.is_set() or self._expired.is_set()
 
     def check_cancelled(self) -> None:
-        """Raise :class:`Cancelled` (``J431``) if the call has been cancelled."""
+        """Raise :class:`Cancelled` (``J431``) if the call has been cancelled, or ``J455`` if it ran
+        past its deadline."""
         if self._cancel.is_set():
             raise Cancelled("the call was cancelled", code="J431")
+        if self._expired.is_set():
+            raise JongoError("the call ran past its time limit", code="J455", hint=hint_for("J455"))
 
     def progress(self, done, total=None, message: str | None = None) -> None:
         """Report progress: ``done`` of ``total`` (either may be a float), with an optional message.
@@ -298,8 +328,14 @@ class Tool:
 
     def __init__(self, app, function, *, name: str, title: str | None, description: str, read_only: bool,
                  destructive: bool | None, idempotent: bool, open_world: bool, scopes, surfaces, confirm: str | None,
-                 examples, output, implicit: bool = False):
+                 examples, output, implicit: bool = False, timeout: float | None = None,
+                 max_output: int | None = None, on_overflow: str = "error"):
         self.app = app
+        #: Seconds the call may take (None: the app's tool_timeout), bytes its encoded result may
+        #: take (None: the app's tool_max_output), and what happens past that ("error" or "truncate").
+        self.timeout = timeout
+        self.max_output = max_output
+        self.on_overflow = on_overflow
         #: The :class:`jongo.rpc.ServerFunction` that validates and runs the call.
         self.function = function
         self.name = name
@@ -393,7 +429,8 @@ class Tool:
 
 def define_tool(app, fn, *, name=None, title=None, description=None, read_only=False, destructive=None,
                 idempotent=False, open_world=False, scopes=(), login_required=False, admin_required=False,
-                rate_limit=None, surfaces=SURFACES, confirm=None, examples=(), output=True):
+                rate_limit=None, surfaces=SURFACES, confirm=None, examples=(), output=True, timeout=None,
+                max_output=None, on_overflow="error"):
     """What ``@app.tool`` does; see :meth:`jongo.Jongo.tool`."""
     from .rpc import ServerFunction
 
@@ -446,12 +483,26 @@ def define_tool(app, fn, *, name=None, title=None, description=None, read_only=F
         raise _invalid(target, f"{name}: output= is True, False or a JSON Schema dict")
     if function.ctx_param is None and "ctx" in function.signature.parameters:
         function.ctx_param = "ctx"
+    timeout, max_output = _limits(target, name, timeout, max_output)
+    if on_overflow not in ("error", "truncate"):
+        raise _invalid(target, f'{name}: on_overflow= is "error" or "truncate"')
     tool = Tool(app, function, name=name, title=title, description=text, read_only=read_only,
                 destructive=destructive, idempotent=idempotent, open_world=open_world, scopes=scopes,
-                surfaces=surfaces, confirm=confirm, examples=examples, output=output)
+                surfaces=surfaces, confirm=confirm, examples=examples, output=output, timeout=timeout,
+                max_output=max_output, on_overflow=on_overflow)
     function.tool = tool
     app.tools[name] = tool
     return function
+
+
+def _limits(fn, name, timeout, max_output, code: str = "J423"):
+    """``timeout=`` and ``max_output=`` checked: a positive number of seconds and of bytes, or None."""
+    if timeout is not None and (isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0):
+        raise _invalid(fn, f"{name}: timeout= is a number of seconds above 0 (or None for the app's default)",
+                       code=code)
+    if max_output is not None and (isinstance(max_output, bool) or not isinstance(max_output, int) or max_output < 1):
+        raise _invalid(fn, f"{name}: max_output= is a number of bytes (or None for the app's default)", code=code)
+    return (float(timeout) if timeout is not None else None), max_output
 
 
 def implicit_tool(app, function, name: str) -> Tool:
@@ -482,10 +533,13 @@ class Outcome:
     exit status.
     """
 
-    __slots__ = ("ok", "value", "error", "dry_run")
+    __slots__ = ("ok", "value", "error", "dry_run", "truncated", "output_bytes", "untrusted")
 
     def __init__(self, ok: bool, value=None, error: dict | None = None, dry_run: bool = False):
         self.ok, self.value, self.error, self.dry_run = ok, value, error, dry_run
+        self.truncated = False
+        self.output_bytes = 0
+        self.untrusted = False
 
     def __repr__(self):
         return f"<Outcome ok {self.value!r}>" if self.ok else f"<Outcome error {self.error.get('code')}>"
@@ -561,11 +615,15 @@ def failure(app, exc: BaseException, detail: bool, *, surface: str = "mcp", tool
         error["status"] = 500
     if getattr(exc, "retry_after", None):
         error["retry_after"] = exc.retry_after
+    if code in _LIMIT_CODES:  # a limit (contract 10.3): which capability, and whether a retry can help
+        error["capability"] = "limit"
+        error["retryable"] = code in ("J455", "J457")
+        error["status"] = {"J455": 504, "J456": 413, "J457": 429, "J458": 413}[code]
     if detail and not expected:
         file, line = app_location(exc, app.root)
         if file:
             error["file"], error["line"] = file, line
-        error["traceback"] = redact("".join(traceback.format_exception(exc))[-4000:], 4000)
+        error["traceback"] = redact(_trace(exc), 4100)
     error["explain"] = f"jongo explain {code}"
     if not expected:
         try:
@@ -576,6 +634,15 @@ def failure(app, exc: BaseException, detail: bool, *, surface: str = "mcp", tool
         if surface != "cli":  # the CLI's envelope already carries it (and --debug shows the traceback)
             _log_failure(exc, code, tool, surface)
     return error
+
+
+_LIMIT_CODES = ("J455", "J456", "J457", "J458")
+
+
+def _trace(exc: BaseException) -> str:
+    """The traceback text, its head and tail kept when it is long (the head says what it is)."""
+    text = "".join(traceback.format_exception(exc))
+    return text if len(text) <= 4000 else text[:1000] + "\n  ...\n" + text[-3000:]
 
 
 def _log_refusal(error: dict, tool: str | None, surface: str) -> None:
@@ -596,7 +663,7 @@ def _log_failure(exc: BaseException, code: str, tool: str | None, surface: str) 
     from .monitor import redact
 
     try:
-        trace = redact("".join(traceback.format_exception(exc))[-4000:], 4000)
+        trace = redact(_trace(exc), 4100)
         text = redact(f"{type(exc).__name__}: {exc}", 2000)
         jlog.get_logger("tools").error("tool %s failed [%s] on %s: %s\n%s", tool or "?", code, surface, text,
                                        trace.rstrip(), extra=jlog.fields(code=code, tool=tool, surface=surface))
@@ -679,8 +746,7 @@ def run_tool(app, tool: Tool, arguments: dict, *, request, principal: Principal,
         bound = function.bind(request, [], arguments, ctx)
         if dry_run:
             return Outcome(True, _shown_arguments(function, bound), dry_run=True)
-        with _calling(tool.name):
-            result = function.call(bound)
+        result = run_limited(app, tool.name, lambda: function.call_raw(bound), tool_timeout(app, tool), ctx)
         ctx.flush()
         if isinstance(result, Response):
             location = result.headers.get("Location")
@@ -692,6 +758,7 @@ def run_tool(app, tool: Tool, arguments: dict, *, request, principal: Principal,
         except JongoError as exc:
             raise JongoError(f"{tool.name}() returned something that isn't JSON: {exc}", code="J430",
                              hint=hint_for("J430")) from None
+        value, truncated, size = _cap_output(tool, value, tool_max_output(app, tool))
         value = _out(value)  # every text leaving a tool: secrets scrubbed, invisible characters removed
         schema = tool.value_schema()
         if schema is not None:
@@ -706,9 +773,147 @@ def run_tool(app, tool: Tool, arguments: dict, *, request, principal: Principal,
                                                    tool.name, problems[0], extra=jlog.fields(code="J425"))
                     message = "Server error"
                 raise JongoError(message, code="J425", hint=hint_for("J425") if detail else None)
-        return Outcome(True, value)
+        outcome = Outcome(True, value)
+        outcome.truncated, outcome.output_bytes = truncated, size
+        return outcome
     except Exception as exc:  # noqa: BLE001 - every failure becomes data
         return Outcome(False, error=failure(app, exc, detail, surface=surface, tool=tool.name))
+
+
+# ---------------------------------------------------------------------------------- limits --
+
+#: Extra time the caller waits past a deadline, so a helper that stops exactly at the deadline
+#: (an upstream, a program) reports its own error instead of racing the tool's.
+DEADLINE_GRACE = 0.25
+
+
+def tool_timeout(app, tool) -> float | None:
+    return tool.timeout if tool.timeout is not None else getattr(app, "tool_timeout", None)
+
+
+def tool_max_output(app, tool) -> int | None:
+    return tool.max_output if tool.max_output is not None else getattr(app, "tool_max_output", None)
+
+
+def _slots(app):
+    slots = getattr(app, "_tool_slots", None)
+    if slots is None:
+        limit = getattr(app, "tool_max_concurrent", None)
+        slots = threading.BoundedSemaphore(limit) if limit else False
+        app._tool_slots = slots
+    return slots
+
+
+def run_limited(app, name: str, call, timeout: float | None, ctx=None):
+    """Step 7 of :func:`run_tool`: ``call()`` under the app's concurrency cap and the call's deadline.
+
+    The function runs on its own thread (carrying this context), and the caller waits for it
+    until the deadline. Past it, the caller is answered ``J455`` at once and the call is
+    marked cancelled; the thread can't be killed, so it keeps its slot until it returns, and
+    when every slot is held the app answers ``J457`` (never unbounded threads). Guard helpers
+    used inside stop at the deadline. An async function is cancelled by asyncio's own timeout.
+    """
+    import concurrent.futures
+
+    slots = _slots(app)
+    if slots and not slots.acquire(blocking=False):
+        raise JongoError(f"{name}: the server is already running {app.tool_max_concurrent} tool calls (including "
+                         "ones that timed out and haven't returned yet)", code="J457", hint=hint_for("J457"))
+    deadline = time.monotonic() + timeout if timeout else None
+    if ctx is not None:
+        ctx.deadline = deadline
+    future: concurrent.futures.Future = concurrent.futures.Future()
+    context = contextvars.copy_context()
+
+    def work():
+        from .guard import deadline_scope
+
+        try:
+            with worker_scope(), _calling(name), deadline_scope(deadline):
+                result = call()
+                if inspect.isawaitable(result):
+                    result = _await_until(result, deadline, name)
+            future.set_result(result)
+        except BaseException as exc:  # noqa: BLE001 - handed to the caller
+            future.set_exception(exc)
+        finally:
+            if slots:
+                slots.release()
+
+    thread = threading.Thread(target=context.run, args=(work,), daemon=True, name=f"jongo-tool-{name}")
+    try:
+        thread.start()
+    except RuntimeError:  # can't start a thread (interpreter shutting down): run it here
+        if slots:
+            slots.release()
+        return call()
+    try:
+        return future.result(None if deadline is None else timeout + DEADLINE_GRACE)
+    except concurrent.futures.TimeoutError:
+        if ctx is not None:
+            ctx._expired.set()
+        app._abandoned = getattr(app, "_abandoned", 0) + 1
+        raise JongoError(f"{name} ran past its {timeout:g} s limit; the caller was answered and the call marked "
+                         "cancelled", code="J455", hint=hint_for("J455")) from None
+
+
+def _await_until(awaitable, deadline, name):
+    import asyncio
+
+    async def bounded():
+        if deadline is None:
+            return await awaitable
+        try:
+            return await asyncio.wait_for(awaitable, max(deadline - time.monotonic(), 0.001))
+        except asyncio.TimeoutError:
+            raise JongoError(f"{name} ran past its time limit", code="J455", hint=hint_for("J455")) from None
+
+    return asyncio.run(bounded())
+
+
+def _measure(value, limit: int) -> int:
+    """Bytes of ``value`` as compact JSON, stopping (with limit + 1) as soon as it passes ``limit``."""
+    if isinstance(value, str) and len(value) > limit:
+        return limit + 1
+    total = 0
+    encoder = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), default=str, check_circular=False)
+    for chunk in encoder.iterencode(value):
+        total += len(chunk) if chunk.isascii() else len(chunk.encode("utf-8"))
+        if total > limit:
+            return limit + 1
+    return total
+
+
+def _cap_output(tool, value, limit: int | None):
+    """``(value, truncated, size)``: the value within ``limit`` bytes, cut when the tool allows it, else J456."""
+    if not limit:
+        return value, False, 0
+    size = _measure(value, limit)
+    if size <= limit:
+        return value, False, size
+    if tool.on_overflow == "truncate":
+        if isinstance(value, str):
+            low, high = 0, min(len(value), limit)
+            while low < high:  # the longest prefix that fits, cut on a character boundary
+                mid = (low + high + 1) // 2
+                if _measure(value[:mid], limit) <= limit:
+                    low = mid
+                else:
+                    high = mid - 1
+            cut = value[:low]
+            return cut, True, _measure(cut, limit)
+        if isinstance(value, list):
+            low, high = 0, len(value)
+            while low < high:
+                mid = (low + high + 1) // 2
+                if _measure(value[:mid], limit) <= limit:
+                    low = mid
+                else:
+                    high = mid - 1
+            cut = value[:low]
+            return cut, True, _measure(cut, limit)
+    raise JongoError(f"{tool.name}() returned more than {limit} bytes; nothing was sent", code="J456",
+                     hint="page it or narrow the query (or set max_output= / on_overflow=\"truncate\" on @app.tool)")
 
 
 # ------------------------------------------------------------------------------- resources --
@@ -722,8 +927,11 @@ class Resource:
     """One ``@app.resource``: a fixed URI, or a URI template with ``{name}`` variables."""
 
     def __init__(self, app, fn, uri: str, *, name: str, title, description: str, mime_type, scopes, login_required,
-                 admin_required, lister, variables: list[str]):
+                 admin_required, lister, variables: list[str], timeout: float | None = None,
+                 max_output: int | None = None):
         self.app = app
+        self.timeout = timeout
+        self.max_output = max_output
         self.fn = fn
         self.uri = uri
         self.name = name
@@ -788,13 +996,16 @@ class Resource:
         params = inspect.signature(self.fn).parameters
         if "request" in params and "request" not in kwargs:
             kwargs["request"] = request
-        with _calling(self.name):
-            result = self.fn(**kwargs)
-            if inspect.isawaitable(result):
-                from .rpc import _run_sync
-
-                result = _run_sync(result)
+        result = run_limited(self.app, self.name, lambda: self.fn(**kwargs),
+                             self.timeout if self.timeout is not None else getattr(self.app, "tool_timeout", None))
+        limit = self.max_output if self.max_output is not None else getattr(self.app, "tool_max_output", None)
+        if limit and isinstance(result, (bytes, bytearray, str)) and len(result) > limit:
+            raise JongoError(f"resource {self.uri} is more than {limit} bytes", code="J456",
+                             hint="read a narrower resource, or raise max_output= on @app.resource")
         if isinstance(result, str):
+            if limit and _measure(result, limit) > limit:
+                raise JongoError(f"resource {self.uri} is more than {limit} bytes", code="J456",
+                                 hint="read a narrower resource, or raise max_output= on @app.resource")
             return [{"uri": uri, "mimeType": self.mime_type or "text/plain", "text": _out(result)}]
         if isinstance(result, (bytes, bytearray)):
             return [{"uri": uri, "mimeType": self.mime_type or "application/octet-stream",
@@ -803,6 +1014,9 @@ class Resource:
             data = to_json_data(result, f"{self.name}() result")
         except JongoError as exc:
             raise JongoError(f"resource {self.uri} returned something that isn't JSON: {exc}", code="J430") from None
+        if limit and _measure(data, limit) > limit:
+            raise JongoError(f"resource {self.uri} is more than {limit} bytes", code="J456",
+                             hint="read a narrower resource, or raise max_output= on @app.resource")
         return [{"uri": uri, "mimeType": self.mime_type or "application/json",
                  "text": json.dumps(_out(data), ensure_ascii=False, indent=2)}]
 
@@ -860,7 +1074,8 @@ def _template_overlap(a: str, b: str) -> bool:
 
 
 def define_resource(app, fn, uri, *, name=None, title=None, description=None, mime_type=None, scopes=(),
-                    login_required=False, admin_required=False, list=None):  # noqa: A002 - the documented name
+                    login_required=False, admin_required=False, list=None, timeout=None,  # noqa: A002
+                    max_output=None):
     """What ``@app.resource`` does; see :meth:`jongo.Jongo.resource`."""
     def bad(message, hint=None):
         return _invalid(fn, message, hint, code="J428")
@@ -911,10 +1126,11 @@ def define_resource(app, fn, uri, *, name=None, title=None, description=None, mi
             if other.is_template and other.fn is not fn and _template_overlap(uri, other.uri):
                 raise bad(f"the templates {uri!r} and {other.uri!r} can match the same URI",
                           "make the fixed text differ, e.g. notes://note/{id} and notes://tag/{name}")
+    timeout, max_output = _limits(fn, uri, timeout, max_output, "J428")
     resource = Resource(app, fn, uri, name=_clean(name), title=_text_option(fn, title, "title=", "J428"),
                         description=_description_for(fn, description, "J428"), mime_type=mime_type, scopes=scopes,
                         login_required=login_required, admin_required=admin_required, lister=list,
-                        variables=variables)
+                        variables=variables, timeout=timeout, max_output=max_output)
     try:
         hints = typing.get_type_hints(fn)
     except Exception:

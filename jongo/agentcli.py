@@ -547,7 +547,7 @@ def _user(app, name: str | None):
 
 
 def _run_local(source: _Source, command: Command, arguments: dict, *, user_name, dry_run: bool, io_: _Io,
-               debug: bool = False) -> tuple:
+               debug: bool = False, extras: dict | None = None) -> tuple:
     """Run in-process. Returns ``(outcome_ok, value_or_error, shown_arguments)``."""
     from .tools import Principal, ToolContext, local_request, run_tool
 
@@ -566,6 +566,11 @@ def _run_local(source: _Source, command: Command, arguments: dict, *, user_name,
     outcome = run_tool(app, command.local, arguments, request=request, principal=principal, surface="cli", ctx=ctx,
                        dry_run=dry_run, detail=True)
     if outcome.ok:
+        if extras is not None:
+            if outcome.truncated:
+                extras["truncated"] = True
+            if outcome.untrusted:
+                extras["untrusted"] = True
         return True, outcome.value
     return False, _envelope_error(outcome.error, debug=bool(debug and io_.tty_err), io_=io_)
 
@@ -596,7 +601,8 @@ def _envelope_error(error: dict, *, debug: bool = False, io_: _Io | None = None)
     return error
 
 
-def _run_remote(source: _Source, command: Command, arguments: dict, *, dry_run: bool, progress=None) -> tuple:
+def _run_remote(source: _Source, command: Command, arguments: dict, *, dry_run: bool, progress=None,
+                extras: dict | None = None) -> tuple:
     from .mcp_client import McpError, ToolError, unwrap
     from .schema import conforms
 
@@ -617,6 +623,11 @@ def _run_remote(source: _Source, command: Command, arguments: dict, *, dry_run: 
         return True, value.get("arguments", arguments)
     from .guard import clean
 
+    meta = result.get("_meta") if isinstance(result.get("_meta"), dict) else {}
+    if extras is not None:
+        for key in ("untrusted", "truncated", "audit_id"):
+            if meta.get(f"jongo/{key}") is not None:
+                extras[key] = meta[f"jongo/{key}"]
     return True, clean(value)  # another server's text: invisible characters out, known secrets scrubbed
 
 
@@ -879,17 +890,20 @@ def _run_command(command: Command, args: _Args, source: _Source, io_: _Io, outpu
     dry_run = bool(options.get("dry_run"))
     local = source.app is not None
 
+    extras: dict = {}
+
     def run(dry: bool):
         if local:
             return _run_local(source, command, arguments, user_name=user_name, dry_run=dry, io_=io_,
-                              debug=bool(options.get("debug")))
+                              debug=bool(options.get("debug")), extras=None if dry else extras)
         def show(params):
             total = params.get("total")
             io_.err(f"[{params.get('progress')}{'/' + str(total) if total is not None else ''}] "
                     f"{params.get('message') or ''}".rstrip())
 
         return _run_remote(source, command, arguments, dry_run=dry,
-                           progress=show if options.get("progress") and not dry else None)
+                           progress=show if options.get("progress") and not dry else None,
+                           extras=None if dry else extras)
 
     if dry_run or command.destructive:
         ok, value = run(True)  # validate, check scopes, guards and limits: nothing runs
@@ -923,7 +937,9 @@ def _run_command(command: Command, args: _Args, source: _Source, io_: _Io, outpu
     if not ok:
         output.failure(value)
         return exit_status(value)
-    output.success({"ok": True, "tool": command.tool, "result": value})
+    envelope = {"ok": True, "tool": command.tool, "result": value}
+    envelope.update(extras)  # "untrusted", "truncated", "audit_id" (contract 10.3), when they apply
+    output.success(envelope)
     return 0
 
 

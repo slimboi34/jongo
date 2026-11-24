@@ -65,3 +65,15 @@ def _no_traceback_in_any_envelope(monkeypatch):
         return original(self, text)
 
     monkeypatch.setattr(agentcli._Io, "out", out)
+
+
+@pytest.fixture(autouse=True)
+def _restore_redactor():
+    """The guard's redactor is process-wide: a secret a test registers is forgotten after it."""
+    from jongo.guard import REDACTOR
+
+    with REDACTOR._lock:
+        forms, names = list(REDACTOR._forms), {k: set(v) for k, v in REDACTOR._names.items()}
+    yield
+    with REDACTOR._lock:
+        REDACTOR._forms, REDACTOR._names = forms, names
