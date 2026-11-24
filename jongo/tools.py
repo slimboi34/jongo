@@ -22,7 +22,9 @@ import contextlib
 import contextvars
 import inspect
 import json
+import os
 import re
+import sys
 import threading
 import time
 import traceback
@@ -228,7 +230,9 @@ class ToolContext:
             if isinstance(total, (int, float)) and not isinstance(total, bool):
                 params["total"] = total
             if message is not None:
-                params["message"] = _clean(str(message))[:500]
+                from .guard import redact
+
+                params["message"] = redact(str(message), 500)   # stripped and redacted, like a result
             now = time.monotonic()
             if now - self._sent_at < 1.0 / self.MAX_PROGRESS_PER_SECOND:
                 self._pending = params
@@ -614,7 +618,7 @@ def failure(app, exc: BaseException, detail: bool, *, surface: str = "mcp", tool
     if expected or detail:
         message = getattr(exc, "message", None)
         error["message"] = message if isinstance(message, str) else str(exc)
-        error["message"] = redact(error["message"], 2000) if not expected else _out(error["message"])
+        error["message"] = redact(error["message"], 2000)   # stripped, redacted and capped, whoever raised it
         if hint:
             # Argument hints are written for browser code; an agent reads the tool's inputSchema instead.
             error["hint"] = hint.replace(" (convert it in the browser before the call)", " (see the tool's input "
@@ -623,7 +627,7 @@ def failure(app, exc: BaseException, detail: bool, *, surface: str = "mcp", tool
         error["message"] = "Server error"
     errors = getattr(exc, "errors", None)
     if isinstance(errors, dict):
-        error["errors"] = {str(k): str(v) for k, v in errors.items()}
+        error["errors"] = {redact(str(k), 100): redact(str(v), 500) for k, v in list(errors.items())[:100]}
     status = getattr(exc, "status", None)
     if isinstance(status, int):
         error["status"] = status
@@ -633,7 +637,10 @@ def failure(app, exc: BaseException, detail: bool, *, surface: str = "mcp", tool
         error["retry_after"] = exc.retry_after
     if code in _LIMIT_CODES:  # a limit (contract 10.3): which capability, and whether a retry can help
         error["capability"] = "limit"
-        error["retryable"] = code in ("J455", "J457")
+        stated = getattr(exc, "retryable", None)
+        error["retryable"] = bool(stated) if stated is not None else code in ("J455", "J457")
+        if getattr(exc, "still_running", False):
+            error["still_running"] = True
         error["status"] = {"J455": 504, "J456": 413, "J457": 429, "J458": 413}[code]
     if detail and not expected:
         file, line = app_location(exc, app.root)
@@ -717,18 +724,24 @@ def run_tool(app, tool: Tool, arguments: dict, *, request, principal: Principal,
 
     log = audit_log_for(app)
     started = time.perf_counter()
+    record_id = os.urandom(8).hex()
+    shared = dict(server=server_identity(app), principal=principal.name, target=("tool", tool.name),
+                  arguments=arguments if isinstance(arguments, dict) else {}, destructive=tool.is_destructive,
+                  dry_run=dry_run, record_values=tool.audit_args == "redacted", record_id=record_id)
+
+    def late(final: str) -> None:
+        """The body of a call that timed out has really ended (D3): its second record."""
+        log.record(audit_record(surface=audit_surface(surface, ctx), outcome="finished_after_timeout", final=final,
+                                duration_ms=(time.perf_counter() - started) * 1000, output_bytes=0, **shared))
+
     with upstream_log() as calls:
         outcome = _run_tool(app, tool, arguments, request=request, principal=principal, surface=surface, ctx=ctx,
-                            dry_run=dry_run, detail=detail)
+                            dry_run=dry_run, detail=detail, on_late=late if log is not None else None)
     if log is not None:
         error = outcome.error or {}
-        record = audit_record(server=server_identity(app), surface=audit_surface(surface, ctx),
-                              principal=principal.name, target=("tool", tool.name),
-                              arguments=arguments if isinstance(arguments, dict) else {},
-                              destructive=tool.is_destructive, dry_run=dry_run, outcome=outcome_of(outcome.error),
+        record = audit_record(surface=audit_surface(surface, ctx), outcome=outcome_of(outcome.error),
                               duration_ms=(time.perf_counter() - started) * 1000, output_bytes=outcome.output_bytes,
-                              code=error.get("code"), capability=error.get("capability"), upstream=calls,
-                              record_values=tool.audit_args == "redacted")
+                              code=error.get("code"), capability=error.get("capability"), upstream=calls, **shared)
         if log.record(record):
             outcome.audit_id = record["id"]
     return outcome
@@ -752,7 +765,8 @@ def audit_surface(surface: str, ctx=None) -> str:
 
 
 def _run_tool(app, tool: Tool, arguments: dict, *, request, principal: Principal, surface: str,
-              ctx: ToolContext | None = None, dry_run: bool = False, detail: bool | None = None) -> Outcome:
+              ctx: ToolContext | None = None, dry_run: bool = False, detail: bool | None = None,
+              on_late=None) -> Outcome:
     """Run one tool call through every check, in order, and return its :class:`Outcome`.
 
     The order (each step can refuse; none is skipped on any surface):
@@ -764,8 +778,10 @@ def _run_tool(app, tool: Tool, arguments: dict, *, request, principal: Principal
     5. the arguments: unknown names (``J404``), each value coerced (``J403``), a ``forms.Schema``
        cleaned, a model loaded (``J411``);
     6. ``dry_run``: stop here, returning the coerced arguments;
-    7. the call itself, with ``ctx``;
-    8. the result made JSON (``J430``) and checked against the output schema (``J425``).
+    7. the call itself, with ``ctx``, and the result made JSON (``J430``: a generator consumed, a
+       ``to_dict()`` called), all on the call's thread, inside its deadline, slot and strict mode;
+    8. the result stripped of invisible characters, redacted, capped as it will be sent (``J456``)
+       and checked against the output schema (``J425``).
 
     Parameters:
         request: the request the call carries; its ``user`` must already be set.
@@ -785,6 +801,7 @@ def _run_tool(app, tool: Tool, arguments: dict, *, request, principal: Principal
 
     function = tool.function
     detail = detail_for(app, detail)
+    marked = {"untrusted": False}
     try:
         if surface not in tool.surfaces:
             raise HTTPError(404, f"no tool named {tool.name!r}", code="J421")
@@ -810,25 +827,31 @@ def _run_tool(app, tool: Tool, arguments: dict, *, request, principal: Principal
             return Outcome(True, _shown_arguments(function, bound), dry_run=True)
         from .guard import _UNTRUSTED
 
-        marked = {"untrusted": False}
         token = _UNTRUSTED.set(marked)  # guard.untrusted(value) inside the call sets it
+        ctx.on_late = on_late
+
+        def materialise(result):
+            # On the call's thread: a generator or to_dict() is tool code too.
+            if isinstance(result, Response):
+                location = result.headers.get("Location")
+                if not location:
+                    raise HTTPError(500, "a tool can return data or redirect(), not other responses", code="J408")
+                result = {"redirect": location}
+            try:
+                return to_json_data(result, f"{tool.name}() result")
+            except JongoError as exc:
+                raise JongoError(f"{tool.name}() returned something that isn't JSON: {exc}", code="J430",
+                                 hint=hint_for("J430")) from None
+
+        retryable = (tool.read_only or tool.idempotent) and not tool.is_destructive
         try:
-            result = run_limited(app, tool.name, lambda: function.call_raw(bound), tool_timeout(app, tool), ctx)
+            value = run_limited(app, tool.name, lambda: function.call_raw(bound), tool_timeout(app, tool), ctx,
+                                finish=materialise, retryable=retryable)
         finally:
             _UNTRUSTED.reset(token)
         ctx.flush()
-        if isinstance(result, Response):
-            location = result.headers.get("Location")
-            if not location:
-                raise HTTPError(500, "a tool can return data or redirect(), not other responses", code="J408")
-            result = {"redirect": location}
-        try:
-            value = to_json_data(result, f"{tool.name}() result")
-        except JongoError as exc:
-            raise JongoError(f"{tool.name}() returned something that isn't JSON: {exc}", code="J430",
-                             hint=hint_for("J430")) from None
+        value = _out(value)  # D2: invisible characters stripped and secrets redacted, then measured as sent
         value, truncated, size = _cap_output(tool, value, tool_max_output(app, tool))
-        value = _out(value)  # every text leaving a tool: secrets scrubbed, invisible characters removed
         schema = tool.value_schema()
         if schema is not None:
             problems = conforms(value, schema)
@@ -847,7 +870,9 @@ def _run_tool(app, tool: Tool, arguments: dict, *, request, principal: Principal
         outcome.untrusted = bool(tool.untrusted) or marked["untrusted"]
         return outcome
     except Exception as exc:  # noqa: BLE001 - every failure becomes data
-        return Outcome(False, error=failure(app, exc, detail, surface=surface, tool=tool.name))
+        outcome = Outcome(False, error=failure(app, exc, detail, surface=surface, tool=tool.name))
+        outcome.untrusted = bool(tool.untrusted) or marked["untrusted"]
+        return outcome
 
 
 # ---------------------------------------------------------------------------------- limits --
@@ -874,14 +899,21 @@ def _slots(app):
     return slots
 
 
-def run_limited(app, name: str, call, timeout: float | None, ctx=None):
+def run_limited(app, name: str, call, timeout: float | None, ctx=None, *, finish=None, retryable: bool = True):
     """Step 7 of :func:`run_tool`: ``call()`` under the app's concurrency cap and the call's deadline.
 
-    The function runs on its own thread (carrying this context), and the caller waits for it
-    until the deadline. Past it, the caller is answered ``J455`` at once and the call is
-    marked cancelled; the thread can't be killed, so it keeps its slot until it returns, and
-    when every slot is held the app answers ``J457`` (never unbounded threads). Guard helpers
-    used inside stop at the deadline. An async function is cancelled by asyncio's own timeout.
+    The function runs on its own thread (carrying this context), and so does ``finish(result)``
+    (turning the result into data: a generator consumed, ``to_dict()`` called), inside the
+    call's deadline and strict mode. The caller waits until the deadline; past it, it is
+    answered ``J455`` ("timed out; it may still be running": a Python thread can't be killed),
+    retryable only when ``retryable`` (a read-only or idempotent tool), and the call is marked
+    cancelled. The body keeps its slot until it really returns, so the cap is never exceeded:
+    when every slot is held the app answers ``J457``. ``ctx.on_late(final)``, when set, is
+    called when a timed-out body ends, with "ok", "error", "refused" or "cancelled". A tool
+    server whose slots have all been held by timed-out bodies for ``stuck_grace`` seconds
+    reports itself unhealthy and exits with status 7 (see :func:`stuck_report`). When no thread
+    can be started the call is refused with ``J457``; it is never run inline. An async function
+    is cancelled by asyncio's own timeout.
     """
     import concurrent.futures
 
@@ -889,11 +921,19 @@ def run_limited(app, name: str, call, timeout: float | None, ctx=None):
     if slots and not slots.acquire(blocking=False):
         raise JongoError(f"{name}: the server is already running {app.tool_max_concurrent} tool calls (including "
                          "ones that timed out and haven't returned yet)", code="J457", hint=hint_for("J457"))
+    if getattr(app, "tool_server", False):
+        from ._stdredact import install as redact_stderr
+
+        redact_stderr()  # D2: what tool code prints or logs on stderr is redacted too
     deadline = time.monotonic() + timeout if timeout else None
     if ctx is not None:
         ctx.deadline = deadline
     future: concurrent.futures.Future = concurrent.futures.Future()
     context = contextvars.copy_context()
+    status = {"expired": False, "done": False}
+    status_lock = threading.Lock()
+    on_late = getattr(ctx, "on_late", None)
+    key = object()
 
     policy = getattr(app, "_policy", None)
     strict = policy is not None and policy.enforce == "strict"
@@ -905,36 +945,134 @@ def run_limited(app, name: str, call, timeout: float | None, ctx=None):
     def work():
         from .guard import deadline_scope, scope
 
+        failed = None
         try:
             with worker_scope(), _calling(name), deadline_scope(deadline), \
                     (scope(policy) if strict else contextlib.nullcontext()) as state:
                 result = call()
                 if inspect.isawaitable(result):
                     result = _await_until(result, deadline, name)
+                if finish is not None:
+                    result = finish(result)
                 if state is not None and state.violation is not None:
                     raise state.violation  # the tool caught the refusal and went on: the call still fails
             future.set_result(result)
         except BaseException as exc:  # noqa: BLE001 - handed to the caller
+            failed = exc
             future.set_exception(exc)
         finally:
+            with status_lock:
+                status["done"] = True
+                late = status["expired"]
+            if late:
+                _unstick(app, key)
+                if on_late is not None:
+                    with contextlib.suppress(Exception):
+                        on_late(_final_outcome(failed))
             if slots:
                 slots.release()
 
     thread = threading.Thread(target=context.run, args=(work,), daemon=True, name=f"jongo-tool-{name}")
     try:
         thread.start()
-    except RuntimeError:  # can't start a thread (interpreter shutting down): run it here
+    except RuntimeError:  # no thread to be had (out of threads, or shutting down): refuse, never run it inline
         if slots:
             slots.release()
-        return call()
+        raise JongoError(f"{name}: the server couldn't start a thread for the call, so it didn't run", code="J457",
+                         hint=hint_for("J457")) from None
     try:
         return future.result(None if deadline is None else timeout + DEADLINE_GRACE)
     except concurrent.futures.TimeoutError:
+        with status_lock:
+            finished = status["done"]
+            status["expired"] = not finished
+        if finished:
+            return future.result()
         if ctx is not None:
             ctx._expired.set()
         app._abandoned = getattr(app, "_abandoned", 0) + 1
-        raise JongoError(f"{name} ran past its {timeout:g} s limit; the caller was answered and the call marked "
-                         "cancelled", code="J455", hint=hint_for("J455")) from None
+        _stick(app, key)
+        error = JongoError(f"{name} timed out after {timeout:g} s and may still be running (a Python thread can't be "
+                           "stopped), so what it does may still happen" + ("" if retryable else "; retrying could "
+                                                                            "do it twice"),
+                           code="J455", hint=hint_for("J455"))
+        error.retryable = retryable
+        error.still_running = True
+        raise error from None
+
+
+#: Seconds every slot may be held by timed-out bodies before a tool server gives up (D3).
+STUCK_GRACE = 60.0
+_STUCK_LOCK = threading.Lock()
+
+
+def _final_outcome(exc) -> str:
+    if exc is None:
+        return "ok"
+    from .guard import GuardError
+
+    if isinstance(exc, GuardError) or getattr(exc, "guard", None) is not None:
+        return "refused"
+    if isinstance(exc, Cancelled) or getattr(exc, "code", None) == "J431":
+        return "cancelled"
+    return "error"
+
+
+def stuck_grace(app) -> float | None:
+    """A tool server's ``stuck_grace`` (seconds; ``None``/0 turns the exit off); other apps: None."""
+    if not getattr(app, "tool_server", False):
+        return None
+    value = getattr(app, "stuck_grace", STUCK_GRACE)
+    return float(value) if value else None
+
+
+def stuck_report(app) -> dict | None:
+    """``{"stuck", "slots", "for_seconds"}`` when every tool slot has been held for ``stuck_grace``
+    seconds by calls that timed out and are still running; ``None`` when the server is healthy."""
+    grace = stuck_grace(app)
+    limit = getattr(app, "tool_max_concurrent", None)
+    if not grace or not limit:
+        return None
+    now = time.monotonic()
+    with _STUCK_LOCK:
+        ages = [now - since for since in getattr(app, "_stuck", {}).values()]
+    old = [age for age in ages if age >= grace]
+    if len(old) < limit:
+        return None
+    return {"stuck": len(old), "slots": limit, "for_seconds": round(min(old), 1)}
+
+
+def _stick(app, key) -> None:
+    with _STUCK_LOCK:
+        if not isinstance(app.__dict__.get("_stuck"), dict):
+            app._stuck = {}
+        app._stuck[key] = time.monotonic()
+    grace = stuck_grace(app)
+    if grace:
+        timer = threading.Timer(grace + 0.05, _exit_if_stuck, args=(app,))
+        timer.daemon = True
+        timer.start()
+
+
+def _unstick(app, key) -> None:
+    with _STUCK_LOCK:
+        getattr(app, "_stuck", {}).pop(key, None)
+
+
+def _exit_if_stuck(app) -> None:
+    """Every slot held by bodies that won't return: nothing more can run, so exit (status 7) and
+    let the harness start a fresh server, with one line on stderr saying why."""
+    report = stuck_report(app)
+    if report is None:
+        return
+    try:
+        stream = sys.__stderr__ or sys.stderr
+        stream.write(f"jongo: every tool slot ({report['slots']}) has been held for {report['for_seconds']:g} s by "
+                     f"calls that timed out and are still running; exiting with status 7 so the server is restarted "
+                     f"(stuck_grace={stuck_grace(app):g} s)\n")
+        stream.flush()
+    finally:
+        os._exit(7)
 
 
 def _await_until(awaitable, deadline, name):
@@ -955,17 +1093,20 @@ def _await_until(awaitable, deadline, name):
     try:
         return loop.run_until_complete(bounded())
     finally:
-        with trusted():
-            loop.run_until_complete(loop.shutdown_asyncgens())
-            loop.close()
+        try:
+            loop.run_until_complete(loop.shutdown_asyncgens())  # an async generator's cleanup is tool code
+        finally:
+            with trusted():
+                loop.close()
 
 
 def _measure(value, limit: int) -> int:
-    """Bytes of ``value`` as compact JSON, stopping (with limit + 1) as soon as it passes ``limit``."""
+    """Bytes of ``value`` as it is sent (UTF-8 JSON with ``indent=2``, the text an agent reads),
+    stopping (with limit + 1) as soon as it passes ``limit``."""
     if isinstance(value, str) and len(value) > limit:
         return limit + 1
     total = 0
-    encoder = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), default=str, check_circular=False)
+    encoder = json.JSONEncoder(ensure_ascii=False, indent=2, default=str, check_circular=False)
     for chunk in encoder.iterencode(value):
         total += len(chunk) if chunk.isascii() else len(chunk.encode("utf-8"))
         if total > limit:
@@ -1087,29 +1228,39 @@ class Resource:
         params = inspect.signature(self.fn).parameters
         if "request" in params and "request" not in kwargs:
             kwargs["request"] = request
+        def finish(result):
+            # On the call's thread, inside its deadline and strict mode: to_dict() and generators are tool code.
+            if isinstance(result, (bytes, bytearray, str)):
+                return result
+            try:
+                return to_json_data(result, f"{self.name}() result")
+            except JongoError as exc:
+                raise JongoError(f"resource {self.uri} returned something that isn't JSON: {exc}",
+                                 code="J430") from None
+
         result = run_limited(self.app, self.name, lambda: self.fn(**kwargs),
-                             self.timeout if self.timeout is not None else getattr(self.app, "tool_timeout", None))
+                             self.timeout if self.timeout is not None else getattr(self.app, "tool_timeout", None),
+                             finish=finish)
         limit = self.max_output if self.max_output is not None else getattr(self.app, "tool_max_output", None)
         if limit and isinstance(result, (bytes, bytearray, str)) and len(result) > limit:
             raise JongoError(f"resource {self.uri} is more than {limit} bytes", code="J456",
                              hint="read a narrower resource, or raise max_output= on @app.resource")
+        too_large = JongoError(f"resource {self.uri} is more than {limit} bytes", code="J456",
+                               hint="read a narrower resource, or raise max_output= on @app.resource")
         if isinstance(result, str):
-            if limit and _measure(result, limit) > limit:
-                raise JongoError(f"resource {self.uri} is more than {limit} bytes", code="J456",
-                                 hint="read a narrower resource, or raise max_output= on @app.resource")
-            return [{"uri": uri, "mimeType": self.mime_type or "text/plain", "text": _out(result)}]
+            text = _out(result)
+            if limit and _measure(text, limit) > limit:
+                raise too_large
+            return [{"uri": uri, "mimeType": self.mime_type or "text/plain", "text": text}]
         if isinstance(result, (bytes, bytearray)):
+            # A registered secret is found in base64 at any alignment: the encoded run is masked whole.
             return [{"uri": uri, "mimeType": self.mime_type or "application/octet-stream",
-                     "blob": base64.b64encode(bytes(result)).decode("ascii")}]
-        try:
-            data = to_json_data(result, f"{self.name}() result")
-        except JongoError as exc:
-            raise JongoError(f"resource {self.uri} returned something that isn't JSON: {exc}", code="J430") from None
+                     "blob": _out(base64.b64encode(bytes(result)).decode("ascii"))}]
+        data = _out(result)
         if limit and _measure(data, limit) > limit:
-            raise JongoError(f"resource {self.uri} is more than {limit} bytes", code="J456",
-                             hint="read a narrower resource, or raise max_output= on @app.resource")
+            raise too_large
         return [{"uri": uri, "mimeType": self.mime_type or "application/json",
-                 "text": json.dumps(_out(data), ensure_ascii=False, indent=2)}]
+                 "text": json.dumps(data, ensure_ascii=False, indent=2)}]
 
 
 def _template_overlap(a: str, b: str) -> bool:
@@ -1284,14 +1435,17 @@ class Prompt:
             raise JongoError(f"prompt {self.name!r} needs the argument(s) {', '.join(missing)}", code="J422")
         if not all(isinstance(v, str) for v in arguments.values()):
             raise JongoError(f"prompt arguments are text; {self.name!r} was sent another type", code="J422")
-        with _calling(self.name):
-            result = self.fn(**arguments)
-        if isinstance(result, str):
-            messages = [{"role": "user", "content": result}]
-        elif isinstance(result, list):
-            messages = result
-        else:
+
+        def finish(result):
+            if isinstance(result, str):
+                return [{"role": "user", "content": result}]
+            if isinstance(result, (list, tuple)) or inspect.isgenerator(result):
+                return list(result)   # a generator is consumed on the call's thread
             raise JongoError(f"prompt {self.name!r} must return a str or a list of messages", code="J428")
+
+        # D3: a prompt runs like a tool call: its own thread, the app's slots, deadline and strict mode.
+        messages = run_limited(self.app, self.name, lambda: self.fn(**arguments),
+                               getattr(self.app, "tool_timeout", None), finish=finish)
         out = []
         for message in messages:
             if not (isinstance(message, dict) and message.get("role") in ("user", "assistant")

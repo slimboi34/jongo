@@ -99,10 +99,14 @@ that can be steered by anything it reads. The controls, by threat:
 | no record | the audit log (0600, O_APPEND, no values unless declared, never secrets) | `jongo/audit.py` |
 
 **Residual risks.** A malicious dependency runs with the server's rights. The tripwire is not
-a sandbox: `ctypes`, a C extension or a child process can step around it, and a thread started
-without the call's context isn't watched. A model can still obey injected text within what the
-server allows. On Windows the file checks are best effort. For untrusted servers, add a
-container or an OS sandbox.
+a sandbox: it doesn't limit reads, and `ctypes`, a C extension, a function captured before the
+tripwire was installed or a permitted child process can step around it (threads the tool starts
+carry the call's scope; a raw `_thread.start_new_thread` escapes on Python 3.10 and 3.11). A
+timed-out tool body can't be stopped: it keeps its slot and may still finish what it started.
+A descendant of a declared program that starts its own session escapes the group kill. A C
+extension or child process writing to descriptor 2 bypasses stderr redaction. A model can still
+obey injected text within what the server allows. On Windows the file checks are best effort.
+For untrusted servers, add a container or an OS sandbox.
 
 **Fixed before 0.9.0 shipped:** `--url` mode followed redirects with the bearer token; stdio
 let raw writes to fd 1 into the protocol; the CLI printed tracebacks (and an upstream token) in
@@ -118,3 +122,26 @@ CLI's errors, `--text` and `--raw`; `--audit-log -` writes through a non-blockin
 dropped and counted when stderr isn't read: use a file path for complete records); the
 scaffold's publish workflow builds with a pinned `uv build` in a job without `id-token`, and
 only the publish job can request the PyPI token.
+
+**Review round 1, the guard core and the tool pipeline** (each finding has a regression test that
+failed before its fix): `sqlite_readonly` refuses writes, ATTACH, VACUUM INTO, schema changes and
+every PRAGMA outside a read-only list (an authorizer), and checks the file it opened; a declared
+program runs with its declared name as `argv[0]` (`xzcat` ran as `xz`, `rvim` as unrestricted
+`vim`), a string `cwd` is refused; Upstream path variables refuse dot segments; a redirect to
+another origin drops every header carrying a secret; a root is held open (a replaced root no
+longer moves), hard links are refused unless declared, streams are capped, an overwrite keeps
+the mode; the HTTP client refuses superscript digits, non-Latin-1 header values (without echo)
+and a Host header, decodes only safe charsets and keeps its deadline on `Connection: close`;
+more metadata addresses; redaction covers case, hex, partial percent-encoding, JSON escapes,
+base64 at any alignment, zero-width interleaving and overlapping secrets, and keeps JSON valid;
+one canonical invisible-character set (variation selectors included); the tripwire's bypasses
+(`dir_fd`, `chdir`, the temp dir, planted bytecode, sqlite, FIFOs, multiprocessing, raw
+`fork_exec`, listeners, reverse lookups, executor threads) are closed; the lint follows aliases,
+`getattr`, `__import__` and comprehensions and flags option injection (`J535`); `mcp install`
+writes through no symlinked directory. In the tool pipeline: clean() has no depth limit;
+resource, prompt and progress texts are redacted; generators, `to_dict()`, prompts and `list=`
+run inside the call's deadline, slot and strict mode, and no call runs inline; `list=` output is
+out of the definitions digest; the output cap measures the text as sent and errors are capped;
+a timeout says the call may still be running (not retryable for destructive tools) and is
+audited twice; a stuck server exits 7; untrusted marking covers errors and sits beside
+`structuredContent`; stderr and logging from tool code are redacted.

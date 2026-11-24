@@ -133,20 +133,41 @@ def to_error(error: GuardError):
 _UNTRUSTED = contextvars.ContextVar("jongo_untrusted", default=None)
 
 
-def clean(value, _depth: int = 0):
-    """``value`` with every string redacted (registered secrets, credential patterns) and stripped
-    of invisible characters: what every text leaving a tool, resource or prompt passes through."""
+def clean(value):
+    """``value`` with every string stripped of invisible characters and redacted (registered
+    secrets, credential patterns): what every text leaving a tool, resource or prompt passes
+    through. Containers (dict, list, tuple) are copied at any depth: the walk is iterative, so
+    no nesting is too deep to clean (a depth cut-off once let a secret through)."""
+    scrub = REDACTOR.scrub
     if isinstance(value, str):
-        return strip_invisible(REDACTOR.scrub(value))
-    if _depth > 200:
+        return scrub(value)
+    if not isinstance(value, (dict, list, tuple)):
         return value
-    if isinstance(value, dict):
-        return {(clean(k, _depth + 1) if isinstance(k, str) else k): clean(v, _depth + 1) for k, v in value.items()}
-    if isinstance(value, list):
-        return [clean(v, _depth + 1) for v in value]
-    if isinstance(value, tuple):
-        return tuple(clean(v, _depth + 1) for v in value)
-    return value
+    holder: list = [None]
+    tuples: list = []
+    stack: list = [(value, holder, 0)]
+    while stack:
+        node, parent, key = stack.pop()
+        if isinstance(node, str):
+            parent[key] = scrub(node)
+        elif isinstance(node, dict):
+            copy: dict = {}
+            parent[key] = copy
+            for k, v in node.items():
+                k = scrub(k) if isinstance(k, str) else k
+                copy[k] = None
+                stack.append((v, copy, k))
+        elif isinstance(node, (list, tuple)):
+            items = [None] * len(node)
+            parent[key] = items
+            stack.extend((v, items, i) for i, v in enumerate(node))
+            if isinstance(node, tuple):
+                tuples.append((parent, key, items))
+        else:
+            parent[key] = node
+    for parent, key, items in reversed(tuples):  # innermost first: a tuple holds its finished items
+        parent[key] = tuple(items)
+    return holder[0]
 
 
 def untrusted(value):

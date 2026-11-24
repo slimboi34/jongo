@@ -40,7 +40,7 @@ def outcome_of(error: dict | None) -> str:
         return "ok"
     code = error.get("code")
     if code == "J455":
-        return "timeout"
+        return "timeout_still_running" if error.get("still_running") else "timeout"
     if code == "J431":
         return "cancelled"
     if code in _REFUSED:

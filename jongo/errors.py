@@ -677,7 +677,7 @@ CATALOGUE: dict[str, dict] = {
     ),
     "J459": _e(
         'Strict mode tripwire',
-        "In strict mode an audit hook watches each tool call, and it refused something the declarations don't allow: a connection to an undeclared host or address, a program that isn't declared, or a file write outside the write roots. It is a tripwire, not a sandbox: ctypes, a C extension or a child process can step around it, and threads started inside a tool aren't watched unless started with the call's context.",
+        "In strict mode an audit hook watches each tool call, and it refused something the declarations don't allow: a connection, lookup or listening socket the upstreams don't cover, a program that isn't declared, or a file change, chdir or database outside the write roots. It is a tripwire, not a sandbox: it doesn't limit reads, and ctypes, a C extension, a function captured before it was installed or a permitted child process can step around it. Threads the tool starts carry the call's scope.",
         'Do it through the guard helper (upstream, files, program), or declare the capability it needs.',
     ),
     "J460": _e(

@@ -116,6 +116,10 @@ class ToolServer(Jongo):
         prog: the console script's name (default: found from the package's entry points, else
             ``name``).
         tool_timeout, tool_max_output, tool_max_concurrent: as on :class:`jongo.Jongo`.
+        stuck_grace: seconds (default 60) every tool slot may be held by calls that timed out and
+            are still running (a thread can't be stopped) before the server reports itself
+            unhealthy (``GET /health`` answers 503) and exits with status 7 and one stderr line,
+            so the harness restarts it. ``None`` or ``0`` turns the exit off.
 
     Capabilities default to strict (``app.capabilities(strict=False)`` to rely on the helpers
     alone). Nothing is written next to the code: no ``.jongo/secret``, no database.
@@ -128,6 +132,13 @@ class ToolServer(Jongo):
 
     tool_server = True
     default_strict = True
+
+    def healthy(self) -> bool:
+        """False when every tool slot has been held for ``stuck_grace`` seconds by calls that timed
+        out and are still running (see :func:`jongo.tools.stuck_report`)."""
+        from .tools import stuck_report
+
+        return stuck_report(self) is None
     http_max_connections = MAX_CONNECTIONS
     http_header_timeout = HEADER_TIMEOUT
     http_body_timeout = BODY_TIMEOUT
@@ -135,7 +146,7 @@ class ToolServer(Jongo):
     def __init__(self, name: str, *, version: str | None = None, title: str | None = None,
                  instructions: str | None = None, package: str | None = None, audit=None, prog: str | None = None,
                  tool_timeout: float | None = 60.0, tool_max_output: int | None = 1_048_576,
-                 tool_max_concurrent: int | None = 8, allowed_hosts=None):
+                 tool_max_concurrent: int | None = 8, allowed_hosts=None, stuck_grace: float | None = 60.0):
         if not isinstance(name, str) or not _NAME_OK.fullmatch(name):
             raise JongoError(f"ToolServer(name) is lowercase letters, digits, - and _ (e.g. \"acme\"), not {name!r}",
                              code="J423")
@@ -148,6 +159,10 @@ class ToolServer(Jongo):
                          tool_timeout=tool_timeout, tool_max_output=tool_max_output,
                          tool_max_concurrent=tool_max_concurrent, allowed_hosts=allowed_hosts)
         self.secret_source = "memory"
+        if stuck_grace is not None and (isinstance(stuck_grace, bool) or not isinstance(stuck_grace, (int, float))
+                                        or stuck_grace < 0):
+            raise JongoError("stuck_grace= is a number of seconds (or None to turn the exit off)", code="J423")
+        self.stuck_grace = stuck_grace
         #: The module that created the server (``acme_tools.server``); ``name`` is the server's.
         self.module_name = module or "app"
         self.name = name

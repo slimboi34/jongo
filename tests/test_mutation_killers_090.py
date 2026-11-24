@@ -59,7 +59,7 @@ def test_progress_edge_cases():
     assert len(sent) == 1
     ctx._sent_at = float("-inf")
     ctx.progress(2, 4, "m" * 600)
-    assert sent[-1]["params"]["message"] == "m" * 500 and sent[-1]["params"]["total"] == 4
+    assert sent[-1]["params"]["message"] == "m" * 499 + "…" and sent[-1]["params"]["total"] == 4
 
 
 def test_an_unknown_log_level_is_info():

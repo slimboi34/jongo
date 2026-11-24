@@ -40,6 +40,7 @@ import base64
 import contextvars
 import hashlib
 import hmac
+import itertools
 import json
 import os
 import sys
@@ -306,27 +307,35 @@ class McpServer:
         principal = principal or self.principal
         return [self._describe_tool(name, tool) for name, tool in self._tool_table(principal).items()]
 
-    def _resource_items(self, principal: Principal) -> list[dict]:
+    def _resource_items(self, principal: Principal, *, listed: bool = True) -> list[dict]:
+        """The resources this caller sees. ``listed=False`` leaves out what ``list=`` functions
+        return (data, not definitions: the definitions digest never includes it)."""
+        from .tools import _out, run_limited
+
         out = [dict(r) for r in _RESOURCES] if self._dev_tools_for(principal) else []
         for resource in sorted(self.app.resources.values(), key=lambda r: r.uri):
             if principal.missing(resource.scopes):
                 continue
             if not resource.is_template:
                 out.append(resource.listing())
-            elif resource.lister is not None:
+            elif resource.lister is not None and listed:
                 try:
-                    listed = list(resource.lister())[:1000]
+                    # D3: list= is tool code: its own thread, the app's slots, deadline and strict mode.
+                    found = run_limited(self.app, f"{resource.name} list=", resource.lister,
+                                        getattr(self.app, "tool_timeout", None),
+                                        finish=lambda items: list(itertools.islice(items, 1000)))
                 except Exception as exc:  # a broken list= shouldn't take the whole list down
                     from . import log as jlog
 
                     jlog.get_logger("mcp").warning("list= of resource %s failed: %s", resource.uri, exc)
-                    listed = []
-                for item in listed:
+                    found = []
+                for item in found:
                     if isinstance(item, dict) and isinstance(item.get("uri"), str) and resource.match(item["uri"]):
                         entry = {"uri": item["uri"], "name": str(item.get("name") or item["uri"])}
                         for key in ("title", "description"):
                             if isinstance(item.get(key), str):
                                 entry[key] = item[key]
+                        entry = _out(entry)   # D1: stripped and redacted like a result
                         entry["mimeType"] = resource.mime_type or "application/json"
                         out.append(entry)
         return out
@@ -455,8 +464,16 @@ class McpServer:
                            dry_run=dry_run, detail=detail)
         if not outcome.ok:
             result = _error_result(outcome.error)
+            meta = {}
             if outcome.audit_id:
-                result["_meta"] = {"jongo/audit_id": outcome.audit_id}
+                meta["jongo/audit_id"] = outcome.audit_id
+            if outcome.untrusted:  # an error can carry what an upstream said: marked like a result
+                meta["jongo/untrusted"] = True
+                result["untrusted"] = True
+                if tool.untrusted == "wrap":
+                    result["content"][0]["text"] = _wrap_untrusted(name, result["content"][0]["text"])
+            if meta:
+                result["_meta"] = meta
             return result
         if outcome.dry_run:
             return _result({"dry_run": True, "tool": name, "arguments": outcome.value,
@@ -471,6 +488,8 @@ class McpServer:
             meta["jongo/audit_id"] = outcome.audit_id
         result = _result(outcome.value, wrap=(not isinstance(outcome.value, dict)) if wrap is None else wrap,
                          meta=meta or None)
+        if outcome.untrusted:
+            result["untrusted"] = True   # beside structuredContent, which a client may show instead of the text
         if tool.untrusted == "wrap":
             result["content"][0]["text"] = _wrap_untrusted(name, result["content"][0]["text"])
         return result
@@ -498,7 +517,8 @@ class McpServer:
         request = self._request(call.request, principal=call.principal)
         try:
             contents = resource.read(uri, raw, request)
-            return {"contents": contents, **({"_meta": {"jongo/untrusted": True}} if resource.untrusted else {})}
+            return {"contents": contents, **({"_meta": {"jongo/untrusted": True}, "untrusted": True}
+                                             if resource.untrusted else {})}
         except HTTPError as exc:
             if exc.status == 404:
                 raise _RpcError(*unknown) from None
@@ -1094,7 +1114,8 @@ def _wrap_untrusted(name: str, text: str) -> str:
 def definitions(app) -> dict:
     """What an unscoped local caller is offered, in MCP's 2025-06-18 shape: ``{"tools", "resources",
     "prompts", "instructions"}``, the input of the "agent-defs-v1" digest. The framework's own
-    jongo_* tools and resources are left out, as is anything only an HTTP token's scopes decide.
+    jongo_* tools and resources are left out, as is anything only an HTTP token's scopes decide,
+    and what ``list=`` functions return (that is data, which changes; the digest pins definitions).
 
     Example::
 
@@ -1107,7 +1128,8 @@ def definitions(app) -> dict:
         tools.append({k: listed[k] for k in ("name", "title", "description", "inputSchema", "outputSchema",
                                               "annotations") if k in listed})
     principal = server.principal
-    resources = [dict(r) for r in server._resource_items(principal) if not r["uri"].startswith("jongo://")]
+    resources = [dict(r) for r in server._resource_items(principal, listed=False)
+                 if not r["uri"].startswith("jongo://")]
     resources += [dict(r) for r in server._template_items(principal)]
     prompts = [dict(p) for p in server._prompt_items(principal)]
     instructions = getattr(app, "instructions", None)
@@ -1120,7 +1142,10 @@ def _error_result(error: dict) -> dict:
 
 
 def _error(id_, number: int, message: str, code: str | None = None, data: dict | None = None) -> dict:
-    error: dict[str, Any] = {"code": number, "message": message}
+    from .guard import redact
+
+    # D2: every JSON-RPC error (a resource's or a prompt's included) is stripped, redacted and capped.
+    error: dict[str, Any] = {"code": number, "message": redact(str(message), 2000)}
     if data is not None:
         error["data"] = data
     elif code:

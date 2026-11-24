@@ -1526,8 +1526,11 @@ acme mcp install --client claude-code,vscode,codex --write
 acme doctor
 ```
 
-Nothing in that file can read outside `~/acme-data`, reach a host other than `api.acme.com`,
-run a program, print the token, hang for ever or return 100 MB, and `acme manifest` says so.
+Through the helpers, those tools read only inside `~/acme-data`, reach only `api.acme.com`,
+run no program, never show the token (it is redacted wherever it would appear) and return at
+most 1 MiB; every call is answered by its deadline (a body that ignores the deadline may keep
+running: see Limits). `acme manifest` lists exactly that. Code that goes around the helpers
+meets strict mode's tripwire, which catches the common ways but is not a sandbox (below).
 `jongo new acme-tools --template tool-server` writes this package (tests against a fake API,
 a pinned dependency, a publishing workflow and the README included).
 
@@ -1548,22 +1551,34 @@ Declare, at module level, everything the tools may reach:
 | declaration | gives | refuses |
 |---|---|---|
 | `app.upstream(name, base_url, bearer=, headers=, basic=, timeout=30.0, max_response_bytes=1_048_576, redirects=0, allow_private=False, allow_http=False, ca_file=None)` | an HTTP client for that origin | any other scheme, host or port (`J441`); private, loopback and metadata addresses, also after DNS (`J442`); redirects (`J443`) |
-| `app.files(name, path, write=False, max_bytes=1_048_576, symlinks=False, create=False)` | a folder | `..`, absolute paths, drives and streams (`J447`); links and special files (`J448`); writes to a read-only root (`J450`) |
-| `app.program(name, path=None)` | one executable, pinned to its absolute path | any other program, and a command as one string (`J451`) |
+| `app.files(name, path, write=False, max_bytes=1_048_576, symlinks=False, create=False, hardlinks=False)` | a folder, opened once and held | `..`, absolute paths, drives and streams (`J447`); links, special files and files with more than one hard link (`J448`); writes to a read-only root (`J450`); reads, writes and streams past `max_bytes` (`J449`) |
+| `app.program(name, path=None)` | one executable, pinned to its absolute path and run with its declared name as `argv[0]` | any other program, a command as one string, a `cwd=` that isn't a root, a `.bat`/`.cmd` on Windows (`J451`) |
 | `app.secret(name, required=True, min_length=8)` | a credential read from the environment (or `NAME_FILE`) | showing its value anywhere (`[secret:NAME]`) |
 
 The helpers refuse everything else, and `acme manifest` publishes the declarations, so a
 reviewer reads four lines instead of the code. A refusal says what to declare, in one line.
 
 **Strict mode** (the default on a `ToolServer`; `app.capabilities(strict=True)` on a web app)
-adds a tripwire: during each tool call an audit hook (PEP 578) refuses a connection to an
-address no upstream declares (checked after name resolution, so it also covers a vendor
-SDK), a program that isn't declared, and a file write outside the write roots and the temp
-directory (`J459`). It is a **tripwire, not a sandbox**: code that uses `ctypes`, a C
-extension or a child process can step around it, and a thread the tool starts is watched
-only if it is started with `ctx.run_in_thread(...)`. It costs about 70 ns per audit event
-outside a tool call (`benchmarks/tripwire.py`). For code you don't trust, run the server
-under a container or an OS sandbox as well.
+adds a tripwire: during each tool call (and each resource read, `list=` and prompt) an audit
+hook (PEP 578), with a few wrapped functions, refuses (`J459`):
+
+- a connection or UDP send to an address no upstream declares (checked after name resolution,
+  so it also covers a vendor SDK), a lookup of an undeclared host, every reverse lookup, and a
+  listening socket on anything but loopback;
+- starting a program that isn't declared (subprocess, `os.system`/`exec`/`spawn`/`posix_spawn`/
+  `fork`, multiprocessing, a raw `fork_exec`);
+- a write, creation, rename, removal, mode change or FIFO outside the write roots and the temp
+  directory (captured when the tripwire is installed), judged on the real path, a `dir_fd`
+  path against its directory's real path; `os.chdir`; `sqlite3.connect`, `ATTACH` and
+  `VACUUM INTO` outside the write roots; a bytecode cache that importlib itself didn't write;
+  loading a native library.
+
+Threads the tool starts (`threading.Thread`, executors, asyncio's `run_in_executor`) carry the
+call's scope; a raw `_thread.start_new_thread` is refused on Python 3.12+. It is a **tripwire,
+not a sandbox**: it doesn't limit reading, and code that uses `ctypes`, a C extension, a function
+it captured before the tripwire was installed, or a permitted child process can step around it.
+It costs about 70 ns per audit event outside a tool call (`benchmarks/tripwire.py`). For code you
+don't trust, run the server under a container or an OS sandbox as well.
 
 Environment variables and flags can only tighten what the code declares (`--read-only`,
 `--tools`, `--expect-digest`); loosening happens in code, where review sees it.
@@ -1605,8 +1620,13 @@ timeout or when its output passes the cap (`J452`). Put user values after `--`:
 ### Secrets
 
 `app.secret("NAME")` returns a `Secret` that prints as `Secret(NAME)`, can't be pickled or
-serialised, and whose value, base64 and URL-encoded forms are replaced by `[secret:NAME]` in
-every result, error, log line and audit record. `.reveal()` gives the value or `J453` (missing,
+serialised, and whose value is replaced by `[secret:NAME]` in every result, error, progress
+message, log line and audit record, in any of its forms: upper- or lower-cased, hex,
+percent-encoded (in part or whole), JSON-escaped, base64 at any alignment (a Basic header),
+interleaved with invisible characters. On a tool server what tool code writes to stderr itself
+(`print(..., file=sys.stderr)`, a library's warning, any logging call) is redacted line by line
+too; a C extension or a child process writing to descriptor 2 directly is not. A secret split
+across two separate messages isn't recognised. `.reveal()` gives the value or `J453` (missing,
 shorter than `min_length`, or a placeholder such as `changeme`). The name, never the value, is
 in the manifest, so `mcp install` and `doctor` know about it. A required secret that is
 missing stops `mcp serve` before it starts (exit 8).
@@ -1615,20 +1635,38 @@ missing stops `mcp serve` before it starts (exit 8).
 
 Every tool call has a deadline (`tool_timeout`, 60 s, or `@app.tool(timeout=...)`), an output
 cap (`tool_max_output`, 1 MiB, or `max_output=`) and the app has a concurrency cap
-(`tool_max_concurrent`, 8). Past the deadline the caller gets `J455` at once and `ctx.cancelled`
-turns true; guard helpers stop at the same deadline; a thread can't be killed, so a tool that
-ignores it keeps its slot until it returns, and when every slot is taken the server answers
-`J457`. A result over the cap is `J456` ("page it or narrow the query"), or, with
-`on_overflow="truncate"`, a cut string or list marked `truncated`. A stdio line is capped at
+(`tool_max_concurrent`, 8). Resource reads, `list=` functions and prompts run the same way. The
+call, a generator it returns, `to_dict()` and the conversion to JSON all run on the call's own
+thread, inside its deadline, slot and strict mode; no call is ever run inline (`J457` when no
+thread can be started).
+
+Past the deadline the caller gets `J455` at once and `ctx.cancelled` turns true; guard helpers
+stop at the same deadline. A Python thread can't be killed, so the answer says the call **timed
+out and may still be running**: it is `retryable` only for a read-only or idempotent tool (a
+retry of a destructive one could do it twice), and the audit log records
+`timeout_still_running`, then `finished_after_timeout` with the real outcome when the body
+ends. The body keeps its slot until then, so the cap is never exceeded; when every slot is taken
+the server answers `J457`. If every slot stays held by timed-out bodies for `stuck_grace` seconds
+(`ToolServer(stuck_grace=60)`; `None` turns it off), `GET /health` answers 503 and the server
+exits with status 7 and one line on stderr, so the harness starts a fresh one.
+
+A result over the cap is `J456` ("page it or narrow the query"), or, with
+`on_overflow="truncate"`, a cut string or list marked `truncated`. The cap measures the result
+as it is sent: stripped and redacted first, then as UTF-8 JSON with the 2-space indent of the
+text an agent reads. Error messages are capped at 2,000 characters. A stdio line is capped at
 4 MiB (`J458`). These limits apply to every `@app.tool`, in web apps too.
 
 ### Untrusted results
 
 A tool whose results carry content from outside the server (an issue's text, a web page) is
-`untrusted`: by default every `open_world=True` tool, and every resource. Its results carry
-`_meta["jongo/untrusted"] = true` over MCP and `"untrusted": true` in the CLI envelope, and
-every text leaving a tool (results, resources, prompts, errors) has invisible characters (the
-Unicode tag block, bidi controls, zero-width characters) removed. `untrusted="wrap"` also puts
+`untrusted`: by default every `open_world=True` tool, and every resource. Its results and its
+errors carry `_meta["jongo/untrusted"] = true` and `"untrusted": true` beside
+`structuredContent` over MCP (a client may show the structured copy instead of the text), and
+`"untrusted": true` in the CLI envelope. Every text leaving a tool (results, resources, `list=`
+entries, prompts, errors, progress messages) has invisible characters removed: one canonical
+set, shared with WebCortex and checked against Unicode's data (every format character, the
+variation selectors, the tag block, bidi controls, zero-width characters, Hangul fillers and
+the rest); a zero-width joiner survives only alone between two emoji. `untrusted="wrap"` also puts
 boundary lines with a fresh nonce around the text; `guard.untrusted(value)` marks one result at
 run time. **A marker is advice to the model**: no server can stop a model obeying text it reads.
 What the server can do is narrow what an obeying model can reach, which is the rest of this

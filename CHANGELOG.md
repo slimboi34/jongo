@@ -276,6 +276,35 @@ Jongo:
   to stderr.
 - **The tool-server scaffold's publish workflow** builds with a pinned `uv build` in a job of
   its own; only the publish job, which runs no build tooling, has `id-token: write`.
+- **No tool call runs inline.** When a thread couldn't start (thousands of idle connections), a
+  tool ran on the caller's thread, outside strict mode, its deadline and its slot: an
+  out-of-root write succeeded. It is now refused (`J457`).
+- **Everything a tool hands back runs inside its call.** A generator, `to_dict()` and the
+  conversion to JSON ran after the deadline and outside strict mode (they wrote files; a 1 s
+  timeout answered after 6 s); an async generator's cleanup ran with strict mode off; prompts
+  and resource `list=` functions never went through the limits at all. All of them now run on
+  the call's thread, inside its deadline, slot and strict mode.
+- **Secrets that reached the agent:** `clean()` stopped at depth 200 (a secret at depth 205 went
+  out as written; the walk is now iterative); a resource's or prompt's error was sent as
+  `str(exc)`; `ctx.progress()` messages skipped the redactor. Every JSON-RPC error, progress
+  message and error message is now stripped, redacted and capped (2,000 characters; a tool's
+  60 MB error went out whole).
+- **The output cap measures what is sent:** the text an agent reads is indented JSON, so a deeply
+  nested 1 MB result became a 422 MB stdio line. The result is stripped and redacted, then
+  measured as UTF-8 JSON with the 2-space indent.
+- **An honest timeout:** a destructive call that timed out was reported retryable while it was
+  still running, so a retry did it twice. `J455` now says the call may still be running, is
+  retryable only for read-only or idempotent tools, and carries `still_running`; the audit log
+  records `timeout_still_running`, then `finished_after_timeout` with the real outcome. A tool
+  server whose slots have all been held by timed-out bodies for `stuck_grace` seconds (60) says
+  so on `/health` (503) and exits with status 7, so the harness restarts it.
+- **`list=` output is not in the definitions digest** (a content change tripped
+  `--expect-digest`, `J472`, exit 8), and list entries are stripped and redacted like results.
+- **Untrusted marking** covers error results, and an `"untrusted": true` field sits beside
+  `structuredContent` (which a client may show instead of the marked text).
+- **What tool code writes to stderr is redacted** on a tool server: `sys.stderr` scrubs each
+  line, and every logging record (message, traceback, extra fields) is scrubbed when it is made.
+  A C extension or child process writing to descriptor 2 directly isn't covered.
 
 ### Known limits
 

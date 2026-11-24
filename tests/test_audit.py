@@ -118,11 +118,11 @@ def test_every_outcome_is_recorded_and_valid(app):
         {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "scoped", "arguments": {}}})
     found = records(app)
     assert all(validate_audit(r) == [] for r in found), [validate_audit(r) for r in found]
-    outcomes = {r["tool"]: (r["outcome"], r.get("code")) for r in found}
+    outcomes = {r["tool"]: (r["outcome"], r.get("code")) for r in found if r["outcome"] != "finished_after_timeout"}
     assert outcomes["fetch"] == ("ok", None)
     assert outcomes["boom"] == ("error", "J407")
     assert outcomes["escape"] == ("refused", "J447")
-    assert outcomes["slow"] == ("timeout", "J455")
+    assert outcomes["slow"] == ("timeout_still_running", "J455")   # review round 1, D3
     assert found[0]["upstream"][0]["method"] == "GET" and found[0]["upstream"][0]["status"] == 200
     assert found[0]["surface"] == "mcp-stdio" and found[0]["principal"] == LOCAL.name
     escaped = next(r for r in found if r["tool"] == "escape")
