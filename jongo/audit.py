@@ -11,13 +11,21 @@ made during the call. Never a secret value, never a result body. The file is cre
 appended with O_APPEND, one write per record, so records from concurrent calls never interleave
 (on POSIX; on Windows give each process its own log). A sink that fails never fails the call: it
 is reported once on stderr, and by ``doctor``.
+
+``"-"`` (stderr) never blocks a call: records go to a writer thread through a bounded queue,
+and when stderr isn't being read (a pipe nobody drains) further records are dropped and
+counted; the count is written to stderr when the writer gets through again, and ``doctor``
+reports it. For complete records, give a file path.
 """
 from __future__ import annotations
 
+import atexit
 import json
 import os
+import queue
 import sys
 import threading
+import time
 
 __all__ = ["AuditLog", "audit_log_for", "outcome_of"]
 
@@ -40,8 +48,72 @@ def outcome_of(error: dict | None) -> str:
     return "error"
 
 
+class _StderrWriter:
+    """Writes audit lines to stderr from a thread of its own, so a call never waits on stderr."""
+
+    def __init__(self, capacity: int = 10_000):
+        self.queue: queue.Queue = queue.Queue(capacity)
+        self.dropped = 0          # since the last note
+        self.dropped_total = 0
+        self._lock = threading.Lock()
+        self._thread = threading.Thread(target=self._drain, daemon=True, name="jongo-audit-writer")
+        self._thread.start()
+        atexit.register(self.flush, 1.0)
+
+    def put(self, line: bytes) -> bool:
+        try:
+            self.queue.put_nowait(line)
+            return True
+        except queue.Full:
+            with self._lock:
+                self.dropped += 1
+                self.dropped_total += 1
+            return False
+
+    def _fd(self) -> int:
+        stream = sys.__stderr__ or sys.stderr
+        try:
+            return stream.fileno()
+        except (AttributeError, OSError, ValueError):
+            return 2
+
+    def _write(self, data: bytes) -> None:
+        from .guard import trusted
+
+        with trusted():  # the framework's own write, never the tool's
+            fd = self._fd()
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view):]
+
+    def _drain(self) -> None:
+        while True:
+            line = self.queue.get()
+            try:
+                self._write(line)
+            except (OSError, ValueError):
+                pass
+            finally:
+                self.queue.task_done()
+            with self._lock:
+                dropped, self.dropped = self.dropped, 0
+            if dropped:
+                try:
+                    self._write(f"jongo: {dropped} audit record(s) dropped: stderr wasn't being read (give "
+                                "--audit-log a file path for complete records)\n".encode())
+                except (OSError, ValueError):
+                    pass
+
+    def flush(self, timeout: float = 1.0) -> None:
+        """Wait (at most ``timeout`` seconds) for the queued records to be written."""
+        deadline = time.monotonic() + timeout
+        while self.queue.unfinished_tasks and time.monotonic() < deadline and self._thread.is_alive():
+            time.sleep(0.005)
+
+
 class AuditLog:
-    """An append-only JSONL sink: a file path, ``"-"`` (stderr), or None (off)."""
+    """An append-only JSONL sink: a file path, ``"-"`` (stderr, through a non-blocking writer),
+    or None (off)."""
 
     def __init__(self, path):
         self.path = None if path is None else ("-" if str(path) == "-" else os.path.abspath(os.path.expanduser(
@@ -52,6 +124,7 @@ class AuditLog:
         self.failed: str | None = None
         self._reported = False
         self.records = 0
+        self._stderr: _StderrWriter | None = None
 
     @property
     def enabled(self) -> bool:
@@ -78,6 +151,14 @@ class AuditLog:
             line = (json.dumps(record, ensure_ascii=False, separators=(",", ":"), default=str) + "\n").encode("utf-8")
         except (TypeError, ValueError) as exc:
             self._fail(f"a record couldn't be encoded: {type(exc).__name__}")
+            return False
+        if self.path == "-":
+            with self._lock:
+                if self._stderr is None:
+                    self._stderr = _StderrWriter()
+            if self._stderr.put(line):
+                self.records += 1
+                return True
             return False
         try:
             from .guard import trusted
@@ -110,13 +191,27 @@ class AuditLog:
         out = []
         if self.failed:
             out.append(f"the audit log is failing: {self.failed}")
+        if self._stderr is not None and self._stderr.dropped_total:
+            out.append(f"{self._stderr.dropped_total} audit record(s) were dropped because stderr wasn't being read; "
+                       "give --audit-log a file path for complete records")
         if self.path and self.path != "-" and os.path.exists(self.path) and os.name != "nt":
             mode = os.stat(self.path).st_mode & 0o777
             if mode & 0o077:
                 out.append(f"the audit log {self.path} is readable or writable by others (mode {mode:o}; want 600)")
         return out
 
+    @property
+    def dropped(self) -> int:
+        """Records dropped because stderr wasn't being read (``"-"`` only)."""
+        return self._stderr.dropped_total if self._stderr is not None else 0
+
+    def flush(self, timeout: float = 1.0) -> None:
+        """Wait (at most ``timeout`` seconds) until the queued ``"-"`` records are written."""
+        if self._stderr is not None:
+            self._stderr.flush(timeout)
+
     def close(self) -> None:
+        self.flush()
         with self._lock:
             if self._fd is not None and self.path != "-":
                 try:

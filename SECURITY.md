@@ -107,3 +107,13 @@ container or an OS sandbox.
 let raw writes to fd 1 into the protocol; the CLI printed tracebacks (and an upstream token) in
 its JSON envelope; failing tools left nothing on stderr; `mcp install` wrote inside
 site-packages and double-quoted `${VAR}`; the manifest named a file inside site-packages.
+
+**Review round 1, the agent CLI and `--url`:** the CLI's envelope has descriptor 1 to itself (a
+tool's `os.write(1, ...)`, C extension or child process writes to stderr, so it can't put a
+forged envelope in front of the real one); `--url` ignores proxy variables, refuses plain http
+to another machine without `--insecure-http`, refuses credentials in the URL, never repeats the
+URL's path or query in an error, and caps the response at 64 MiB; untrusted marking covers the
+CLI's errors, `--text` and `--raw`; `--audit-log -` writes through a non-blocking queue (records
+dropped and counted when stderr isn't read: use a file path for complete records); the
+scaffold's publish workflow builds with a pinned `uv build` in a job without `id-token`, and
+only the publish job can request the PyPI token.

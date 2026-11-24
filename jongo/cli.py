@@ -584,7 +584,8 @@ def _sub_client(args, app=None):
         token = token_from_env(args.token_env)
         if args.token_env and token is None:
             raise CliError("J517", f"--token-env {args.token_env}: that environment variable isn't set")
-        return McpClient.http(args.url, token=token)
+        return McpClient.http(args.url, token=token, insecure_http=bool(getattr(args, "insecure_http", False)),
+                              warn=lambda line: print(line, file=sys.stderr))
     app = app or _sub_load(args.app)
     if getattr(args, "user", None):
         from .agentcli import _user
@@ -638,6 +639,8 @@ def cmd_mcp_sub(sub: str, rest: list) -> int:
     if sub in ("list", "read", "prompt"):
         parser.add_argument("--url", help="a deployed MCP endpoint instead of the local app")
         parser.add_argument("--token-env", metavar="VAR", help="the environment variable holding the bearer token")
+        parser.add_argument("--insecure-http", action="store_true",
+                            help="allow plain http to another machine (the token crosses the network unencrypted)")
     if sub in ("list", "read", "prompt", "config", "install"):
         parser.add_argument("--json", action="store_true", help="JSON even on a terminal")
         parser.add_argument("--text", action="store_true", help="text even off a terminal")
