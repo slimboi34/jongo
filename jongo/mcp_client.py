@@ -22,6 +22,7 @@ import queue
 import subprocess
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Callable
 
@@ -76,6 +77,33 @@ class Unreachable(JongoError):
     """The MCP endpoint couldn't be reached at all (``J518``)."""
 
     code = "J518"
+
+
+def _origin(url: str) -> str:
+    """``scheme://host[:port]`` of a URL: never its path or query, which may carry a secret."""
+    parts = urllib.parse.urlsplit(url)
+    host = parts.hostname or "?"
+    if ":" in host:
+        host = f"[{host}]"
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    return f"{parts.scheme or '?'}://{host}" + (f":{port}" if port else "")
+
+
+class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
+    """A redirect from the MCP endpoint is an error, never followed: following it would send the
+    bearer token (and the request) to whatever the ``Location`` names (``--url`` mode, 0.9.0)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = _origin(urllib.parse.urljoin(req.full_url, newurl))
+        raise Unreachable(f"the MCP endpoint answered with a redirect ({code}) to {target}; --url must name the "
+                          "endpoint itself (redirects are never followed, so the token goes only to the URL given)",
+                          code="J518", hint="use the final URL of the endpoint, e.g. https://example.com/_jongo/mcp")
+
+
+_OPENER = urllib.request.build_opener(_RefuseRedirects())
 
 
 def encode_header(value: str) -> str:
@@ -179,7 +207,9 @@ class McpClient:
         def default_post(body, hdrs):
             request = urllib.request.Request(url, data=body, method="POST", headers=hdrs)
             try:
-                response = urllib.request.urlopen(request, timeout=timeout)  # noqa: S310 - the URL is the user's
+                response = _OPENER.open(request, timeout=timeout)  # noqa: S310 - the URL is the user's
+            except Unreachable:
+                raise
             except urllib.error.HTTPError as exc:
                 return exc.code, dict(exc.headers.items()), iter([exc.read()])
             except (urllib.error.URLError, OSError, ValueError) as exc:
