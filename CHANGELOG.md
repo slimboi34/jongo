@@ -362,6 +362,20 @@ Jongo:
   error"), and a JSON-RPC error from an untrusted resource carries `"untrusted": true` in
   `error.data`.
 
+### Security review, round 3 (shared guard core)
+
+- **The tripwire's `ATTACH` check no longer parses URIs** (it was fooled twice: SQLite ignores
+  what follows `#`, so `file:/outside/app.sqlite3?#&mode=ro` was judged read-only and opened
+  read-write). In a strict call an `ATTACH`, `VACUUM INTO` or `sqlite3.connect` target is
+  allowed only as `""`, `":memory:"` or a plain path (no `#`, `?` or NUL, not `file:` in any case)
+  inside a write root; every URI form is refused. Use `sqlite_readonly` to read elsewhere.
+- **A 307/308 redirect to another origin with a request body is refused** (it re-sent a
+  `client_secret` there); 301/302/303 still drop the body and switch to GET.
+- **The wrapped-base64 redaction pass is linear** (one 1 MB base64 line took 1.7 s; now 0.03 s).
+- **Lint:** model SQL passed by keyword (`db.execute(sql=p)`) and through an alias
+  (`run = db.execute; run(p)`) is `J523`; helpers are followed more than one level deep, lambda
+  helpers too; the report says the lint is a best-effort aid, not a proof.
+
 ### Known limits
 
 - Strict mode is a tripwire, not a sandbox: it doesn't limit reads, and ctypes, C extensions,

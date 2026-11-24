@@ -1782,7 +1782,10 @@ instruction-like or invisible text in a description (`J527`), a read-only tool t
 (`J528`), `open_world` that disagrees with the network use (`J529`), a stale lock (`J530`), an
 unpinned dependency (`J531`), a token read from the caller's request (`J532`) and an
 undeclared, non-strict tool server (`J533`). A line can carry `# guard: allow J521 reason`;
-`check` lists every allowance. `acme doctor` reports each secret (never its value), root,
+`check` lists every allowance. The lint is a **best-effort aid, not a proof**: it reads the
+source without running it and follows calls only so far, so a clean report means none of the
+patterns it knows were found (its report says so in `note`); review and strict mode still
+matter. `acme doctor` reports each secret (never its value), root,
 program and upstream, strict mode, the audit log's permissions (`J534`), the lock and the pin.
 
 ### Publishing

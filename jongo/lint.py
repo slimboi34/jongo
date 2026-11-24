@@ -177,7 +177,9 @@ def _relative(path, root) -> str | None:
 
 
 def lint_app(app) -> dict:
-    """The security lints for ``app``: ``{"problems", "warnings", "allowed", "files"}``.
+    """The security lints for ``app``: ``{"problems", "warnings", "allowed", "files"}``, plus
+    ``"note"`` (:data:`jongo.guard._lint.NOTICE`: the lint is a best-effort aid, not a proof)
+    whenever files were linted.
 
     Each entry is ``{kind: "security", code, rule, message, file, line, hint}`` (allowed ones
     also carry ``reason``). An app with no tools, resources or prompts (and not a tool server)
@@ -188,13 +190,15 @@ def lint_app(app) -> dict:
         report = lint_app(app)
         [p["code"] for p in report["problems"]]       # e.g. ["J520", "J526"]
     """
-    from .guard._lint import lint
+    from .guard._lint import NOTICE, lint
 
     files = _files(app)
     config = config_for(app)
     findings = lint(files, config) if files or config.get("lock") or config.get("pin") or config.get("server") else []
     root = getattr(app, "root", ".")
     report: dict = {"problems": [], "warnings": [], "allowed": [], "files": [_relative(f, root) for f in files]}
+    if files:
+        report["note"] = NOTICE
     for finding in findings:
         code = RULE_CODES.get(finding["rule"], "J527")
         entry = {"kind": "security", "code": code, "rule": finding["rule"], "message": finding["message"],
