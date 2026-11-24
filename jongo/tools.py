@@ -895,14 +895,24 @@ def run_limited(app, name: str, call, timeout: float | None, ctx=None):
     future: concurrent.futures.Future = concurrent.futures.Future()
     context = contextvars.copy_context()
 
+    policy = getattr(app, "_policy", None)
+    strict = policy is not None and policy.enforce == "strict"
+    if strict:
+        from .guard._core import install_tripwire
+
+        install_tripwire()  # once per process; it acts only inside a strict call's scope
+
     def work():
-        from .guard import deadline_scope
+        from .guard import deadline_scope, scope
 
         try:
-            with worker_scope(), _calling(name), deadline_scope(deadline):
+            with worker_scope(), _calling(name), deadline_scope(deadline), \
+                    (scope(policy) if strict else contextlib.nullcontext()) as state:
                 result = call()
                 if inspect.isawaitable(result):
                     result = _await_until(result, deadline, name)
+                if state is not None and state.violation is not None:
+                    raise state.violation  # the tool caught the refusal and went on: the call still fails
             future.set_result(result)
         except BaseException as exc:  # noqa: BLE001 - handed to the caller
             future.set_exception(exc)
@@ -938,7 +948,16 @@ def _await_until(awaitable, deadline, name):
         except asyncio.TimeoutError:
             raise JongoError(f"{name} ran past its time limit", code="J455", hint=hint_for("J455")) from None
 
-    return asyncio.run(bounded())
+    from .guard import trusted
+
+    with trusted():  # the loop's own plumbing (a socket pair) is the framework's, not the tool's
+        loop = asyncio.new_event_loop()
+    try:
+        return loop.run_until_complete(bounded())
+    finally:
+        with trusted():
+            loop.run_until_complete(loop.shutdown_asyncgens())
+            loop.close()
 
 
 def _measure(value, limit: int) -> int:
