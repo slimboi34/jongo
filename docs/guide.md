@@ -1128,6 +1128,7 @@ code is never reused. `jongo explain CODE` has the explanation and an example fo
 | `J514` | MCP endpoint token missing or too short | Set the token variable to a long random value (python -c "import secrets; print(secrets.token_urlsafe(32))"), or remove app.mcp() from the production app. |
 | `J515` | Can't write the file or directory | Pass a path inside a directory that exists and that you can write to (create it first with mkdir -p), with a shorter name if the system says it is too long. |
 | `J516` | Rust accelerator installed but not used | Reinstall it to match: pip install -U "jongo[fast]" (or pip uninstall jongo-speedups to stop the warning). |
+| `J518` | Can't reach the MCP endpoint | Check the URL (it ends in the mount path, e.g. https://example.com/_jongo/mcp) and that the app runs app.mcp(). |
 
 ---
 

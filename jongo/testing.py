@@ -213,3 +213,77 @@ class TestClient:
 
     def logout(self) -> None:
         self.cookies.pop(SESSION_COOKIE, None)
+
+
+# ------------------------------------------------------------------------- agent surfaces --
+
+from . import mcp_client as _mcp_client  # noqa: E402 - after TestClient, which the HTTP transport uses
+
+
+class McpClient(_mcp_client.McpClient):
+    """An MCP client wired to an app, for tests: in-process, or over HTTP through :class:`TestClient`.
+
+    ``transport="memory"`` calls the app's MCP server directly as a caller holding ``scopes``
+    and signed in as ``user`` (a user or a username). ``transport="http"`` posts to the
+    endpoint ``app.mcp()`` mounted, so the real headers, authentication and event streams run
+    (pass ``token=`` outside dev mode). ``era`` is ``"modern"`` (2026-07-28) or ``"legacy"``.
+
+    Example::
+
+        mcp = McpClient(app, user=ann, scopes=["notes:read", "notes:write"])
+        note = mcp.call("add_note", data={"title": "Buy milk"})
+        with pytest.raises(McpClient.ToolError):
+            mcp.call("add_note", data={"title": ""})
+    """
+
+    def __init__(self, app, *, transport: str = "memory", era: str = "modern", user=None, scopes=("*",),
+                 token: str | None = None, dev_tools: bool | None = None):
+        self.app = app
+        if transport == "memory":
+            from .mcp import McpServer
+            from .tools import Principal
+
+            principal = Principal("test", scopes, user=user, kind="local" if "*" in scopes else "token")
+            server = app.mcp_server if app.mcp_server is not None and dev_tools is None else None
+            server = server or McpServer(app, tools=None, principal=principal, dev_tools=dev_tools)
+
+            def send(message, headers, on_note):
+                return server.handle(message, principal=principal, emit=on_note)
+
+            super().__init__(send, era=era)
+            self.server = server
+            return
+        if transport != "http":
+            raise ValueError("transport is 'memory' or 'http'")
+        if app.mcp_path is None:
+            raise ValueError("transport='http' needs the endpoint: call app.mcp() first")
+        client = TestClient(app)
+
+        def post(body, headers):
+            hdrs = {"Host": "localhost", **headers}
+            environ = client._environ("POST", app.mcp_path, data=body, headers=hdrs)
+            environ["CONTENT_TYPE"] = "application/json"
+            seen = {}
+
+            def start_response(status, response_headers, exc_info=None):
+                seen["status"], seen["headers"] = int(status.split()[0]), dict(response_headers)
+
+            chunks = app(environ, start_response)
+            return seen["status"], seen["headers"], iter(chunks)
+
+        http = _mcp_client.McpClient.http("http://localhost" + app.mcp_path, token=token, era=era, post=post)
+        super().__init__(http._send, era=era)
+
+
+class CliResult:
+    """What :func:`run_cli` saw: ``exit_code``, ``stdout``, ``stderr`` and ``json`` (stdout parsed, or None)."""
+
+    def __init__(self, exit_code: int, stdout: str, stderr: str):
+        self.exit_code, self.stdout, self.stderr = exit_code, stdout, stderr
+        try:
+            self.json = _json.loads(stdout) if stdout.strip() else None
+        except ValueError:
+            self.json = None
+
+    def __repr__(self):
+        return f"<CliResult exit {self.exit_code}>"

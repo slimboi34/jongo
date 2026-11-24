@@ -664,6 +664,11 @@ CATALOGUE: dict[str, dict] = {
         "Reinstall it to match: pip install -U \"jongo[fast]\" (or pip uninstall jongo-speedups to stop the warning).",
         "pip install -U \"jongo[fast]\"    # jongo and jongo-speedups at the same version",
     ),
+    "J518": _e(
+        "Can't reach the MCP endpoint",
+        "--url mode couldn't connect to the MCP endpoint: nothing is listening, the name doesn't resolve, the connection timed out, or the server isn't an MCP endpoint (a non-JSON answer). Exit status 7.",
+        'Check the URL (it ends in the mount path, e.g. https://example.com/_jongo/mcp) and that the app runs app.mcp().',
+    ),
 }
 
 

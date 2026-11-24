@@ -116,3 +116,97 @@ def build_notes_app(*, dev=True, name="notes_app", mount=True, calls=None):
     app.t = types.SimpleNamespace(Note=Note, NoteIn=note_in, list_notes=list_notes, add_note=add_note,
                                   delete_note=delete_note, export_notes=export_notes, calls=calls)
     return app
+
+
+#: The same notes app as a file, for tests that start a server process (``jongo dev``,
+#: ``jongo mcp serve``, the generated CLI).
+NOTES_SOURCE = '''
+from typing import Literal, TypedDict
+from jongo import Jongo, db, forms, server
+from jongo.html import div, h1, li, ul
+
+app = Jongo(__name__, title="Notes", database="notes.sqlite3")
+
+
+class Note(db.Model):
+    title = db.Text(max_length=120)
+    body = db.Text(default="", blank=True)
+    archived = db.Bool(default=False)
+
+
+class NoteOut(TypedDict):
+    id: int
+    title: str
+    body: str
+    archived: bool
+
+
+NoteIn = forms.Schema("NoteIn", title=forms.Text(min_length=1, max_length=120),
+                      body=forms.Text(required=False, max_length=10_000))
+
+
+@app.tool(read_only=True, scopes=["notes:read"])
+@server
+def list_notes(status: Literal["active", "archived", "all"] = "active", limit: int = 50) -> list[NoteOut]:
+    """List notes, newest first."""
+    found = Note.all() if status == "all" else Note.filter(archived=(status == "archived"))
+    return [n.to_dict() for n in found][:limit]
+
+
+@app.tool(destructive=False, scopes=["notes:write"], examples=[{"data": {"title": "Buy milk"}}])
+@server(login_required=True, rate_limit="30/minute")
+def add_note(request, data: NoteIn) -> NoteOut:
+    """Create a note and return it."""
+    return Note.create(**data).to_dict()
+
+
+@app.tool(destructive=True, idempotent=True, scopes=["notes:delete"], admin_required=True,
+          confirm="Delete note {note}? This can't be undone.")
+def delete_note(note: Note) -> bool:
+    """Delete a note permanently."""
+    note.delete()
+    return True
+
+
+@app.tool(read_only=True, scopes=["notes:read"])
+def export_notes(ctx, fmt: Literal["json", "markdown"] = "json", pause: float = 0.0) -> dict:
+    """Export every note. Reports progress and stops when cancelled."""
+    import time
+
+    notes, out = list(Note.all()), []
+    for i, note in enumerate(notes):
+        ctx.check_cancelled()
+        out.append(note.to_dict())
+        ctx.progress(i + 1, len(notes), f"exported {note.title}")
+        time.sleep(pause)
+    return {"format": fmt, "notes": out}
+
+
+@app.resource("notes://recent", mime_type="application/json", scopes=["notes:read"])
+def recent_notes() -> list:
+    """The ten newest notes."""
+    return [n.to_dict() for n in Note.all()][:10]
+
+
+@app.resource("notes://note/{note_id}", mime_type="application/json", scopes=["notes:read"])
+def note_resource(note_id: int) -> dict:
+    """One note by id."""
+    return Note.get(id=note_id).to_dict()
+
+
+@app.prompt
+def summarise_notes(topic: str, tone: str = "neutral") -> str:
+    """Summarise the notes about a topic."""
+    return f"Read notes://recent, then summarise what they say about {topic} in a {tone} tone."
+
+
+@app.page("/")
+def home():
+    return div(h1("Notes"), ul(*[li(n.title) for n in Note.all()]))
+
+
+mcp = app.mcp(tokens={"NOTES_AGENT_TOKEN": {"scopes": ["notes:read", "notes:write"], "user": "agent"},
+                      "NOTES_ADMIN_TOKEN": {"scopes": ["notes:read", "notes:write", "notes:delete"], "user": "root"}},
+              rate_limit="120/minute")
+cli = app.cli(name="notes", version="1.0.0")
+'''
