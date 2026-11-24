@@ -434,13 +434,22 @@ _BUSY = (b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\
 
 
 def _peer_key(client_address) -> str:
-    """The peer a connection counts against for the per-peer cap: its IP address (an IPv4-mapped
-    IPv6 address counts as the IPv4 one; the port is ignored)."""
+    """The peer a connection counts against for the per-peer cap: an IPv4 address, or an IPv6
+    address's /64 (one host usually holds a whole /64, so per-address would give it millions of
+    caps). An IPv4-mapped IPv6 address counts as the IPv4 one; the port is ignored."""
+    import ipaddress
+
     address = str(client_address[0]) if client_address else ""
     address = address.split("%", 1)[0]
-    if address.lower().startswith("::ffff:") and "." in address:
-        address = address[7:]
-    return address
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return address
+    if ip.version == 6 and ip.ipv4_mapped is not None:
+        return str(ip.ipv4_mapped)
+    if ip.version == 6:
+        return str(ipaddress.ip_network(f"{ip}/64", strict=False))
+    return str(ip)
 
 
 def _refuse_connection(request) -> None:

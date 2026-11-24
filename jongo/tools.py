@@ -1067,6 +1067,12 @@ def _exit_if_stuck(app) -> None:
     if report is None:
         return
     try:
+        from ._stdredact import drain
+
+        drain()   # held partial lines go out (scrubbed) before the hard exit
+    except Exception:  # noqa: BLE001
+        pass
+    try:
         stream = sys.__stderr__ or sys.stderr
         stream.write(f"jongo: every tool slot ({report['slots']}) has been held for {report['for_seconds']:g} s by "
                      f"calls that timed out and are still running; exiting with status 7 so the server is restarted "

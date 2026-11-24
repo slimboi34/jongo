@@ -797,6 +797,7 @@ def check(app) -> dict:
         "problems": problems,
         "warnings": warnings,
         "allowed": security["allowed"],
+        **({"note": security["note"]} if security.get("note") else {}),   # the lint is best-effort, not a proof
         "counts": {k: len(d[k]) for k in ("models", "server_functions", "pages", "routes", "components", "channels",
                                           "schemas", "tools", "resources", "prompts")},
         "pending_migrations": pending,

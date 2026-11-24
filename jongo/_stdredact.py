@@ -13,8 +13,10 @@ once, by the first tool call of a tool server) closes that:
 * every logging record is scrubbed when it is made: its message (formatted then), its traceback
   and stack text, and its string ``extra`` fields.
 
-Not covered, and documented as such: a C extension or a subprocess writing to file descriptor
-2 directly, and ``sys.stderr.buffer`` (bytes written below the text layer).
+Not covered, and documented as such (anything below the text streams): ``os.write(1, ...)`` and
+``os.write(2, ...)``; ``sys.stdout.buffer`` and ``sys.stderr.buffer``; a duplicate of the
+descriptors (``os.fdopen(sys.stderr.fileno())``, ``os.dup``); C extensions; child processes;
+and output lost to ``os._exit`` from tool code (Jongo's own exit 7 drains first).
 """
 from __future__ import annotations
 
@@ -45,36 +47,63 @@ def _scrub(text: str) -> str:
     return "".join(out)
 
 
+_STREAMS: list = []
+#: A partial line is held until its newline, this many characters, or exit.
+HOLD = 8192
+
+
 class RedactingStream:
-    """A text stream that scrubs each line before passing it on (a partial line waits for its
-    newline, a flush, or 64 KiB). Everything else is the wrapped stream's."""
+    """A text stream that scrubs each line before passing it on. A partial line is held until its
+    newline, :data:`HOLD` characters, or exit, and an explicit ``flush()`` doesn't release it: a
+    secret written in two pieces with a flush between them is still one line when it is
+    scrubbed. Everything else is the wrapped stream's."""
 
     def __init__(self, stream):
         self._stream = stream
         self._pending = ""
+        self._closing = False
         self._lock = threading.Lock()
+        _STREAMS.append(self)
 
     def write(self, text):
         if not isinstance(text, str):
             return self._stream.write(text)
         with self._lock:
             self._pending += text
-            if "\n" not in self._pending and len(self._pending) < 65536:
-                return len(text)
-            head, newline, tail = self._pending.rpartition("\n")
-            if newline:
-                ready, self._pending = head + newline, tail
-            else:
+            if self._closing:
                 ready, self._pending = self._pending, ""
+            elif "\n" not in self._pending and len(self._pending) < HOLD:
+                return len(text)
+            else:
+                head, newline, tail = self._pending.rpartition("\n")
+                if newline and len(tail) < HOLD:
+                    ready, self._pending = head + newline, tail
+                else:
+                    ready, self._pending = self._pending, ""
         self._stream.write(_scrub(ready))
         return len(text)
 
     def flush(self):
+        """Flush what has been written below; a held partial line stays held (see the class)."""
         with self._lock:
-            ready, self._pending = self._pending, ""
+            ready = ""
+            if self._closing:
+                ready, self._pending = self._pending, ""
         if ready:
             self._stream.write(_scrub(ready))
         self._stream.flush()
+
+    def drain(self):
+        """Write the held partial line (scrubbed) and stop holding: called at exit."""
+        with self._lock:
+            self._closing = True
+            ready, self._pending = self._pending, ""
+        try:
+            if ready:
+                self._stream.write(_scrub(ready))
+            self._stream.flush()
+        except (OSError, ValueError):
+            pass
 
     def writelines(self, lines):
         for line in lines:
@@ -110,6 +139,12 @@ def _redacting_factory(previous):
     return factory
 
 
+def drain() -> None:
+    """Release every held partial line, scrubbed (atexit runs this; so does a hard exit)."""
+    for stream in list(_STREAMS):
+        stream.drain()
+
+
 def install() -> None:
     """Scrub stderr and every logging record from now on (idempotent; for tool servers)."""
     if _INSTALLED["done"]:
@@ -130,6 +165,9 @@ def install() -> None:
             raw = getattr(sys, name, None)
             if raw is not None and not isinstance(raw, RedactingStream):
                 setattr(sys, name, current if getattr(current, "wrapped", None) is raw else RedactingStream(raw))
+        import atexit
+
+        atexit.register(drain)   # nothing held is lost at exit (and later writes go straight through)
         previous = logging.getLogRecordFactory()
         if not getattr(previous, "_jongo_redacting", False):
             logging.setLogRecordFactory(_redacting_factory(previous))

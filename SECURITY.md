@@ -162,3 +162,10 @@ found and the group dies with the program; wrapped base64, HTML references and d
 percent-encoding are redacted; more lint evasions are caught; `print()` from a tool is redacted
 on every transport; the output cap measures the bytes each transport sends; a prompt's refusal
 keeps its code and an untrusted resource's errors are marked.
+
+**Review round 3:** strict-mode `ATTACH`/`VACUUM INTO`/`sqlite3.connect` accept only plain paths
+inside the write roots (every URI form refused, no URI parsing); a cross-origin 307/308 with a
+body is refused; the wrapped-base64 redaction pass is linear; the lint catches keyword and
+aliased `execute` and says it is best-effort. The per-peer cap keys IPv6 by /64; a secret split
+by `flush()` is still masked. Not redacted: `os.write(1/2)`, `sys.stdout.buffer`/`sys.stderr.buffer`,
+duplicated descriptors, C extensions, child processes.

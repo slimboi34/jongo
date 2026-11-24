@@ -210,7 +210,7 @@ def test_the_pre_auth_header_deadline_is_five_seconds(running):
 def test_the_peer_key_is_the_address_not_the_port():
     assert toolserver._peer_key(("127.0.0.1", 5000)) == toolserver._peer_key(("127.0.0.1", 6000)) == "127.0.0.1"
     assert toolserver._peer_key(("::ffff:10.0.0.5", 1, 0, 0)) == "10.0.0.5"
-    assert toolserver._peer_key(("fe80::1%en0", 1, 0, 0)) == "fe80::1"
+    assert toolserver._peer_key(("fe80::1%en0", 1, 0, 0)) == "fe80::/64"   # round 3 (K1): IPv6 by its /64
 
 
 # -- J5: no envelope after the envelope ---------------------------------------------------------

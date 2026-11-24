@@ -376,6 +376,17 @@ Jongo:
   (`run = db.execute; run(p)`) is `J523`; helpers are followed more than one level deep, lambda
   helpers too; the report says the lint is a best-effort aid, not a proof.
 
+Jongo:
+
+- **The per-peer connection cap keys IPv6 peers by their /64** (one host holds a whole /64, so
+  per address it got millions of caps); IPv4-mapped addresses count as IPv4.
+- **A secret split by a `flush()` is still masked:** the redacting stdout/stderr hold a partial
+  line until its newline, 8 KiB or exit (an explicit flush doesn't release it), and drain at
+  exit and before the stuck-server exit.
+- **The docs list everything that isn't redacted:** `os.write(1/2, ...)`, `sys.stdout.buffer`
+  and `sys.stderr.buffer`, duplicated descriptors (`os.fdopen`, `os.dup`), C extensions, child
+  processes. `jongo check` carries the lint's "best-effort aid, not a proof" note.
+
 ### Known limits
 
 - Strict mode is a tripwire, not a sandbox: it doesn't limit reads, and ctypes, C extensions,

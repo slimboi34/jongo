@@ -1633,7 +1633,11 @@ percent-encoded (in part or whole), JSON-escaped, base64 at any alignment (a Bas
 interleaved with invisible characters. On a tool server what tool code writes to stderr itself
 (`print(..., file=sys.stderr)`, a library's warning, any logging call) is redacted line by line
 too, and so is a plain `print()` on every transport (stdio and the CLI point it at stderr, HTTP
-at stdout); a C extension or a child process writing to descriptor 1 or 2 directly is not. A secret split
+at stdout); a partial line is held until its newline (or 8 KiB, or exit), so a secret split by a
+`flush()` is still masked. **Not redacted** (anything below the text streams): `os.write(1, ...)`
+and `os.write(2, ...)`, `sys.stdout.buffer` and `sys.stderr.buffer`, a duplicate of the
+descriptors (`os.fdopen(sys.stderr.fileno())`, `os.dup`), C extensions, child processes, and
+output cut off by `os._exit` in tool code. A secret split
 across two separate messages isn't recognised. `.reveal()` gives the value or `J453` (missing,
 shorter than `min_length`, or a placeholder such as `changeme`). The name, never the value, is
 in the manifest, so `mcp install` and `doctor` know about it. A required secret that is
