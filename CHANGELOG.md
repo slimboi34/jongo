@@ -108,7 +108,9 @@ and `--url` to run the same command on a deployed app. See guide §26 and
   `output`, ...) gets the flag `--arg-NAME`; `jongo check` says so.
 - `jongo mcp config` prints Cursor's `${env:VAR}` header form and Codex's `[mcp_servers.NAME]`
   table (`bearer_token_env_var` over HTTP) from their documentation; neither client was run
-  against it here, and `install` doesn't write Codex's files. The MCP Inspector wasn't run.
+  against it here, and `install` doesn't write Codex's files. The one-line `claude mcp add` and
+  `codex mcp add` commands it prints are quoted for a POSIX shell (the JSON and TOML it prints
+  are the same everywhere). The MCP Inspector wasn't run.
 - Verified on macOS only, against the official `mcp` SDK 2.3.0 client; Linux and Windows are
   covered by CI.
 

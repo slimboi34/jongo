@@ -506,7 +506,9 @@ def failure(app, exc: BaseException, detail: bool, *, surface: str = "mcp") -> d
         if not expected:
             error["message"] = redact(error["message"], 2000)
         if hint:
-            error["hint"] = hint
+            # Argument hints are written for browser code; an agent reads the tool's inputSchema instead.
+            error["hint"] = hint.replace(" (convert it in the browser before the call)", " (see the tool's input "
+                                                                                         "schema)")
     else:  # production, and the app's own code raised: say no more than a browser would be told
         error["message"] = "Server error"
     errors = getattr(exc, "errors", None)

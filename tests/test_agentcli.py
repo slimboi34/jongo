@@ -442,3 +442,38 @@ def test_the_same_script_gives_the_same_answers_in_process_and_over_url(tmp_path
     assert [a[1] for a in local] == [0, 0, 2, 0, 2, 5, 0, 3, 0, 3, 0, 2]
     for one, other in zip(local, remote):
         assert one == other, (one, other)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="pty is POSIX only")
+def test_a_real_terminal_gets_text_and_a_pipe_gets_json(tmp_path):
+    import pty
+    import select
+
+    (tmp_path / "app.py").write_text(NOTES_SOURCE)
+    assert subprocess.run([sys.executable, "-m", "jongo", "migrate"], cwd=tmp_path, env=_env(),
+                          capture_output=True, timeout=60).returncode == 0
+    piped = subprocess.run([sys.executable, "-m", "jongo", "cli", "list"], cwd=tmp_path, env=_env(),
+                           capture_output=True, text=True, timeout=60)
+    assert json.loads(piped.stdout)["ok"] is True
+    leader, follower = pty.openpty()
+    process = subprocess.Popen([sys.executable, "-m", "jongo", "cli", "list"], cwd=tmp_path,
+                               env={**_env(), "NO_COLOR": "1"}, stdin=follower, stdout=follower, stderr=follower)
+    os.close(follower)
+    out = b""
+    try:
+        while True:
+            ready, _, _ = select.select([leader], [], [], 30)
+            if not ready:
+                break
+            try:
+                chunk = os.read(leader, 65536)
+            except OSError:  # EIO once the child has closed the terminal
+                break
+            if not chunk:
+                break
+            out += chunk
+    finally:
+        assert process.wait(timeout=30) == 0
+        os.close(leader)
+    text = out.decode()
+    assert "delete-note" in text and "[destructive: needs --yes]" in text and not text.lstrip().startswith("{")
