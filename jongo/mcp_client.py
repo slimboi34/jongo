@@ -79,6 +79,19 @@ class Unreachable(JongoError):
     code = "J518"
 
 
+def _reason(exc) -> str:
+    """Why a request failed, without the URL's path, query or credentials (they may hold secrets)."""
+    from .guard import redact
+
+    reason = getattr(exc, "reason", None)
+    text = str(reason if reason is not None else exc)
+    if isinstance(reason, OSError) and reason.strerror:
+        text = reason.strerror
+    elif isinstance(exc, OSError) and exc.strerror:
+        text = exc.strerror
+    return redact(text, 200) if "/" not in text and "@" not in text and "?" not in text else type(exc).__name__
+
+
 def _origin(url: str) -> str:
     """``scheme://host[:port]`` of a URL: never its path or query, which may carry a secret."""
     parts = urllib.parse.urlsplit(url)
@@ -103,7 +116,45 @@ class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
                           code="J518", hint="use the final URL of the endpoint, e.g. https://example.com/_jongo/mcp")
 
 
-_OPENER = urllib.request.build_opener(_RefuseRedirects())
+# An empty ProxyHandler: HTTP_PROXY / HTTPS_PROXY / ALL_PROXY never apply, so the bearer token
+# goes only to the endpoint named (urllib reads them otherwise, even for 127.0.0.1 on some systems).
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _RefuseRedirects())
+
+#: The largest response ``McpClient.http`` reads (``max_bytes=`` changes it).
+MAX_RESPONSE = 64 * 1024 * 1024
+
+
+def _loopback(host: str | None) -> bool:
+    """Whether ``host`` is this machine: ``localhost`` or a loopback address literal."""
+    if not host:
+        return False
+    host = host.lower().rstrip(".")
+    if host == "localhost":
+        return True
+    import ipaddress
+
+    try:
+        return ipaddress.ip_address(host.strip("[]").split("%")[0]).is_loopback
+    except ValueError:
+        return False
+
+
+def _check_url(url: str, insecure_http: bool) -> None:
+    """Refuse a URL that would leak: credentials in it, a scheme other than http(s), or plain
+    http to another machine without ``insecure_http``. The message names only the origin."""
+    if not isinstance(url, str) or not url:
+        raise Unreachable("--url is empty", code="J517", hint="give the endpoint, e.g. https://example.com/_jongo/mcp")
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise Unreachable(f"--url must be an http(s) URL of an MCP endpoint, not {_origin(url)}", code="J517",
+                          hint="e.g. https://example.com/_jongo/mcp")
+    if "@" in parts.netloc:
+        raise Unreachable(f"--url for {_origin(url)} carries credentials (user:password@); they would be sent and "
+                          "shown", code="J517", hint="put the token in an environment variable and pass --token-env")
+    if parts.scheme == "http" and not _loopback(parts.hostname) and not insecure_http:
+        raise Unreachable(f"{_origin(url)} is plain http to another machine: the token and every argument would cross "
+                          "the network unencrypted", code="J517",
+                          hint="use https, or pass --insecure-http on a network you trust")
 
 
 def encode_header(value: str) -> str:
@@ -194,12 +245,25 @@ class McpClient:
 
     @classmethod
     def http(cls, url: str, *, token: str | None = None, era: str = "modern", timeout: float = 30.0,
-             headers: dict | None = None, post: Callable | None = None) -> McpClient:
+             headers: dict | None = None, post: Callable | None = None, insecure_http: bool = False,
+             max_bytes: int = MAX_RESPONSE, warn: Callable | None = None) -> McpClient:
         """A client for a Streamable HTTP endpoint (``.../_jongo/mcp``).
+
+        The URL may not carry credentials (``user:pass@``: use ``token``), and plain ``http`` is
+        refused for any host but this machine unless ``insecure_http=True`` (then ``warn`` is
+        called with one line). Proxy environment variables are ignored, redirects are never
+        followed, a response over ``max_bytes`` is refused, and no error repeats the URL's path
+        or query (they may hold a secret): only its origin.
 
         ``post(body: bytes, headers: dict) -> (status, headers, chunks)`` replaces urllib, for
         tests that go through ``TestClient``.
         """
+        if post is None:
+            _check_url(url, insecure_http)
+            parts = urllib.parse.urlsplit(url)
+            if parts.scheme == "http" and not _loopback(parts.hostname) and warn is not None:
+                warn(f"warning: {_origin(url)} is plain http: the token and the arguments cross the network unencrypted")
+        where = _origin(url)
         extra = dict(headers or {})
         if token:
             extra["Authorization"] = f"Bearer {token}"
@@ -219,17 +283,26 @@ class McpClient:
                                       hint="use the final URL of the endpoint") from None
                 return exc.code, dict(exc.headers.items()), iter([exc.read()])
             except (urllib.error.URLError, OSError, ValueError) as exc:
-                reason = getattr(exc, "reason", exc)
-                raise Unreachable(f"can't reach {url}: {reason}", code="J518",
+                raise Unreachable(f"can't reach {where}: {_reason(exc)}", code="J518",
                                   hint="check the URL (it ends in the mount path, e.g. /_jongo/mcp) and that the "
                                        "server is running") from None
+            length = response.headers.get("Content-Length")
+            if length and length.isascii() and length.isdigit() and int(length) > max_bytes:
+                response.close()
+                raise Unreachable(f"the response from {where} is {length} bytes, over the {max_bytes}-byte cap",
+                                  code="J518")
 
             def chunks():
+                total = 0
                 try:
                     while True:
                         chunk = response.read1(65536) if hasattr(response, "read1") else response.read(65536)
                         if not chunk:
                             return
+                        total += len(chunk)
+                        if total > max_bytes:
+                            raise Unreachable(f"the response from {where} is over the {max_bytes}-byte cap",
+                                              code="J518")
                         yield chunk
                 finally:
                     response.close()
@@ -247,7 +320,7 @@ class McpClient:
             except Unreachable:
                 raise
             except OSError as exc:
-                raise Unreachable(f"can't reach {url}: {exc}", code="J518") from None
+                raise Unreachable(f"can't reach {where}: {_reason(exc)}", code="J518") from None
             lowered = {k.lower(): v for k, v in response_headers.items()}
             kind = lowered.get("content-type", "")
             if status == 202 or ("id" not in message and status < 300):
@@ -272,7 +345,7 @@ class McpClient:
             try:
                 data = json.loads(raw or b"null")
             except ValueError:
-                raise Unreachable(f"{url} didn't answer with JSON (HTTP {status}); is it an MCP endpoint?",
+                raise Unreachable(f"{where} didn't answer with JSON (HTTP {status}); is it an MCP endpoint?",
                                   code="J518") from None
             if isinstance(data, dict) and "jsonrpc" in data:
                 if "error" in data and status >= 400:
@@ -282,7 +355,7 @@ class McpClient:
             if isinstance(error, dict):  # a refusal before JSON-RPC: 401, 403, 429
                 raise McpError(error.get("message") or f"HTTP {status}", code=error.get("code"), status=status,
                                hint=error.get("hint"), retry_after=_retry_after(lowered))
-            raise McpError(f"HTTP {status} from {url}", status=status,
+            raise McpError(f"HTTP {status} from {where}", status=status,
                            code="J420" if status in (401, 403) else ("J213" if status == 429 else None),
                            retry_after=_retry_after(lowered))
 

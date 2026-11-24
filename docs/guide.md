@@ -1634,6 +1634,11 @@ run time. **A marker is advice to the model**: no server can stop a model obeyin
 What the server can do is narrow what an obeying model can reach, which is the rest of this
 section.
 
+The agent CLI marks an untrusted tool's errors as well as its results (`"untrusted": true` at
+the top of the envelope; an error message can quote the outside content too). `--text` prints
+an `[untrusted: ...]` line before the result (before the error, on stderr), and `--raw`, which
+has no envelope, writes a one-line notice to stderr before the output.
+
 ### The audit log
 
 `acme mcp serve --audit-log PATH` (or `-` for stderr, `JONGO_AUDIT_LOG`, or
@@ -1643,6 +1648,11 @@ output size and the upstream requests. Never a secret value, never a result body
 values only for `@app.tool(audit_args="redacted")`. The file is created 0600 and appended with
 one write per record; on Windows give each process its own log. A failing log never fails a
 call; `doctor` reports it. The record's id is `_meta["jongo/audit_id"]` and the CLI's `audit_id`.
+
+`--audit-log -` never makes a call wait on stderr: records go to a writer thread through a
+bounded queue, and when stderr isn't being read (a harness that never drains the pipe) further
+records are dropped and counted, a line on stderr says how many once it moves again, and
+`doctor` reports the total. **For complete records, give a file path.**
 
 ### Serving
 
@@ -1654,14 +1664,22 @@ call; `doctor` reports it. The record's id is `_meta["jongo/audit_id"]` and the 
 | `--http [--host 127.0.0.1] [--port N]` | serve only the MCP endpoint, at `/mcp` |
 | `--token-env VAR` | the bearer token for HTTP (16+ characters) |
 | `--no-token` | HTTP on a loopback bind without a token |
-| `--read-only`, `--tools a,b`, `--scopes a,b` | offer less |
+| `--read-only`, `--tools a,b`, `--scopes a,b` | offer less (`--scopes` bounds every caller, a token's too) |
 | `--audit-log PATH\|-` | the audit log |
 | `--env-file PATH` | `KEY=VALUE` lines loaded first; refused if others can read it (`J454`) |
 | `--expect-digest sha256:HEX` | refuse to start if the definitions changed (`J472`) |
 
-Over HTTP a non-loopback bind needs a token (`J470`, exit 8); on loopback the `Host` header
-must name this machine (`J471`, which stops DNS rebinding) and a browser `Origin` from
-another site is refused even with a token. Responses never set a cookie. `jongo mcp serve
+Over HTTP a non-loopback bind needs a token (`J470`, exit 8); on loopback (`127.0.0.1`,
+`localhost`, `::1` or `[::1]`) the `Host` header must name this machine (`J471`, which stops DNS
+rebinding) and a browser `Origin` from another site is refused even with a token. `--scopes`
+bounds every caller: a bearer token keeps only the scopes it has among them. The server holds at
+most 64 connections at once (more are answered `503`, `J457`, without a thread), and a request's
+line and headers must arrive within 10 s and its body within 30 s, so idle or trickling clients
+can't use up its threads; set `app.http_max_connections`, `app.http_header_timeout` or
+`app.http_body_timeout` to change that. `GET /health` answers `{"ok": true}` without a token,
+and nothing else. Responses never set a cookie. `jongo run` and `app.run()` serve a
+ToolServer's tools on no route; `app.mcp()` on a web app needs a token except under `jongo dev`
+from this machine. `jongo mcp serve
 module` takes the same flags. The CLI built-ins `resource list|read URI`, `prompt list|get
 NAME --arg value` and `doctor` sit next to the tools.
 
@@ -1711,8 +1729,9 @@ program and upstream, strict mode, the audit log's permissions (`J534`), the loc
 ### Publishing
 
 The scaffold's `.github/workflows/publish.yml` runs the tests, `jongo check` and `mcp
-verify`, builds, and publishes with PyPI trusted publishing on a GitHub release, every action
-pinned by commit SHA. Pin your own dependency on Jongo to one minor (`jongo>=0.9,<0.10`).
+verify`, builds with a pinned `uv build` in a job of its own, and publishes with PyPI trusted
+publishing on a GitHub release, every action pinned by commit SHA. Only the publish job, which
+runs no build tooling, has `id-token: write`, so a build dependency can't mint a PyPI token. Pin your own dependency on Jongo to one minor (`jongo>=0.9,<0.10`).
 
 ### Threats and what answers them
 
@@ -2123,10 +2142,13 @@ plain text); a failure still prints the envelope. In text mode an error goes to 
 | `Optional[...]` | also `null` |
 
 `--input '{...}'`, `--input @args.json` or `--input -` gives the whole argument object, and
-flags override its keys. **stdin is read only for an explicit `-`**: a CLI that reads stdin on
+flags override its keys. `@path` reads that file with the access of whoever runs the CLI: an
+agent that chooses the arguments can point it at any JSON file that user can read, and the
+tool receives the content (the local CLI is the operator's own access; see Identity below). **stdin is read only for an explicit `-`**: a CLI that reads stdin on
 its own hangs under an agent harness that leaves the pipe open. An argument whose name is also
 one of the CLI's own flags (`json`, `text`, `raw`, `yes`, `dry_run`, `help`, `write`,
-`version`, `progress`, `user`, `url`, `token_env`, `input`, `app`, `output`) gets the flag
+`version`, `progress`, `user`, `url`, `token_env`, `insecure_http`, `input`, `app`, `output`,
+`debug`) gets the flag
 `--arg-NAME` instead; `--help`, `schema` and the manifest show it.
 
 **Destructive commands.** With `--yes` (`-y`) they run. Without it, when stdin and stdout are
@@ -2157,7 +2179,13 @@ tool's rate limit can't count across runs; `--url` mode is limited by the server
 same command on a deployed app, over MCP, as that token: the commands and their schemas come
 from the server's `tools/list`, and the output and exit statuses are the same as in-process (a
 test runs one script both ways). `--dry-run` is checked by a Jongo server; against another MCP
-server only the arguments are checked, against the input schema.
+server only the arguments are checked, against the input schema. The token goes only to the
+URL given: redirects are never followed, and `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` are
+ignored. The URL is `https`, or `http` to this machine (`localhost`, a loopback address);
+plain `http` to anywhere else is refused (`J517`) unless `--insecure-http` is given, which
+prints a warning. A URL with `user:password@` in it is refused (use `--token-env`), no error
+repeats the URL's path or query (only its origin), and a response over 64 MiB is refused
+(`J518`). The same rules hold for `jongo mcp list|read|prompt|call --url`.
 
 **Built-in commands.** A tool with one of these names stays reachable as `call NAME`, and
 `jongo check` says so.

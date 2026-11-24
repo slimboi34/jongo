@@ -201,6 +201,7 @@ def test_stderr_sink_and_the_environment(tmp_path, monkeypatch, capfd):
     assert json.loads((tmp_path / "env.jsonl").read_text(encoding="utf-8"))["tool"] == "ping"
     app.set_audit_log("-")
     McpServer(app, tools=None).call("ping", {})
+    app.audit_log.flush()  # "-" goes through a writer thread (it never blocks a call)
     line = [x for x in capfd.readouterr().err.splitlines() if x.startswith('{"audit"')][-1]
     assert json.loads(line)["tool"] == "ping"
 

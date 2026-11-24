@@ -223,6 +223,8 @@ class McpServer:
             self._selection = list(tools)
         self._inflight: dict = {}
         self._inflight_lock = threading.Lock()
+        #: ``mcp serve --scopes``: the most any HTTP caller holds (None: no bound).
+        self.scope_limit: frozenset | None = None
 
     # -- what is offered ------------------------------------------------------------------
 
@@ -840,6 +842,15 @@ class McpServer:
         """Whether an HTTP request may use the endpoint (see :meth:`authenticate`)."""
         return self.authenticate(request)[0] is not None
 
+    def _bounded(self, principal: Principal | None) -> Principal | None:
+        """``principal`` holding only the scopes ``mcp serve --scopes`` allows (every principal:
+        the local one, a token's, ``auth=``'s)."""
+        limit = self.scope_limit
+        if principal is None or not limit or "*" in limit:
+            return principal
+        held = limit if "*" in principal.scopes else principal.scopes & limit
+        return Principal(principal.name, held, principal.user, kind=principal.kind)
+
     def http(self, request):
         """The route handler behind ``app.mcp()``: one JSON-RPC message in, one response out."""
         from .http import Response, json_response
@@ -848,6 +859,7 @@ class McpServer:
 
         headers = {"Cache-Control": "no-store"}
         principal, refused = self.authenticate(request)
+        principal = self._bounded(principal)
         if refused == 403:
             raise HTTPError(403, "The MCP endpoint refuses requests from a web page on another site.", code="J420")
         if refused:

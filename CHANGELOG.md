@@ -242,6 +242,41 @@ regression test that failed before the fix. The shared files (`jongo/guard/_core
   was rewritten as Infinity); the `gemini mcp add` line ends gemini's options with `--` after
   the server command, so the server's own `-e`/`-t`/`--trust` reach it.
 
+Jongo:
+
+- **The standalone HTTP server can't be exhausted by idle or slow clients.** Thousands of idle,
+  unauthenticated connections each held a thread until the process couldn't start one (and it
+  stayed unresponsive for 10-20 s after they let go). `mcp serve --http` now holds at most 64
+  connections (more are answered `503`, `J457`, at once and without a thread), the request line
+  and headers must arrive within 10 s and the body within 30 s (deadlines, not per-read
+  timeouts, so trickling a byte at a time doesn't extend them). Per server:
+  `app.http_max_connections`, `app.http_header_timeout`, `app.http_body_timeout`.
+- **`mcp serve --scopes` bounds every caller.** It narrowed stdio and `--no-token` callers, but a
+  `--token-env` (or `JONGO_MCP_TOKEN`, `tokens=`, `auth=`) caller kept every scope and could call
+  an admin tool. A token now keeps only the scopes it has among `--scopes`.
+- **`GET /health`** on the standalone server answers `{"ok": true}` (or `503 {"ok": false}` when
+  the app's `healthy()` says so) without a token, and nothing else: no name, version or tools.
+- Checked and kept (regression tests added): every loopback spelling (`127.0.0.1`, `localhost`,
+  `::1`, `[::1]`) starts and keeps the Host check; any other bind needs a token whatever the
+  entry point; `jongo run`/`app.run()` expose a ToolServer's tools on no route, and `app.mcp()`
+  needs a token except under `jongo dev` from this machine.
+- **`--url`** (the agent CLI and `jongo mcp ... --url`) ignores HTTP_PROXY, HTTPS_PROXY and
+  ALL_PROXY, so the bearer token goes only to the URL given; refuses plain http to another
+  machine (`J517`) unless `--insecure-http` is given (which warns) and a URL holding
+  `user:password@`; names only the origin in its errors, never the path or query; and refuses a
+  response over 64 MiB (`J518`).
+- **`--audit-log -` no longer blocks calls when stderr isn't read:** records go through a
+  bounded queue and a writer thread; dropped records are counted, noted on stderr and reported
+  by `doctor`. Use a file path for complete records.
+- **A tool can't forge the agent CLI's stdout envelope** by writing to descriptor 1
+  (`os.write(1, ...)`, a C extension, a child process): descriptor 1 points at stderr while a
+  command runs.
+- **The CLI marks an untrusted tool's errors as well as its results** (`"untrusted": true`,
+  locally and remotely); `--text` prints an `[untrusted: ...]` line and `--raw` writes a notice
+  to stderr.
+- **The tool-server scaffold's publish workflow** builds with a pinned `uv build` in a job of
+  its own; only the publish job, which runs no build tooling, has `id-token: write`.
+
 ### Known limits
 
 - Strict mode is a tripwire, not a sandbox: it doesn't limit reads, and ctypes, C extensions,
