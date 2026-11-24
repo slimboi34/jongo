@@ -579,6 +579,18 @@ def cmd_mcp_sub(sub: str, rest: list) -> int:
         parser.add_argument("--dev-tools", action="store_true", help="also offer the jongo_* tools")
     if sub == "serve":
         parser.add_argument("--scopes", metavar="A,B", help="the scopes this session holds (default: all)")
+        mode = parser.add_mutually_exclusive_group()
+        mode.add_argument("--stdio", action="store_true", help="speak MCP on stdin/stdout (the default)")
+        mode.add_argument("--http", action="store_true", help="serve only the MCP endpoint over HTTP at /mcp")
+        parser.add_argument("--host", default="127.0.0.1", help="HTTP bind address (default 127.0.0.1)")
+        parser.add_argument("--port", type=port_number, default=8765, help="HTTP port (0: any free port)")
+        parser.add_argument("--token-env", metavar="VAR", help="the variable holding the HTTP bearer token")
+        parser.add_argument("--no-token", action="store_true", help="HTTP on loopback without a token")
+        parser.add_argument("--read-only", action="store_true", help="offer only read-only tools")
+        parser.add_argument("--tools", metavar="A,B", help="offer only these tools")
+        parser.add_argument("--audit-log", metavar="PATH", help="JSONL audit records to PATH ('-': stderr)")
+        parser.add_argument("--env-file", metavar="PATH", help="KEY=VALUE lines loaded before the app (mode 600)")
+        parser.add_argument("--expect-digest", metavar="sha256:HEX", help="refuse to start if the definitions differ")
     if sub in ("list", "read", "prompt"):
         parser.add_argument("--url", help="a deployed MCP endpoint instead of the local app")
         parser.add_argument("--token-env", metavar="VAR", help="the environment variable holding the bearer token")
@@ -668,11 +680,29 @@ def _clients():
 
 
 def _mcp_serve(args, out) -> int:
-    from .agentcli import CliError
+    from .agentcli import CliError, run_serve
     from .mcp import McpServer, serve_stdio
     from .tools import Principal
 
+    if args.env_file:  # before the app is imported, so its secrets see the values
+        from .toolserver import ServeError, load_env_file
+
+        try:
+            load_env_file(args.env_file)
+        except ServeError as exc:
+            sys.stderr.write(f"mcp serve: [{exc.code}] {exc}\n  hint: {exc.hint}\n")
+            return 8
     app = _sub_load(args.app)
+    if not args.dev_tools:  # the app's own surface: the standalone server's flags and checks
+        if args.user:
+            from .agentcli import _user
+
+            _user(app, args.user)
+        if not app.tools and not app.resources and not app.prompts:
+            note("this app marks nothing with @app.tool, @app.resource or @app.prompt, so the server offers nothing; "
+                 "`jongo mcp` serves the developer tools instead", error=None)
+        sys.stdout = out
+        return run_serve(app, args)
     scopes = [s.strip() for s in args.scopes.split(",") if s.strip()] if args.scopes else ["*"]
     if args.user:
         from .agentcli import _user

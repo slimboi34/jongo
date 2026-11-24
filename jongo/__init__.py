@@ -28,6 +28,8 @@ from .monitor import status
 from .rpc import server
 from .schema import json_schema, openapi
 from .styles import css, global_css
+from .toolserver import ToolServer
+from . import guard  # noqa: E402,F401 - jongo.guard: the capability helpers
 from .vdom import (
     VNode,
     component,
@@ -50,7 +52,7 @@ __all__ = [
     "component", "state", "effect", "live", "ref", "navigate", "refresh", "form_values", "js",
     "broadcast", "describe", "context", "doctor", "status", "explain", "openapi", "json_schema",
     "server", "css", "global_css", "h", "raw", "fragment", "VNode",
-    "HTTPError", "NotFound", "Forbidden", "ServerError", "CompileError", "JongoError",
+    "HTTPError", "NotFound", "Forbidden", "ServerError", "CompileError", "JongoError", "ToolServer", "guard",
 ]
 
 from . import _accel  # noqa: E402 - pick the accelerator once everything it checks against is loaded

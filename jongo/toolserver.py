@@ -1,0 +1,393 @@
+"""Standalone tool servers: an MCP server and an agent CLI for another system, with no web app.
+
+    # src/acme_tools/server.py
+    from jongo import ToolServer
+
+    app = ToolServer("acme", instructions="Acme tracker tools.")
+    token = app.secret("ACME_API_TOKEN")
+    acme = app.upstream("acme", "https://api.acme.com/v1", bearer=token)
+
+    @app.tool(read_only=True, open_world=True)
+    def get_issue(issue_id: int) -> dict:
+        \"\"\"One issue by id.\"\"\"
+        return acme.get("/issues/{id}", id=issue_id).json()
+
+    main = app.main          # [project.scripts] acme = "acme_tools.server:main"
+
+    $ acme mcp serve                     # stdio MCP server (what a harness starts)
+    $ acme get-issue --issue-id 7        # the same tool from a shell
+    $ acme mcp serve --http --port 8765 --token-env ACME_MCP_TOKEN
+
+A ToolServer is a :class:`jongo.Jongo` with no database, no secret-key file, no sessions or
+pages, strict capabilities by default, and an identity of its own (``serverInfo`` is its name
+and its package's version). :func:`serve` runs ``mcp serve`` for it (and for any Jongo app).
+"""
+from __future__ import annotations
+
+import ipaddress
+import os
+import secrets as _secrets
+import sys
+import threading
+from pathlib import Path
+
+from .app import Jongo
+from .errors import JongoError, hint_for
+
+__all__ = ["ToolServer", "serve", "load_env_file", "ServeError"]
+
+_NAME_OK = __import__("re").compile(r"[a-z][a-z0-9_-]{0,63}")
+
+
+class ServeError(JongoError):
+    """``mcp serve`` refused to start (exit status 8)."""
+
+
+def _caller_module(depth: int = 2) -> str | None:
+    try:
+        return sys._getframe(depth).f_globals.get("__name__")
+    except ValueError:
+        return None
+
+
+def _distribution_of(module: str | None) -> str | None:
+    """The installed distribution that owns ``module``'s top-level package, or None."""
+    if not module or module == "__main__":
+        return None
+    try:
+        from importlib.metadata import packages_distributions
+
+        owners = packages_distributions().get(module.split(".")[0]) or []
+    except Exception:  # noqa: BLE001 - metadata can be broken in odd environments
+        return None
+    return owners[0] if owners else None
+
+
+def _version_of(distribution: str | None) -> str | None:
+    if not distribution:
+        return None
+    try:
+        from importlib.metadata import version
+
+        return version(distribution)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _console_script(distribution: str | None, module: str | None) -> str | None:
+    """The console script of ``distribution`` whose entry point lives in ``module``."""
+    if not distribution or not module:
+        return None
+    try:
+        from importlib.metadata import distribution as _dist
+
+        for entry in _dist(distribution).entry_points:
+            if entry.group == "console_scripts" and entry.value.split(":")[0] == module:
+                return entry.name
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+class ToolServer(Jongo):
+    """A standalone MCP server and agent CLI: the tools, resources and prompts, and nothing else.
+
+    Parameters:
+        name: the server's name, as clients show it (lowercase letters, digits, ``-``, ``_``).
+        version: default: the version of the installed distribution that owns the calling
+            module (``importlib.metadata``), else ``"0+local"``.
+        title, instructions: shown to MCP clients.
+        package: the distribution name, when it can't be found from the module.
+        audit: a path for the audit log (``"-"``: stderr); see :mod:`jongo.audit`.
+        prog: the console script's name (default: found from the package's entry points, else
+            ``name``).
+        tool_timeout, tool_max_output, tool_max_concurrent: as on :class:`jongo.Jongo`.
+
+    Capabilities default to strict (``app.capabilities(strict=False)`` to rely on the helpers
+    alone). Nothing is written next to the code: no ``.jongo/secret``, no database.
+
+    Example::
+
+        app = ToolServer("acme", instructions="Acme tracker tools.")
+        main = app.main
+    """
+
+    tool_server = True
+    default_strict = True
+
+    def __init__(self, name: str, *, version: str | None = None, title: str | None = None,
+                 instructions: str | None = None, package: str | None = None, audit=None, prog: str | None = None,
+                 tool_timeout: float | None = 60.0, tool_max_output: int | None = 1_048_576,
+                 tool_max_concurrent: int | None = 8, allowed_hosts=None):
+        if not isinstance(name, str) or not _NAME_OK.fullmatch(name):
+            raise JongoError(f"ToolServer(name) is lowercase letters, digits, - and _ (e.g. \"acme\"), not {name!r}",
+                             code="J423")
+        if instructions is not None and not isinstance(instructions, str):
+            raise JongoError("instructions= must be a str written in the source", code="J423")
+        module = _caller_module()
+        # The signing key lives in memory: a tool server has no sessions, and must never write a
+        # key file next to its code (which may be inside site-packages).
+        super().__init__(module, title=title or name, secret_key=_secrets.token_urlsafe(48), dev=False,
+                         tool_timeout=tool_timeout, tool_max_output=tool_max_output,
+                         tool_max_concurrent=tool_max_concurrent, allowed_hosts=allowed_hosts)
+        self.secret_source = "memory"
+        #: The module that created the server (``acme_tools.server``); ``name`` is the server's.
+        self.module_name = module or "app"
+        self.name = name
+        self.server_name = name
+        from .tools import _clean
+
+        self.instructions = _clean(instructions).strip() if instructions else None
+        distribution = package or _distribution_of(module)
+        found = _version_of(distribution)
+        self.version = version or found or "0+local"
+        #: The distribution that owns the command, ``{"name", "version"}``, or None (not installed).
+        self.package = {"name": distribution, "version": found} if distribution and found else None
+        self.prog = prog or _console_script(distribution, module) or name
+        if audit is not None:
+            self.set_audit_log(audit)
+        from .agentcli import AgentCli
+
+        self.cli_entry = AgentCli(self, name=self.prog, version=self.version)
+
+    def main(self, argv=None):
+        """The console-script entry: run the CLI (``<prog> mcp serve``, the tools) and exit."""
+        from .agentcli import main
+
+        raise SystemExit(main(argv, app=self, name=self.prog, version=self.version))
+
+    def __repr__(self):
+        return f"<ToolServer {self.name} {self.version}>"
+
+
+# ------------------------------------------------------------------------------------ serving --
+
+
+def load_env_file(path) -> list[str]:
+    """Set ``KEY=VALUE`` lines of ``path`` in the environment; returns the names set (never values).
+
+    Refused (``J454``) when the file can be read by group or others on POSIX: it holds secrets.
+    Blank lines and ``#`` comments are skipped; ``export KEY=VALUE`` and quoted values work.
+    """
+    import stat
+
+    target = Path(os.path.expanduser(os.fspath(path)))
+    try:
+        info = target.stat()
+    except OSError as exc:
+        raise ServeError(f"--env-file {target}: {exc.strerror or exc}", code="J454",
+                         hint="create the file (KEY=VALUE lines) and chmod 600 it") from None
+    if os.name != "nt" and info.st_mode & 0o077:
+        raise ServeError(f"--env-file {target} can be read by other users (mode {stat.S_IMODE(info.st_mode):o})",
+                         code="J454", hint=f"chmod 600 {target}")
+    names = []
+    for number, raw in enumerate(target.read_text(encoding="utf-8").splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        key, sep, value = line.partition("=")
+        key = key.strip()
+        if not sep or not key.replace("_", "").isalnum() or not (key[0].isalpha() or key[0] == "_"):
+            raise ServeError(f"--env-file {target}: line {number} isn't KEY=VALUE", code="J454")
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        os.environ[key] = value
+        names.append(key)
+    return names
+
+
+def _reload_secrets(app) -> None:
+    for secret in list(getattr(app.policy, "secrets", {}).values()):
+        secret.reload()
+
+
+def _is_loopback(host: str) -> bool:
+    if host in ("localhost",):
+        return True
+    try:
+        return ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        return False
+
+
+def check_startup(app, *, expect_digest: str | None = None) -> None:
+    """Refuse to start (``ServeError``, exit 8) when a required secret is missing or unusable, or
+    the definitions differ from ``expect_digest``."""
+    for secret in getattr(app.policy, "secrets", {}).values():
+        problem = secret.problem()
+        if secret.required and problem:
+            raise ServeError(f"the secret {secret.name} is {problem.replace('_', ' ')}", code="J453",
+                             hint=f"set {secret.name} (or {secret.name}_FILE) where the server runs; for a client "
+                                  "that passes no environment, use --env-file")
+    if expect_digest:
+        from .guard import definitions_digest
+        from .mcp import definitions
+
+        expected = expect_digest.split(":", 1)[1] if expect_digest.startswith("sha256:") else expect_digest
+        actual = definitions_digest(definitions(app))["sha256"]
+        if actual != expected:
+            raise ServeError("the tool definitions differ from the ones this entry was installed with "
+                             f"(sha256:{actual[:12]}..., expected sha256:{expected[:12]}...)", code="J472",
+                             hint="review what changed (`mcp verify`), then install again to accept it")
+
+
+def serve(app, *, http: bool = False, host: str = "127.0.0.1", port: int = 8765, token_env: str | None = None,
+          no_token: bool = False, read_only: bool = False, tools=None, scopes=None, audit_log=None,
+          env_file=None, expect_digest: str | None = None, user: str | None = None, out=None, ready=None) -> int:
+    """``mcp serve``: stdio (default) or HTTP. Returns the exit status; refusals raise ServeError.
+
+    Environment variables and flags only ever tighten (principle P1): --read-only, --tools,
+    --scopes and --expect-digest narrow what is offered; nothing here loosens a declaration.
+    """
+    from . import log as jlog
+    from .mcp import McpServer, serve_stdio
+    from .tools import Principal
+
+    if env_file:
+        load_env_file(env_file)
+        _reload_secrets(app)
+    if audit_log is not None:
+        app.set_audit_log(audit_log)
+    check_startup(app, expect_digest=expect_digest)
+    if tools is not None:
+        unknown = sorted(set(tools) - set(app.tools))
+        if unknown:
+            raise ServeError(f"--tools names no tool {', '.join(unknown)}", code="J421",
+                             hint=f"tools: {', '.join(sorted(app.tools)) or 'none'}")
+    principal = Principal("local", scopes or ["*"], user=user, kind="local")
+    jlog.configure()
+    if app.policy.enforce == "strict":
+        from .guard._core import install_tripwire
+
+        install_tripwire()
+    server = McpServer(app, tools=None, principal=principal, dev_tools=False, read_only=read_only,
+                       name=getattr(app, "server_name", None), instructions=getattr(app, "instructions", None),
+                       only=tools)
+    if not http:
+        if ready is not None:
+            ready(None)
+        serve_stdio(server)
+        return 0
+    return _serve_http(app, server, host=host, port=port, token_env=token_env, no_token=no_token, out=out,
+                       ready=ready)
+
+
+class _Handler:
+    """The WSGI app of a standalone HTTP server: the MCP endpoint and nothing else."""
+
+    PATHS = ("/mcp", "/_jongo/mcp")
+
+    def __init__(self, app, server, *, local_only: bool, port: int, no_token: bool):
+        self.app = app
+        self.server = server
+        self.local_only = local_only
+        self.port = port
+        self.no_token = no_token
+
+    def _host_allowed(self, host_header: str) -> bool:
+        from .http import _hostname
+
+        name = _hostname(host_header or "")
+        if name in ("localhost", "127.0.0.1", "::1", "[::1]"):
+            return True
+        allowed = getattr(self.app, "allowed_hosts", None) or []
+        return any(name == a or (a.startswith(".") and name.endswith(a)) for a in allowed)
+
+    def __call__(self, environ, start_response):
+        import json
+
+        from .http import Request
+
+        path = environ.get("PATH_INFO") or "/"
+        headers = [("Content-Type", "application/json"), ("Cache-Control", "no-store")]
+
+        def refuse(status: str, code: str, message: str):
+            body = json.dumps({"error": {"code": code, "message": message, "hint": hint_for(code)}}).encode()
+            start_response(status, headers + [("Content-Length", str(len(body)))])
+            return [body]
+
+        if self.local_only and not self._host_allowed(environ.get("HTTP_HOST", "")):
+            return refuse("403 Forbidden", "J471", "this server answers only to this machine's names (localhost, "
+                                                   "127.0.0.1, [::1]); the Host header named another")
+        origin = environ.get("HTTP_ORIGIN")
+        if self.local_only and origin is not None:
+            import urllib.parse
+
+            if origin == "null" or urllib.parse.urlsplit(origin).netloc != environ.get("HTTP_HOST", ""):
+                # A web page in a browser on this machine, token or not: MCP clients send no Origin.
+                return refuse("403 Forbidden", "J420", "the MCP endpoint refuses requests from a web page on "
+                                                       "another site")
+        if path not in self.PATHS:
+            return refuse("404 Not Found", "J421", f"nothing at {path}; the MCP endpoint is /mcp")
+        request = Request(environ, self.app)
+        try:
+            response = self.server.http(request)
+        except Exception as exc:  # an HTTPError from the endpoint (403 Origin, 429 rate limit, 413 body)
+            status = getattr(exc, "status", 500)
+            code = getattr(exc, "code", None) or "J420"
+            from .monitor import redact
+
+            message = getattr(exc, "message", None) or "Server error"
+            return refuse(f"{status} {'Forbidden' if status == 403 else 'Error'}", code, redact(str(message), 500))
+        response.cookies = []  # an MCP response never sets a cookie
+        for key in [k for k in response.headers if k.lower() == "set-cookie"]:
+            del response.headers[key]
+        return response(environ, start_response)
+
+
+def _serve_http(app, server, *, host: str, port: int, token_env: str | None, no_token: bool, out, ready) -> int:
+    import socketserver
+    from wsgiref.simple_server import WSGIRequestHandler, WSGIServer
+
+    from .mcp import MIN_TOKEN, _LocalPrincipalServer
+
+    loopback = _is_loopback(host)
+    token = (os.environ.get(token_env) or "").strip() if token_env else ""
+    has_app_tokens = bool(getattr(server, "tokens", None)) or bool(os.environ.get("JONGO_MCP_TOKEN"))
+    if token_env and len(token) < MIN_TOKEN:
+        raise ServeError(f"--token-env {token_env}: the variable is unset or shorter than {MIN_TOKEN} characters",
+                         code="J453", hint=f"set {token_env} to a long random value (python -c \"import secrets; "
+                                           "print(secrets.token_urlsafe(32))\")")
+    if not loopback and not (token or has_app_tokens or getattr(server, "auth", None)):
+        raise ServeError(f"--http on {host} (not this machine only) needs a token", code="J470",
+                         hint="pass --token-env VAR (a variable holding a long random token), or bind 127.0.0.1")
+    if not loopback and no_token:
+        raise ServeError("--no-token is for a loopback bind only", code="J470")
+    if not token and not has_app_tokens and not no_token:
+        raise ServeError("--http needs a bearer token: --token-env VAR, or --no-token to rely on this machine's "
+                         "Host and Origin checks alone (loopback only)", code="J470",
+                         hint="export ACME_MCP_TOKEN=$(python -c \"import secrets; print(secrets.token_urlsafe(32))\")")
+    if token_env and token_env != "JONGO_MCP_TOKEN":
+        server.tokens = list(server.tokens) + [(token_env, ("*",), None)]
+    if no_token and not token:
+        server = _LocalPrincipalServer.adopt(server)
+        sys.stderr.write("jongo: --no-token: any program on this machine that can reach the port can call the "
+                         "tools; Host and Origin checks stop web pages\n")
+
+    class Server(socketserver.ThreadingMixIn, WSGIServer):
+        daemon_threads = True
+        allow_reuse_address = True
+        address_family = __import__("socket").AF_INET6 if ":" in host else __import__("socket").AF_INET
+
+    class Quiet(WSGIRequestHandler):
+        def log_message(self, *args):
+            pass
+
+    httpd = Server((host.strip("[]"), port), Quiet)
+    httpd.set_app(_Handler(app, server, local_only=loopback, port=httpd.server_port, no_token=no_token))
+    bound = httpd.server_port
+    url = f"http://{host if ':' not in host else '[' + host.strip('[]') + ']'}:{bound}/mcp"
+    sys.stderr.write(f"jongo: serving {getattr(app, 'server_name', app.name)} over HTTP at {url}\n")
+    sys.stderr.flush()
+    if ready is not None:
+        ready(bound)
+    try:
+        httpd.serve_forever(poll_interval=0.2)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()
+    return 0

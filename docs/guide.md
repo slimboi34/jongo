@@ -1146,6 +1146,9 @@ code is never reused. `jongo explain CODE` has the explanation and an example fo
 | `J458` | Input too large | Send less: page the input, or pass a reference (a name, an id) instead of the content. |
 | `J459` | Strict mode tripwire | Do it through the guard helper (upstream, files, program), or declare the capability it needs. |
 | `J460` | File not found | Check the name (list the root to see what is there); create the root, or declare it with create=True. |
+| `J470` | Non-loopback bind without a token | Pass --token-env VAR with a long random token, or bind 127.0.0.1 (the default). |
+| `J471` | Host not allowed | Connect as localhost, 127.0.0.1 or [::1]; for a tunnel or proxy, add its name to allowed_hosts= on the server. |
+| `J472` | Tool definitions changed | Review what changed (`<prog> mcp verify` names it), then `<prog> mcp pin --write` and install again to accept it. |
 
 **Configuration, CLI and deployment**
 

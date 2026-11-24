@@ -219,6 +219,8 @@ class Jongo:
         tool_max_concurrent: int | None = 8,
     ):
         self.name = name or "app"
+        #: The module that defines the app (a ToolServer's ``name`` is the server's own name instead).
+        self.module_name = self.name
         #: Limits on every @app.tool call (each tool may set its own timeout= and max_output=):
         #: seconds, bytes of the encoded result, and calls at once (None: no limit).
         for label, value in (("tool_timeout", tool_timeout), ("tool_max_output", tool_max_output),
@@ -686,7 +688,8 @@ class Jongo:
                 )
             else:
                 response.delete_cookie(SESSION_COOKIE)
-        if request.cookies.get(CSRF_COOKIE) != request.csrf_token:
+        mcp_endpoint = self.mcp_path is not None and request.path == self.mcp_path
+        if request.cookies.get(CSRF_COOKIE) != request.csrf_token and not mcp_endpoint:  # MCP: no cookies, ever
             response.set_cookie(
                 CSRF_COOKIE, request.csrf_token, max_age=365 * 24 * 3600, httponly=False,
                 secure=request.scheme == "https",

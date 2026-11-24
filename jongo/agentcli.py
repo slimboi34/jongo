@@ -65,11 +65,14 @@ _BY_CODE = {
     "J458": 2,                            # input too large
     "J453": 8, "J454": 8,                 # the server's own setup: a secret
     "J460": 3,                            # file not found
+    "J470": 8, "J472": 8,                 # mcp serve refused to start: no token beyond loopback, digest changed
+    "J471": 4,                            # Host not allowed
 }
 #: J446 (the upstream answered an error status): the exit status follows the upstream's status.
 _UPSTREAM_EXIT = {401: 4, 403: 4, 404: 3, 429: 6, 400: 2, 422: 2}
 
-BUILTINS = ("list", "describe", "schema", "manifest", "call", "agents-md", "help", "version")
+BUILTINS = ("list", "describe", "schema", "manifest", "call", "agents-md", "help", "version", "mcp", "doctor",
+            "resource", "prompt")
 MARK_START = "<!-- jongo:agent-surfaces:start -->"
 MARK_END = "<!-- jongo:agent-surfaces:end -->"
 
@@ -467,7 +470,7 @@ def stdio_target(app, app_file) -> str:
     else the file."""
     from ._site import inside_site_packages
 
-    name = getattr(app, "name", None)
+    name = getattr(app, "module_name", None) or getattr(app, "name", None)
     module = sys.modules.get(name) if isinstance(name, str) else None
     if app_file and module is not None and name != "__main__" and inside_site_packages(app_file):
         return name
@@ -742,6 +745,15 @@ def main(argv=None, *, app=None, name: str | None = None, version: str | None = 
             output.failure(exc.error)
             return exit_status(exc.error)
         output = _Output(io_, args.options)
+        builtin = _builtin_split(argv)
+        if builtin is not None and client is None:
+            word, before, after = builtin
+            try:
+                return _run_builtin(word, before, after, io_, app=app, name=name, version=version, tools=tools)
+            except CliError as exc:
+                output = _Output(io_, _split(before).options)
+                output.failure(exc.error)
+                return exit_status(exc.error)
         try:
             return _main(args, io_, output, app=app, name=name, version=version, tools=tools, client=client)
         except CliError as exc:
@@ -760,6 +772,272 @@ def main(argv=None, *, app=None, name: str | None = None, version: str | None = 
             sys.stdout = real_stdout
 
 
+# ----------------------------------------------------------------- mcp, doctor, resource, prompt --
+
+#: Built-ins with sub-commands and flags of their own; they never run in --url mode.
+_OWN_PARSERS = ("mcp", "doctor", "resource", "prompt")
+
+
+def _builtin_split(argv: list) -> tuple | None:
+    """``(word, flags before it, words after it)`` when the command is one of :data:`_OWN_PARSERS`."""
+    i = 0
+    while i < len(argv):
+        word = argv[i]
+        if word in _GLOBAL_VALUE:
+            i += 2
+            continue
+        if word.startswith("-"):
+            i += 1
+            continue
+        if word in _OWN_PARSERS:
+            return word, argv[:i], argv[i + 1:]
+        return None
+    return None
+
+
+class _ArgParser(__import__("argparse").ArgumentParser):
+    """argparse that raises a CLI usage error (J517, exit 2) instead of exiting."""
+
+    def error(self, message):
+        raise CliError("J517", f"{self.prog}: {message}", f"see `{self.prog} --help`")
+
+    def exit(self, status=0, message=None):
+        raise _HelpShown(self.format_help() if status == 0 else (message or ""))
+
+
+class _HelpShown(Exception):
+    pass
+
+
+_ANYWHERE = {"--json": "json", "--text": "text", "--raw": "raw", "--yes": "yes", "-y": "yes"}
+
+
+def _run_builtin(word: str, before: list, after: list, io_: _Io, *, app, name, version, tools) -> int:
+    options = _split(before).options
+    options.update({_ANYWHERE[a]: True for a in after if a in _ANYWHERE})  # output switches go anywhere
+    after = [a for a in after if a not in _ANYWHERE]
+    prog = name or "jongo cli"
+    loaded, app_file = _load(_split(before), app)
+    if word == "mcp":
+        return _mcp_builtin(after, loaded, app_file, prog, io_, options)
+    if word == "doctor":
+        return _doctor_builtin(after, loaded, prog, io_, options)
+    return _read_builtin(word, after, loaded, prog, io_, options)
+
+
+def _mcp_builtin(after: list, app, app_file, prog: str, io_: _Io, options: dict) -> int:
+    sub = after[0] if after and not after[0].startswith("-") else None
+    rest = after[1:] if sub else after
+    if sub is None:
+        io_.out(f"usage: {prog} mcp serve | config | install | pin | verify  (`{prog} mcp serve --help`)")
+        return 0 if any(a in ("-h", "--help") for a in after) else 2
+    parser = _ArgParser(prog=f"{prog} mcp {sub}")
+    if sub == "serve":
+        add_serve_flags(parser)
+        try:
+            parsed = parser.parse_args(rest)
+        except _HelpShown as shown:
+            io_.out(str(shown).rstrip())
+            return 0
+        return run_serve(app, parsed, io_)
+    if sub in ("config", "install"):
+        return _mcp_config_builtin(sub, rest, app, app_file, prog, io_, options, parser)
+    if sub in ("pin", "verify"):
+        return _mcp_lock_builtin(sub, rest, app, prog, io_, options, parser)
+    raise CliError("J517", f"unknown subcommand 'mcp {sub}'", f"`{prog} mcp serve | config | install | pin | verify`")
+
+
+def add_serve_flags(parser) -> None:
+    """The flags of ``mcp serve`` (contract 10.2), shared by ``<prog> mcp serve`` and ``jongo mcp serve``."""
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--stdio", action="store_true", help="speak MCP on stdin/stdout (the default)")
+    mode.add_argument("--http", action="store_true", help="serve the MCP endpoint over HTTP at /mcp")
+    parser.add_argument("--host", default="127.0.0.1", help="HTTP bind address (default 127.0.0.1, this machine)")
+    parser.add_argument("--port", type=int, default=8765, help="HTTP port (0: any free port)")
+    parser.add_argument("--token-env", metavar="VAR", help="the variable holding the HTTP bearer token")
+    parser.add_argument("--no-token", action="store_true",
+                        help="HTTP on a loopback bind without a token (Host and Origin checks only)")
+    parser.add_argument("--read-only", action="store_true", help="offer only read-only tools")
+    parser.add_argument("--tools", metavar="A,B", help="offer only these tools")
+    parser.add_argument("--scopes", metavar="A,B", help="the scopes this server's caller holds (default: all)")
+    parser.add_argument("--audit-log", metavar="PATH", help="JSONL audit records to PATH ('-': stderr)")
+    parser.add_argument("--env-file", metavar="PATH", help="KEY=VALUE lines loaded first (must be mode 600)")
+    parser.add_argument("--expect-digest", metavar="sha256:HEX",
+                        help="refuse to start if the tool definitions differ (exit 8)")
+    parser.add_argument("--user", metavar="NAME", help="run tool calls as this user (default: anonymous)")
+
+
+def run_serve(app, parsed, io_: _Io | None = None) -> int:
+    """Run ``mcp serve`` with parsed flags; a refusal is printed on stderr and is exit status 8 (or 2)."""
+    from .toolserver import ServeError, serve
+
+    def split(text: str) -> list:
+        return [x.strip() for x in text.split(",") if x.strip()]
+
+    try:
+        return serve(app, http=parsed.http, host=parsed.host, port=parsed.port, token_env=parsed.token_env,
+                     no_token=parsed.no_token, read_only=parsed.read_only,
+                     tools=split(parsed.tools) if parsed.tools else None,
+                     scopes=split(parsed.scopes) if parsed.scopes else None, audit_log=parsed.audit_log,
+                     env_file=parsed.env_file, expect_digest=parsed.expect_digest, user=parsed.user)
+    except (ServeError, JongoError) as exc:
+        code = getattr(exc, "code", None) or "J470"
+        message = f"[{code}] {exc}"
+        hint = getattr(exc, "hint", None) or hint_for(code)
+        sys.stderr.write(f"mcp serve: {message}\n" + (f"  hint: {hint}\n" if hint else ""))
+        sys.stderr.flush()
+        return exit_status({"code": code})
+
+
+def _mcp_config_builtin(sub, rest, app, app_file, prog, io_, options, parser) -> int:
+    from . import mcp_config
+
+    configure = getattr(mcp_config, "configure", None)
+    parser.add_argument("--client", required=True, help="claude-code, claude-desktop, cursor, codex, vscode, ...")
+    parser.add_argument("--launcher", choices=("uvx", "pipx", "path", "python"))
+    parser.add_argument("--scope", choices=("project", "user"), default="project")
+    parser.add_argument("--transport", choices=("stdio", "http"), default="stdio")
+    parser.add_argument("--url")
+    parser.add_argument("--token-env", metavar="VAR")
+    parser.add_argument("--name")
+    parser.add_argument("--write", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--force", action="store_true")
+    parser.add_argument("--lock", metavar="FILE")
+    parser.add_argument("--env-file", metavar="PATH")
+    try:
+        parsed = parser.parse_args(rest)
+    except _HelpShown as shown:
+        io_.out(str(shown).rstrip())
+        return 0
+    output = _Output(io_, options)
+    if configure is None:  # an older mcp_config: the entries only
+        raise CliError("J517", f"{prog} mcp {sub} needs jongo's install support", "upgrade jongo")
+    clients = [c.strip() for c in parsed.client.split(",") if c.strip()]
+    try:
+        result = configure(app, sub=sub, clients=clients, launcher=parsed.launcher, scope=parsed.scope,
+                           transport=parsed.transport, url=parsed.url, token_env=parsed.token_env,
+                           write=parsed.write or (sub == "install" and bool(options.get("yes"))),
+                           dry_run=parsed.dry_run, force=parsed.force, lock=parsed.lock, env_file=parsed.env_file,
+                           name=parsed.name, prog=prog)
+    except JongoError as exc:
+        error = {"code": exc.code or "J517", "message": str(exc), "hint": exc.hint or hint_for(exc.code)}
+        output.failure(error)
+        return exit_status(error)
+    text = None
+    if isinstance(result, dict):
+        lines = []
+        for item in result.get("result") or []:
+            lines.append(f"# {item.get('client')}" + (f" ({item['file']})" if item.get("file") else ""))
+            if item.get("command"):
+                lines.append(item["command"])
+            if item.get("text"):
+                lines.append(str(item["text"]).rstrip())
+            for note in item.get("notes") or []:
+                lines.append(f"# note: {note}")
+        for warning in result.get("warnings") or []:
+            lines.append(f"# warning [{warning.get('code')}]: {warning.get('message')}")
+        text = "\n".join(lines) or None
+    output.success({"ok": True, "result": result}, text=text)
+    return 0
+
+
+def _mcp_lock_builtin(sub, rest, app, prog, io_, options, parser) -> int:
+    from .lockfile import pin, verify
+
+    parser.add_argument("file", nargs="?", default="tools.lock")
+    if sub == "pin":
+        parser.add_argument("--write", action="store_true", help="write the lock file (default: print it)")
+    try:
+        parsed = parser.parse_args(rest)
+    except _HelpShown as shown:
+        io_.out(str(shown).rstrip())
+        return 0
+    output = _Output(io_, options)
+    if sub == "pin":
+        result = pin(app, parsed.file, write=parsed.write)
+        output.success({"ok": True, "result": result},
+                       text=(f"wrote {parsed.file}" if parsed.write else None))
+        return 0
+    result = verify(app, parsed.file)
+    if result["ok"]:
+        output.success({"ok": True, "result": result}, text=f"{parsed.file}: the definitions match")
+        return 0
+    error = {"code": result["code"], "message": result["message"], "hint": hint_for(result["code"]),
+             "changed": result.get("changed")}
+    output.failure(error)
+    return exit_status(error)
+
+
+def _doctor_builtin(after: list, app, prog: str, io_: _Io, options: dict) -> int:
+    from .diagnostics import doctor
+
+    parser = _ArgParser(prog=f"{prog} doctor")
+    parser.add_argument("--production", action="store_true")
+    try:
+        parsed = parser.parse_args(after)
+    except _HelpShown as shown:
+        io_.out(str(shown).rstrip())
+        return 0
+    from .diagnostics import format_report
+
+    report = doctor(app, production=True if parsed.production else None)
+    output = _Output(io_, options)
+    output.success({"ok": True, "result": report}, text=format_report(report, color=output.color))
+    return 0 if report.get("ok", True) else 1
+
+
+def _read_builtin(word: str, after: list, app, prog: str, io_: _Io, options: dict) -> int:
+    from .mcp import McpServer
+    from .mcp_client import McpClient, McpError
+
+    action = after[0] if after else "list"
+    client = McpClient.memory(McpServer(app, tools=None, dev_tools=False))
+    output = _Output(io_, options)
+    try:
+        if word == "resource":
+            if action == "list":
+                data = {"resources": client.list_resources(), "resource_templates": client.list_templates()}
+                text = "\n".join([f"  {r['uri']}  {r.get('description', '')}" for r in data["resources"]]
+                                 + [f"  {r['uriTemplate']}  {r.get('description', '')}"
+                                    for r in data["resource_templates"]]) or "  (no resources)"
+                output.success({"ok": True, "result": data}, text=text)
+                return 0
+            if action == "read" and len(after) == 2:
+                result = client.request("resources/read", {"uri": after[1]})
+                envelope = {"ok": True, "result": client.read(after[1])}
+                if (result.get("_meta") or {}).get("jongo/untrusted"):
+                    envelope["untrusted"] = True
+                output.success(envelope)
+                return 0
+            raise CliError("J517", f"usage: {prog} resource list | read URI")
+        if action == "list":
+            prompts = client.list_prompts()
+            output.success({"ok": True, "result": prompts},
+                           text="\n".join(f"  {p['name']}  {p.get('description', '')}" for p in prompts)
+                           or "  (no prompts)")
+            return 0
+        if action == "get" and len(after) >= 2:
+            arguments, i = {}, 2
+            while i < len(after):
+                flag = after[i]
+                if not flag.startswith("--") or i + 1 >= len(after):
+                    raise CliError("J517", f"prompt arguments are --name value pairs, not {flag!r}")
+                arguments[flag[2:].replace("-", "_")] = after[i + 1]
+                i += 2
+            result = client.get_prompt(after[1], **arguments)
+            text = "\n\n".join(f"[{m['role']}] {m['content'].get('text', '')}" for m in result.get("messages", []))
+            output.success({"ok": True, "result": result}, text=text)
+            return 0
+        raise CliError("J517", f"usage: {prog} prompt list | get NAME [--arg value ...]")
+    except McpError as exc:
+        error = _mcp_error(exc)
+        if error.get("code") == "J421":
+            error["status"] = 404
+        output.failure(error)
+        return exit_status(error)
+
+
 def _quiet_stdout(stdout) -> None:
     if stdout is not None:
         return
@@ -773,7 +1051,7 @@ def _quiet_stdout(stdout) -> None:
 def _load(args: _Args, app):
     """``(app, app_file)``; a failure to load is exit 8 with the load error's code."""
     if app is not None:
-        module = sys.modules.get(app.name)
+        module = sys.modules.get(getattr(app, "module_name", app.name))
         return app, getattr(module, "__file__", None) or str(app.root / "app.py")
     from .cli import AppLoadError, _import_app, load_error_dict
 
@@ -996,7 +1274,9 @@ def _overview_text(source: _Source | None, prog: str) -> str:
             lines.append(f"  {c.name:<24} {c.summary}{mark}")
         lines.append("")
     lines += ["built-ins:", "  list | describe [COMMAND] | schema COMMAND | manifest [-o FILE] | call TOOL ['{json}']",
-              "  agents-md [--write [FILE]] | help [COMMAND] | version", "",
+              "  agents-md [--write [FILE]] | help [COMMAND] | version | doctor",
+              "  mcp serve [--http] | mcp config|install --client NAME | mcp pin|verify",
+              "  resource list | resource read URI | prompt list | prompt get NAME", "",
               "flags: --json --text --raw --yes/-y --dry-run --input '{...}'|@file|- --user NAME --debug",
               "       --url URL --token-env VAR", "", "exit status:", *_exit_lines()]
     return "\n".join(lines)
@@ -1151,7 +1431,7 @@ class AgentCli:
 
     def manifest(self) -> dict:
         """The manifest ``<cli> manifest`` prints, as a dict."""
-        module = sys.modules.get(self.app.name)
+        module = sys.modules.get(getattr(self.app, "module_name", self.app.name))
         source = _Source(app=self.app, names=self.tools, prog=self.name, version=self.version,
                          app_file=getattr(module, "__file__", None))
         return source.manifest()

@@ -37,7 +37,8 @@ __all__ = ["Tool", "Resource", "Prompt", "ToolContext", "Principal", "Outcome", 
 
 #: Names the generated CLI keeps for itself. A tool may still be called one of them; the CLI
 #: then reaches it only through ``call NAME`` (``jongo check`` says so).
-RESERVED_COMMANDS = ("list", "describe", "schema", "manifest", "call", "agents_md", "help", "version")
+RESERVED_COMMANDS = ("list", "describe", "schema", "manifest", "call", "agents_md", "help", "version", "mcp", "doctor",
+                     "resource", "prompt")
 SURFACES = ("mcp", "cli")
 _NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")

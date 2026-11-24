@@ -23,7 +23,7 @@ __all__ = ["AuditLog", "audit_log_for", "outcome_of"]
 
 #: Codes that mean "refused before or by a guard" rather than "ran and failed".
 _REFUSED = {"J208", "J209", "J213", "J403", "J404", "J411", "J421", "J424", "J429", "J440", "J441", "J442", "J443",
-            "J447", "J448", "J450", "J451", "J453", "J454", "J457", "J458", "J459", "J460"}
+            "J447", "J448", "J450", "J451", "J453", "J454", "J457", "J458", "J459", "J460", "J470", "J471", "J472"}
 
 
 def outcome_of(error: dict | None) -> str:

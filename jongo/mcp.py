@@ -185,10 +185,12 @@ class McpServer:
     def __init__(self, app, *, tools="all", act_as=None, detail: bool | None = None, principal: Principal | None = None,
                  dev_tools: bool | None = None, read_only: bool = False, page_size: int = 100,
                  instructions: str | None = None, name: str | None = None, tokens: dict | None = None, auth=None,
-                 rate_limit=None):
+                 rate_limit=None, only=None):
         from .ratelimit import parse as _parse_rate
 
         self.app = app
+        #: Offer only these tool names (``mcp serve --tools``), or None for all.
+        self.only = frozenset(only) if only is not None else None
         self.tokens = _parse_tokens(tokens)
         if auth is not None and not callable(auth):
             raise JongoError("auth= takes a function auth(request, token) -> Principal | None", code="J514")
@@ -261,6 +263,8 @@ class McpServer:
             table.update({t["name"]: None for t in _BUILTIN_TOOLS})
         for name, tool in sorted(self._app_tools().items()):
             if principal.missing(tool.scopes) or (self.read_only and not tool.read_only):
+                continue
+            if self.only is not None and name not in self.only:
                 continue
             table[name] = tool
         return table
@@ -347,7 +351,21 @@ class McpServer:
     def _server_info(self) -> dict:
         from . import __version__
 
-        return {"name": self.name or f"jongo-{self.app.name}", "title": self.app.title, "version": __version__}
+        if getattr(self.app, "tool_server", False):  # its own name and its package's version, not Jongo's
+            info = {"name": self.name or self.app.name, "title": self.app.title, "version": self.app.version}
+        else:
+            info = {"name": self.name or f"jongo-{self.app.name}", "title": self.app.title, "version": __version__}
+        digest = getattr(self, "_digest", None)
+        if digest is None and getattr(self.app, "tool_server", False):
+            try:
+                from .guard import definitions_digest
+
+                digest = self._digest = definitions_digest(definitions(self.app))["sha256"]
+            except Exception:  # noqa: BLE001 - the digest is informational here
+                digest = self._digest = ""
+        if digest:
+            info["_meta"] = {"jongo/definitions": f"sha256:{digest}"}
+        return info
 
     def _instructions(self, principal: Principal) -> str:
         if self.instructions is not None:
@@ -893,6 +911,27 @@ class McpServer:
             return None
         return Response(_SseBody(self, message, call), 200, {**headers, "X-Accel-Buffering": "no"},
                         content_type="text/event-stream")
+
+
+class _LocalPrincipalServer(McpServer):
+    """``mcp serve --http --no-token`` on a loopback bind: a request without a token is the local
+    principal, after the Host check (made by the caller) and the Origin check here. A token that
+    is sent must still match."""
+
+    @classmethod
+    def adopt(cls, server: McpServer) -> McpServer:
+        server.__class__ = cls
+        return server
+
+    def authenticate(self, request):
+        if request.headers.get("authorization") is not None:
+            return super().authenticate(request)
+        origin = request.headers.get("origin")
+        if origin is not None and (origin == "null" or urllib.parse.urlsplit(origin).netloc != request.host):
+            return None, 403
+        if request.remote_addr not in _LOOPBACK:
+            return None, 401
+        return self.principal, None
 
 
 #: The most calls streaming progress at once, per process.

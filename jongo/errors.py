@@ -685,6 +685,21 @@ CATALOGUE: dict[str, dict] = {
         "The name is valid but nothing is there (or a directory on the way is missing), or the root itself doesn't exist.",
         'Check the name (list the root to see what is there); create the root, or declare it with create=True.',
     ),
+    "J470": _e(
+        'Non-loopback bind without a token',
+        "mcp serve --http was asked to listen beyond this machine (a --host that isn't loopback) with no bearer token configured, or without a token at all: a standalone HTTP endpoint needs --token-env VAR (a variable holding a token of 16+ characters), or --no-token on a loopback bind only, where the Host and Origin checks are what stop a web page.",
+        'Pass --token-env VAR with a long random token, or bind 127.0.0.1 (the default).',
+    ),
+    "J471": _e(
+        'Host not allowed',
+        'A request reached a loopback-bound MCP endpoint naming another host in its Host header. That is what a web page does after DNS rebinding a name to 127.0.0.1, so it is refused (403) whatever the token.',
+        'Connect as localhost, 127.0.0.1 or [::1]; for a tunnel or proxy, add its name to allowed_hosts= on the server.',
+    ),
+    "J472": _e(
+        'Tool definitions changed',
+        "The server's tool, resource and prompt definitions (the agent-defs-v1 digest) differ from the pinned ones: mcp serve --expect-digest refuses to start, and mcp verify (or jongo check) reports the lock file stale. A changed description or schema is how a rug pull would look, so a client entry pinned to a digest stops until the user installs again.",
+        'Review what changed (`<prog> mcp verify` names it), then `<prog> mcp pin --write` and install again to accept it.',
+    ),
     # -- J5xx configuration, CLI and deployment -----------------------------------------------
     "J501": _e(
         "Secret key not set (or too weak) for production",
