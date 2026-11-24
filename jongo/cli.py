@@ -315,6 +315,15 @@ def cmd_createadmin(args):
         auto_migrate()
     except Exception as exc:
         raise database_failure(exc, "migrate the database") from None
+    if not (args.username and args.password or os.environ.get("JONGO_ADMIN_PASSWORD")) or args.email is None:
+        if not (sys.stdin.isatty() and sys.stdout.isatty()) and not (args.username and (
+                args.password or os.environ.get("JONGO_ADMIN_PASSWORD"))):
+            # Asking would hang an agent or a script that left stdin open: refuse instead.
+            die("createadmin would have to ask for the username or password, and stdin isn't a terminal",
+                code=2, error="J517", hint="pass --username and --password (or set JONGO_ADMIN_PASSWORD); "
+                                           "--email is optional")
+    if args.email is None and not (sys.stdin.isatty() and sys.stdout.isatty()):
+        args.email = ""
     username = args.username or input("Username: ").strip()
     if not username:
         die("a username is required")
@@ -456,6 +465,13 @@ def cmd_mcp(args):
         serve_stdio(server, sys.stdin.buffer, out.buffer)
     finally:
         sys.stdout = out
+
+
+def cmd_cli(args):
+    """The app's agent CLI, for any app: ``jongo cli [--app app.py] <command> ...``."""
+    from .agentcli import main
+
+    raise SystemExit(main(args.rest))
 
 
 def cmd_sessions(args):
@@ -739,6 +755,11 @@ def main(argv=None):
     p.add_argument("--json", action="store_true", help="the raw status JSON")
     p.add_argument("--timeout", type=float, default=5.0)
 
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["cli"]:  # the agent CLI parses its own arguments (its commands come from the app)
+        cmd_cli(argparse.Namespace(rest=argv[1:]))
+        return
+    sub.add_parser("cli", help="the app's agent CLI: every @app.tool as a command (jongo cli --help)")
     args = parser.parse_args(argv)
     if not getattr(args, "fn", None):
         parser.print_help()

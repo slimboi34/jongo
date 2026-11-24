@@ -287,3 +287,20 @@ class CliResult:
 
     def __repr__(self):
         return f"<CliResult exit {self.exit_code}>"
+
+
+def run_cli(app, argv, *, input: str | None = None, tty: bool = False, env: dict | None = None) -> CliResult:  # noqa: A002
+    """Run the app's agent CLI in this process, as an agent would: stdout is a pipe unless ``tty=True``.
+
+    Uses ``app.cli()``'s name and version when the app made one. ``input`` is what stdin holds
+    (read only for ``--input -``); ``env`` sets environment variables for the run.
+
+    Example::
+
+        result = run_cli(app, ["delete-note", "--note", "1"])     # not a terminal
+        assert result.exit_code == 5 and result.json["error"]["code"] == "J429"
+    """
+    from .agentcli import run_cli as _run
+
+    code, out, err = _run(app, argv, input=input, tty=tty, env=env)
+    return CliResult(code, out, err)

@@ -253,6 +253,7 @@ class Jongo:
         self.tools: dict = {}
         self.resources: dict = {}
         self.prompts: dict = {}
+        self.cli_entry = None
         self._bundle: tuple[str, str] | None = None
         self._bundle_lock = threading.Lock()
         self.monitor = Monitor()
@@ -1053,6 +1054,34 @@ class Jongo:
             return define_prompt(self, f, name=name, title=title, description=description, scopes=scopes)
 
         return decorator(fn) if fn is not None else decorator
+
+    def cli(self, name: str | None = None, *, tools=None, version: str | None = None):
+        """The app's agent CLI: every tool marked with ``@app.tool`` as a command.
+
+        The returned object is the console-script entry point: put it in a module variable
+        and name it in ``pyproject.toml``. ``jongo cli`` runs the same commands for any app
+        without installing anything. The conventions (JSON on a pipe, the exit statuses,
+        ``--dry-run``, ``--yes``, ``--url``) are described in :mod:`jongo.agentcli`.
+
+        Parameters:
+            name: the program's name, used in help and examples (default: the app's name).
+            tools: narrow which marked tools become commands (functions or names).
+            version: the program's version, for ``version`` and the manifest.
+
+        Example::
+
+            cli = app.cli(name="notes", version="1.0.0")
+            # pyproject.toml:
+            #   [project.scripts]
+            #   notes = "app:cli"
+            # then:  notes list-notes --status all
+        """
+        from .agentcli import AgentCli
+
+        entry = AgentCli(self, name=name, tools=tools, version=version)
+        #: The CLI ``app.cli()`` made (``jongo.testing.run_cli`` and ``describe`` use it).
+        self.cli_entry = entry
+        return entry
 
     def mcp(self, path: str = "/_jongo/mcp", *, tools=None, act_as=None, tokens=None, auth=None, dev_tools=None,
             rate_limit=None, page_size: int = 100, instructions: str | None = None, name: str | None = None):

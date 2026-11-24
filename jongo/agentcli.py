@@ -1,0 +1,1076 @@
+"""The agent CLI: every tool marked with ``@app.tool`` as a command, built for AI agents and scripts.
+
+    cli = app.cli(name="notes")           # pyproject.toml:  [project.scripts] notes = "app:cli"
+    jongo cli --app app.py list-notes     # the same for any app, without installing anything
+
+The conventions are a contract shared with WebCortex, so an agent can drive either the same way:
+
+* **Output.** stdout carries the result and nothing else: one line of JSON when stdout isn't a
+  terminal (or with ``--json``), text on a terminal (or with ``--text``). ``--raw`` prints the
+  result value alone. Anything the app prints goes to stderr.
+* **Envelope.** ``{"ok": true, "tool": NAME, "result": VALUE}`` or ``{"ok": false, "error":
+  {"code", "message", "hint", ...}}``.
+* **Exit status.** See :data:`EXIT_CODES`; the numbers never change once released.
+* **Input.** Flags generated from the tool's arguments, or ``--input '{...}' | @file | -`` for the
+  whole object. stdin is read only for an explicit ``-``.
+* **Destructive commands** need ``--yes``: on a terminal the CLI asks, off one it refuses (exit 5).
+  ``--dry-run`` checks everything and calls nothing.
+* **Remote.** ``--url https://.../_jongo/mcp --token-env VAR`` runs the same command on a deployed
+  app, over MCP.
+"""
+from __future__ import annotations
+
+import io
+import json
+import os
+import shlex
+import sys
+from pathlib import Path
+from typing import Any
+
+from .errors import JongoError, hint_for
+
+__all__ = ["AgentCli", "main", "EXIT_CODES", "exit_status"]
+
+#: Every exit status the CLI uses, and what it means. Shared with WebCortex; stable once released.
+EXIT_CODES = {
+    0: "success",
+    1: "the tool ran and failed (an exception in the app, a tool error, a 5xx)",
+    2: "usage or invalid arguments (unknown command or flag, bad JSON input, field or validation errors, 400, 422)",
+    3: "not found (404, a missing record or resource)",
+    4: "not authenticated or not permitted (401, 403, a scope the caller lacks)",
+    5: "confirmation required (a destructive command without --yes, off a terminal)",
+    6: "rate limited (429; retry_after in the error)",
+    7: "unavailable (an unreachable --url, a timeout, the database down or behind)",
+    8: "the app could not be loaded (import or boot errors)",
+    9: "human approval required (reserved: Jongo has no approval gates yet)",
+    10: "halted, or actuator not available here (reserved: WebCortex only)",
+    130: "interrupted (Ctrl-C)",
+}
+
+_BY_CODE = {
+    "J517": 2, "J402": 2, "J403": 2, "J404": 2, "J422": 2, "J304": 2, "J421": 2, "J211": 2, "J212": 2,
+    "J411": 3, "J205": 3,
+    "J208": 4, "J209": 4, "J210": 4, "J420": 4, "J424": 4, "J508": 4,
+    "J429": 5,
+    "J213": 6,
+    "J518": 7, "J300": 7, "J301": 7, "J302": 7, "J303": 7,
+    "J503": 8, "J504": 8, "J509": 8, "J505": 8,
+    "J431": 130,
+}
+
+BUILTINS = ("list", "describe", "schema", "manifest", "call", "agents-md", "help", "version")
+MARK_START = "<!-- jongo:agent-surfaces:start -->"
+MARK_END = "<!-- jongo:agent-surfaces:end -->"
+
+CONVENTIONS = {
+    "output": "stdout carries one JSON document per run, one line, UTF-8, when stdout isn't a terminal or with "
+              "--json; text on a terminal or with --text. --raw prints the result value alone (failures still "
+              "print the envelope). Anything else goes to stderr.",
+    "envelope": 'success: {"ok": true, "tool": NAME, "result": VALUE}; failure: {"ok": false, "error": {"code", '
+                '"message", "hint", "status", "errors", "retry_after", "explain"}} (keys present when they apply)',
+    "input": "flags from the arguments (--title TEXT, --pinned/--no-pinned, a list as a repeated flag or one JSON "
+             "array, objects as JSON, @file.json or -); --input '{...}' | @file.json | - gives the whole object and "
+             "flags override its keys; stdin is read only for an explicit -",
+    "destructive": "a destructive command (or one that doesn't say it isn't) needs --yes (-y); on a terminal the "
+                   "CLI asks, off one it refuses with J429, exit 5",
+    "dry_run": '--dry-run validates the arguments and checks scopes, guards and limits without calling the tool: '
+               '{"ok": true, "dry_run": true, "command", "arguments", "destructive", "would_run", "refusal"?}, exit 0 '
+               "when it would run, otherwise the status the real call would give",
+    "identity": "--user NAME or JONGO_CLI_USER (default anonymous); --url URL --token-env VAR runs the command on a "
+                "deployed app over MCP, as that token",
+    "prompts": "no prompts of any kind unless stdin and stdout are both a terminal",
+}
+
+
+def exit_status(error: dict) -> int:
+    """The exit status for an error dict: by its Jongo code, else by its HTTP status, else 1."""
+    code = error.get("code")
+    if code in _BY_CODE:
+        return _BY_CODE[code]
+    status = error.get("status")
+    if status in (400, 422):
+        return 2
+    if status == 404:
+        return 3
+    if status in (401, 403):
+        return 4
+    if status == 429:
+        return 6
+    if status in (408, 503, 504):
+        return 7
+    return 1
+
+
+class CliError(Exception):
+    """A refusal before any tool runs: a usage error, a load failure. Carries the error dict."""
+
+    def __init__(self, code: str, message: str, hint: str | None = None, **extra):
+        super().__init__(message)
+        self.error = {"code": code, "message": message}
+        if hint or hint_for(code):
+            self.error["hint"] = hint or hint_for(code)
+        self.error.update({k: v for k, v in extra.items() if v is not None})
+        self.error["explain"] = f"jongo explain {code}"
+
+
+# ------------------------------------------------------------------------------- commands --
+
+
+class Command:
+    """One tool as a command: the same view for an in-process tool and a tool listed over MCP."""
+
+    def __init__(self, *, tool: str, title, description: str, input_schema: dict, output_schema, annotations: dict,
+                 scopes=(), confirm=None, examples=(), dry_run_remote: bool = False, local=None):
+        self.tool = tool
+        self.name = tool.replace("_", "-")
+        self.title = title
+        self.description = description or ""
+        self.input_schema = input_schema or {"type": "object", "properties": {}}
+        self.output_schema = output_schema
+        self.annotations = annotations
+        self.scopes = list(scopes)
+        self.confirm = confirm
+        self.examples = list(examples)
+        self.dry_run_remote = dry_run_remote
+        self.local = local  # the jongo.tools.Tool, in-process
+        self.prog = "jongo cli"
+
+    @classmethod
+    def from_tool(cls, tool) -> Command:
+        return cls(tool=tool.name, title=tool.title, description=tool.description, input_schema=tool.input_schema(),
+                   output_schema=tool.output_schema(), annotations=tool.annotations(), scopes=tool.scopes,
+                   confirm=tool.confirm, examples=tool.examples, local=tool)
+
+    @classmethod
+    def from_listing(cls, listed: dict) -> Command:
+        annotations = dict(listed.get("annotations") or {})
+        annotations.setdefault("readOnlyHint", False)
+        annotations.setdefault("destructiveHint", not annotations["readOnlyHint"])
+        annotations.setdefault("idempotentHint", False)
+        annotations.setdefault("openWorldHint", True)
+        meta = listed.get("_meta") or {}
+        return cls(tool=listed["name"], title=listed.get("title"), description=listed.get("description") or "",
+                   input_schema=listed.get("inputSchema"), output_schema=listed.get("outputSchema"),
+                   annotations=annotations, scopes=meta.get("jongo/scopes") or (), confirm=meta.get("jongo/confirm"),
+                   examples=meta.get("jongo/examples") or (), dry_run_remote=bool(meta.get("jongo/dryRun")))
+
+    @property
+    def destructive(self) -> bool:
+        return bool(self.annotations.get("destructiveHint")) and not self.annotations.get("readOnlyHint")
+
+    @property
+    def summary(self) -> str:
+        return self.description.strip().splitlines()[0] if self.description.strip() else ""
+
+    def flags(self) -> list[dict]:
+        properties = self.input_schema.get("properties") or {}
+        required = set(self.input_schema.get("required") or ())
+        return [_flag(name, schema, name in required) for name, schema in properties.items()]
+
+    def example_lines(self, prog: str) -> list[str]:
+        return [example_line(prog, self, example) for example in self.examples]
+
+    def entry(self, prog: str) -> dict:
+        """The command as the manifest, ``describe`` and ``schema`` give it."""
+        return {
+            "name": self.name, "tool": self.tool, "title": self.title, "summary": self.summary,
+            "description": self.description, "input_schema": self.input_schema, "output_schema": self.output_schema,
+            "annotations": self.annotations, "destructive": self.destructive, "needs_yes": self.destructive,
+            "scopes": self.scopes, "flags": self.flags(),
+            "examples": [{"arguments": e, "command": line} for e, line in zip(self.examples, self.example_lines(prog))],
+        }
+
+
+#: Argument names whose flag would collide with one of the CLI's own; their flag is ``--arg-NAME``.
+GLOBAL_NAMES = frozenset({"json", "text", "raw", "yes", "y", "dry_run", "help", "h", "write", "version", "progress",
+                          "user", "url", "token_env", "input", "app", "output", "o"})
+
+
+def _flag(name: str, schema: dict, required: bool) -> dict:
+    kind, choices, items, nullable = _kind(schema)
+    spelled = name.replace("_", "-")
+    flag = f"--arg-{spelled}" if name in GLOBAL_NAMES else f"--{spelled}"
+    out = {"name": name, "flag": flag, "type": kind, "required": required}
+    if choices is not None:
+        out["choices"] = choices
+    if items is not None:
+        out["items"] = items
+    if nullable:
+        out["nullable"] = True
+    if "default" in schema:
+        out["default"] = schema["default"]
+    if schema.get("description"):
+        out["description"] = schema["description"]
+    return out
+
+
+def _kind(schema: dict) -> tuple[str, list | None, str | None, bool]:
+    """``(kind, choices, item kind, nullable)`` for a property schema."""
+    nullable = False
+    if "anyOf" in schema:
+        options = [o for o in schema["anyOf"] if o.get("type") != "null"]
+        nullable = len(options) < len(schema["anyOf"])
+        if len(options) != 1:
+            return "json", None, None, nullable
+        schema = {**schema, **options[0]}
+        schema.pop("anyOf", None)
+    if "enum" in schema:
+        values = schema["enum"]
+        if all(isinstance(v, str) for v in values):
+            return "string", list(values), None, nullable
+        if all(isinstance(v, int) and not isinstance(v, bool) for v in values):
+            return "integer", list(values), None, nullable
+        return "json", list(values), None, nullable
+    kind = schema.get("type")
+    if kind in ("string", "integer", "number", "boolean"):
+        return kind, None, None, nullable
+    if kind == "array" and "prefixItems" not in schema:
+        item_kind, _, _, _ = _kind(schema.get("items") or {})
+        if item_kind in ("string", "integer", "number", "boolean"):
+            return "array", None, item_kind, nullable
+    return "json", None, None, nullable
+
+
+def example_line(prog: str, command: Command, arguments: dict) -> str:
+    """The command line that passes ``arguments`` (for help, the manifest and AGENTS.md)."""
+    flags = {f["name"]: f for f in command.flags()}
+    parts = [prog, command.name]
+    for name, value in arguments.items():
+        flag = flags.get(name)
+        if flag is None:
+            return f"{prog} {command.name} --input {shlex.quote(json.dumps(arguments))}"
+        kind = flag["type"]
+        if kind == "boolean" and isinstance(value, bool):
+            parts.append(flag["flag"] if value else "--no-" + flag["flag"][2:])
+        elif kind in ("string", "integer", "number") and not isinstance(value, (dict, list)):
+            parts += [flag["flag"], shlex.quote(str(value))]
+        else:
+            parts += [flag["flag"], shlex.quote(json.dumps(value))]
+    return " ".join(parts)
+
+
+# ---------------------------------------------------------------------------------- parsing --
+
+_GLOBAL_VALUE = {"--user", "--url", "--token-env", "--input", "--app", "-o", "--output"}
+_GLOBAL_SWITCH = {"--json", "--text", "--raw", "--yes", "-y", "--dry-run", "--help", "-h", "--write", "--version",
+                  "--progress"}
+
+
+class _Args:
+    def __init__(self):
+        self.options: dict[str, Any] = {}
+        self.words: list[str] = []      # the command and positional words
+        self.rest: list[str] = []       # flags meant for the command
+
+
+def _split(argv: list[str]) -> _Args:
+    out = _Args()
+    i = 0
+    while i < len(argv):
+        word = argv[i]
+        if word == "--":
+            out.words += argv[i + 1:]
+            break
+        name, eq, value = word.partition("=")
+        if name in _GLOBAL_VALUE:
+            if not eq:
+                i += 1
+                if i >= len(argv):
+                    raise CliError("J517", f"{name} needs a value")
+                value = argv[i]
+            out.options[name.lstrip("-").replace("-", "_") if name != "-o" else "output"] = value
+        elif word in _GLOBAL_SWITCH:
+            key = {"-y": "yes", "-h": "help"}.get(word, word.lstrip("-").replace("-", "_"))
+            out.options[key] = True
+        elif word.startswith("-") and word != "-":
+            out.rest.append(word)
+            if not eq and i + 1 < len(argv) and not argv[i + 1].startswith("--") and not word.startswith("--no-"):
+                out.rest.append(argv[i + 1])  # its value (or a stray word: the command's parser decides)
+                i += 1
+        else:
+            out.words.append(word)
+        i += 1
+    return out
+
+
+class _Io:
+    """Where the CLI reads and writes, and whether each end is a terminal."""
+
+    def __init__(self, stdin=None, stdout=None, stderr=None, tty: bool | None = None):
+        self.stdin = stdin if stdin is not None else sys.stdin
+        self.stdout = stdout if stdout is not None else sys.stdout
+        self.stderr = stderr if stderr is not None else sys.stderr
+        if tty is None:
+            self.tty_in = _isatty(self.stdin)
+            self.tty_out = _isatty(self.stdout)
+            self.tty_err = _isatty(self.stderr)
+        else:
+            self.tty_in = self.tty_out = self.tty_err = bool(tty)
+        self._stdin_used = False
+
+    def read_stdin(self, what: str) -> str:
+        if self._stdin_used:
+            raise CliError("J517", f"stdin was already read; only one of the arguments can be '-' ({what})")
+        self._stdin_used = True
+        data = self.stdin.read()
+        return data.decode("utf-8") if isinstance(data, bytes) else data
+
+    def out(self, text: str) -> None:
+        line = text + "\n"
+        buffer = getattr(self.stdout, "buffer", None)
+        if buffer is not None:
+            buffer.write(line.encode("utf-8"))
+            buffer.flush()
+        else:
+            self.stdout.write(line)
+            self.stdout.flush()
+
+    def err(self, text: str) -> None:
+        try:
+            self.stderr.write(text + "\n")
+            self.stderr.flush()
+        except (OSError, ValueError):
+            pass
+
+
+def _isatty(stream) -> bool:
+    try:
+        return bool(stream.isatty())
+    except (AttributeError, ValueError, OSError):
+        return False
+
+
+def _read_json(value: str, what: str, io_: _Io):
+    """A JSON value given as text, ``@file.json`` or ``-`` (stdin)."""
+    if value == "-":
+        text, source = io_.read_stdin(what), "stdin"
+    elif value.startswith("@"):
+        try:
+            text, source = Path(value[1:]).read_text(encoding="utf-8"), value[1:]
+        except OSError as exc:
+            raise CliError("J517", f"{what}: can't read {value[1:]}: {exc.strerror or exc}") from None
+    else:
+        text, source = value, None
+    try:
+        return json.loads(text)
+    except ValueError as exc:
+        where = f" (from {source})" if source else ""
+        raise CliError("J517", f"{what} isn't valid JSON{where}: {exc}",
+                       "quote the JSON for the shell, e.g. --data '{\"title\": \"Buy milk\"}'") from None
+
+
+def _scalar(kind: str, value: str, flag: str):
+    if kind == "integer":
+        try:
+            return int(value)
+        except ValueError:
+            raise CliError("J517", f"{flag} takes a whole number, not {value!r}") from None
+    if kind == "number":
+        try:
+            return float(value)
+        except ValueError:
+            raise CliError("J517", f"{flag} takes a number, not {value!r}") from None
+    if kind == "boolean":
+        word = value.strip().lower()
+        if word in ("true", "1", "yes", "on"):
+            return True
+        if word in ("false", "0", "no", "off"):
+            return False
+        raise CliError("J517", f"{flag} takes true or false, not {value!r}")
+    return value
+
+
+def parse_arguments(command: Command, rest: list[str], io_: _Io, base: dict | None = None) -> dict:
+    """The tool's arguments from its flags (``rest``), on top of ``base`` (from ``--input``)."""
+    flags = {f["flag"]: f for f in command.flags()}
+    flags.update({f["flag"][:2] + f["flag"][2:].replace("-", "_"): f for f in command.flags()})  # --dry_run too
+    arguments = dict(base or {})
+    lists: dict[str, list] = {}
+    i = 0
+    while i < len(rest):
+        word = rest[i]
+        name, eq, value = word.partition("=")
+        negated = name.startswith("--no-") and name not in flags
+        flag = (flags.get("--" + name[5:]) or flags.get("--arg-" + name[5:])) if negated else flags.get(name)
+        if flag is None:
+            known = ", ".join(sorted({f["flag"] for f in flags.values()})) or "none"
+            raise CliError("J517", f"{command.name} has no flag {name}", f"its flags: {known}; see "
+                                                                         f"`{command.prog} {command.name} --help`")
+        kind = flag["type"]
+        if kind == "boolean":
+            if negated:
+                arguments[flag["name"]] = False
+            elif eq:
+                arguments[flag["name"]] = _scalar("boolean", value, name)
+            else:
+                arguments[flag["name"]] = True
+            i += 1
+            continue
+        if negated:
+            raise CliError("J517", f"{name} isn't a flag; --no- is only for true/false flags")
+        if not eq:
+            if i + 1 >= len(rest):
+                raise CliError("J517", f"{name} needs a value")
+            value = rest[i + 1]
+            i += 1
+        i += 1
+        if flag.get("nullable") and value == "null":
+            arguments[flag["name"]] = None
+        elif kind == "array":
+            if value.lstrip().startswith("["):
+                parsed = _read_json(value, name, io_)
+                lists.setdefault(flag["name"], []).extend(parsed if isinstance(parsed, list) else [parsed])
+            else:
+                lists.setdefault(flag["name"], []).append(_scalar(flag["items"], value, name))
+        elif kind == "json":
+            arguments[flag["name"]] = _read_json(value, name, io_) if (
+                value in ("-",) or value.startswith(("@", "{", "[", '"')) or value in ("true", "false", "null")
+                or _numeric(value)) else value
+        else:
+            parsed = _scalar(kind, value, name)
+            if flag.get("choices") is not None and parsed not in flag["choices"]:
+                raise CliError("J517", f"{name} is one of {', '.join(map(str, flag['choices']))}, not {value!r}")
+            arguments[flag["name"]] = parsed
+    arguments.update(lists)
+    return arguments
+
+
+def _numeric(text: str) -> bool:
+    try:
+        float(text)
+        return True
+    except ValueError:
+        return False
+
+
+# ------------------------------------------------------------------------------------ runner --
+
+
+class _Source:
+    """Where commands come from and how they run: the app in this process, or a server over MCP."""
+
+    def __init__(self, *, app=None, client=None, url=None, names=None, prog="jongo cli", version=None,
+                 app_file=None):
+        self.app, self.client, self.url = app, client, url
+        self.prog, self.version, self.app_file = prog, version, app_file
+        self._names = set(names) if names else None
+        self._commands: dict | None = None
+
+    def commands(self) -> dict:
+        if self._commands is None:
+            if self.client is not None:
+                listed = [Command.from_listing(t) for t in self.client.list_tools() if not t["name"].startswith("jongo_")]
+            else:
+                listed = [Command.from_tool(t) for t in self.app.tools.values() if "cli" in t.surfaces]
+            if self._names is not None:
+                listed = [c for c in listed if c.tool in self._names]
+            for command in listed:
+                command.prog = self.prog
+            self._commands = {c.tool: c for c in sorted(listed, key=lambda c: c.tool)}
+        return self._commands
+
+    def find(self, word: str, *, allow_builtin_names: bool = False) -> Command:
+        tool = word.replace("-", "_")
+        command = self.commands().get(tool)
+        if command is None or (not allow_builtin_names and command.name in BUILTINS):
+            names = ", ".join(c.name for c in self.commands().values()) or "none"
+            raise CliError("J517", f"unknown command {word!r}", f"commands: {names}; built-ins: {', '.join(BUILTINS)}")
+        return command
+
+    def manifest(self) -> dict:
+        from . import __version__
+
+        stdio = None
+        if self.app_file:
+            stdio = [sys.executable, "-m", "jongo", "mcp", "serve", str(self.app_file)]
+        http = self.url or (getattr(self.app, "mcp_path", None) if self.app is not None else None)
+        return {
+            "manifest": 1, "name": self.prog, "version": self.version,
+            "framework": {"name": "jongo", "version": __version__}, "jongo": __version__,
+            "commands": [c.entry(self.prog) for c in self.commands().values()],
+            "builtins": list(BUILTINS),
+            "exit_codes": {str(k): v for k, v in EXIT_CODES.items()},
+            "conventions": dict(CONVENTIONS),
+            "mcp": {"stdio": stdio, "http": http},
+        }
+
+
+def _user(app, name: str | None):
+    if not name:
+        return None
+    from .tools import resolve_user
+
+    try:
+        user = resolve_user(name)
+    except Exception as exc:
+        from .errors import classify
+
+        code, hint = classify(exc)
+        if code == "J302":  # no users table yet: nobody has been created
+            raise CliError("J517", f"no user called {name!r} (this app has no users yet)",
+                           "create one with `jongo createadmin`, or drop --user to run anonymously") from None
+        raise CliError(code if code != "J000" else "J303", f"couldn't look up the user {name!r}: "
+                                                           f"{str(exc).splitlines()[0] if str(exc) else exc}",
+                       hint) from None
+    if user is None:
+        raise CliError("J517", f"no user called {name!r}", "create one with `jongo createadmin`, or drop --user "
+                                                           "(and JONGO_CLI_USER) to run anonymously")
+    return user
+
+
+def _run_local(source: _Source, command: Command, arguments: dict, *, user_name, dry_run: bool, io_: _Io) -> tuple:
+    """Run in-process. Returns ``(outcome_ok, value_or_error, shown_arguments)``."""
+    from .tools import Principal, ToolContext, local_request, run_tool
+
+    app = source.app
+    request = local_request(app, "POST", f"/_jongo/cli/{command.tool}")
+    request.user = _user(app, user_name)
+    principal = Principal("cli", ("*",), kind="local")
+
+    def show_progress(params):
+        if io_.tty_err:
+            total = params.get("total")
+            text = f"[{params['progress']}/{total}]" if total is not None else f"[{params['progress']}]"
+            io_.err(f"{text} {params.get('message') or ''}".rstrip())
+
+    ctx = ToolContext(surface="cli", request=request, principal=principal, dry_run=dry_run, on_progress=show_progress)
+    outcome = run_tool(app, command.local, arguments, request=request, principal=principal, surface="cli", ctx=ctx,
+                       dry_run=dry_run, detail=True)
+    return outcome.ok, outcome.value if outcome.ok else outcome.error
+
+
+def _run_remote(source: _Source, command: Command, arguments: dict, *, dry_run: bool) -> tuple:
+    from .mcp_client import McpError, ToolError, unwrap
+    from .schema import conforms
+
+    if dry_run and not command.dry_run_remote:  # not a Jongo server: check the arguments against the schema only
+        problems = conforms(arguments, command.input_schema)
+        if problems:
+            return False, {"code": "J403", "message": problems[0], "status": 400}
+        return True, arguments
+    try:
+        result = source.client.call_raw(command.tool, arguments, dry_run=dry_run)
+    except McpError as exc:
+        return False, _mcp_error(exc, command)
+    try:
+        value = unwrap(result)
+    except ToolError as exc:
+        return False, exc.error
+    if dry_run and isinstance(value, dict) and value.get("dry_run"):
+        return True, value.get("arguments", arguments)
+    return True, value
+
+
+def _mcp_error(exc, command: Command | None = None) -> dict:
+    if exc.number == -32602 and exc.code == "J421":
+        name = command.name if command else "that command"
+        return {"code": "J421", "message": f"the server has no command {name} for this token", "status": 404,
+                "hint": "`list` shows the commands this token may use"}
+    error = {"code": exc.code or ("J420" if exc.status in (401, 403) else "J518"), "message": exc.message}
+    if exc.hint:
+        error["hint"] = exc.hint
+    if exc.status:
+        error["status"] = exc.status
+    if exc.retry_after:
+        error["retry_after"] = exc.retry_after
+    return error
+
+
+# ---------------------------------------------------------------------------------- output --
+
+
+class _Output:
+    def __init__(self, io_: _Io, options: dict):
+        self.io = io_
+        self.json = bool(options.get("json")) or (not io_.tty_out and not options.get("text"))
+        if options.get("text"):
+            self.json = False
+        self.raw = bool(options.get("raw"))
+        self.color = io_.tty_err and not os.environ.get("NO_COLOR")
+
+    def dump(self, data) -> str:
+        return json.dumps(data, ensure_ascii=False, separators=(",", ":"), default=str)
+
+    def success(self, envelope: dict, text: str | None = None) -> None:
+        if self.raw:
+            value = envelope.get("result", envelope)
+            self.io.out(value if isinstance(value, str) else self.dump(value))
+        elif self.json:
+            self.io.out(self.dump(envelope))
+        else:
+            value = envelope.get("result", envelope)
+            self.io.out(text if text is not None else (value if isinstance(value, str)
+                                                       else json.dumps(value, indent=2, ensure_ascii=False,
+                                                                       default=str)))
+
+    def failure(self, error: dict) -> None:
+        if self.json or self.raw:
+            self.io.out(self.dump({"ok": False, "error": error}))
+            return
+        red = "\033[31;1m" if self.color else ""
+        reset = "\033[0m" if self.color else ""
+        self.io.err(f"{red}error:{reset} [{error.get('code')}] {error.get('message')}")
+        for field, message in (error.get("errors") or {}).items():
+            self.io.err(f"  {field}: {message}")
+        if error.get("hint"):
+            self.io.err(f"  hint: {error['hint']}")
+        if error.get("retry_after"):
+            self.io.err(f"  retry after: {error['retry_after']}s")
+        if error.get("code"):
+            self.io.err(f"  more: jongo explain {error['code']}")
+
+
+# ------------------------------------------------------------------------------------- main --
+
+
+def main(argv=None, *, app=None, name: str | None = None, version: str | None = None, tools=None, stdin=None,
+         stdout=None, stderr=None, tty: bool | None = None) -> int:
+    """Run one CLI command and return its exit status (see :data:`EXIT_CODES`).
+
+    Parameters:
+        argv: the arguments after the program name (default ``sys.argv[1:]``).
+        app: the Jongo app; without it the app is loaded from ``--app``, ``JONGO_APP`` or ``app.py``.
+        name: the program name used in help and examples.
+        tools: narrow which marked tools become commands.
+        stdin, stdout, stderr, tty: for tests (``jongo.testing.run_cli`` sets them).
+
+    Example::
+
+        main(["list-notes", "--status", "all"], app=app)    # prints the envelope, returns 0
+    """
+    argv = list(sys.argv[1:] if argv is None else argv)
+    io_ = _Io(stdin, stdout, stderr, tty)
+    real_stdout = sys.stdout
+    if stdout is None:
+        sys.stdout = sys.stderr  # anything the app prints goes to stderr; stdout carries the result
+    output = None
+    try:
+        try:
+            args = _split(argv)
+        except CliError as exc:
+            output = _Output(io_, {})
+            output.failure(exc.error)
+            return exit_status(exc.error)
+        output = _Output(io_, args.options)
+        try:
+            return _main(args, io_, output, app=app, name=name, version=version, tools=tools)
+        except CliError as exc:
+            output.failure(exc.error)
+            return exit_status(exc.error)
+        except KeyboardInterrupt:
+            output.failure({"code": "J431", "message": "interrupted"})
+            return 130
+    except (BrokenPipeError, OSError) as exc:  # stdout closed (head, a harness that stopped reading)
+        if isinstance(exc, BrokenPipeError) or getattr(exc, "errno", None) == 22:  # EINVAL: Windows' closed pipe
+            _quiet_stdout(stdout)
+            return 1
+        raise
+    finally:
+        if stdout is None:
+            sys.stdout = real_stdout
+
+
+def _quiet_stdout(stdout) -> None:
+    if stdout is not None:
+        return
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, sys.__stdout__.fileno())
+    except (OSError, AttributeError, ValueError):
+        pass
+
+
+def _load(args: _Args, app):
+    """``(app, app_file)``; a failure to load is exit 8 with the load error's code."""
+    if app is not None:
+        module = sys.modules.get(app.name)
+        return app, getattr(module, "__file__", None) or str(app.root / "app.py")
+    from .cli import AppLoadError, _import_app, load_error_dict
+
+    target = args.options.get("app")
+    try:
+        loaded = _import_app(target)
+    except AppLoadError as exc:
+        d = load_error_dict(exc)
+        raise CliError(d.get("code") or "J509", d["message"], d.get("hint"), file=d.get("file"),
+                       line=d.get("line")) from None
+    module = sys.modules.get(loaded.name) or sys.modules.get(Path(target or "app.py").stem)
+    return loaded, getattr(module, "__file__", None)
+
+
+def _main(args: _Args, io_: _Io, output: _Output, *, app, name, version, tools) -> int:
+    from . import __version__
+    from .mcp_client import McpClient, McpError, Unreachable, token_from_env
+
+    options = args.options
+    prog = name or "jongo cli"
+    words = args.words
+    word = words[0] if words else None
+    if options.get("version") and word is None:
+        word = "version"
+    if word == "version":
+        output.success({"ok": True, "result": {"name": prog, "version": version, "jongo": __version__}},
+                       text=f"{prog} {version or ''} (jongo {__version__})".replace("  ", " "))
+        return 0
+
+    url = options.get("url")
+    if url:
+        token_env = options.get("token_env")
+        token = token_from_env(token_env)
+        if token_env and token is None:
+            raise CliError("J517", f"--token-env {token_env}: that environment variable isn't set")
+        source = _Source(client=McpClient.http(url, token=token), url=url, names=tools, prog=prog, version=version)
+    else:
+        loaded, app_file = _load(args, app)
+        source = _Source(app=loaded, names=tools, prog=prog, version=version, app_file=app_file)
+
+    try:
+        if word is None:  # bare: the command list
+            io_.out(_overview_text(source, prog))
+            return 0
+        return _dispatch(word, words[1:], args, source, io_, output)
+    except Unreachable as exc:
+        raise CliError("J518", str(exc), exc.hint) from None
+    except McpError as exc:
+        error = _mcp_error(exc)
+        output.failure(error)
+        return exit_status(error)
+
+
+def _dispatch(word: str, words: list, args: _Args, source: _Source, io_: _Io, output: _Output) -> int:
+    options = args.options
+    prog = source.prog
+    if word == "help" or (options.get("help") and word in BUILTINS):
+        target = words[0] if word == "help" and words else None
+        io_.out(_help_text(source, target, prog) if target else _overview_text(source, prog))
+        return 0
+    if word == "list":
+        rows = [{"name": c.name, "tool": c.tool, "summary": c.summary, "read_only": bool(c.annotations.get(
+            "readOnlyHint")), "destructive": c.destructive, "needs_yes": c.destructive, "scopes": c.scopes}
+            for c in source.commands().values()]
+        text = "\n".join(f"  {r['name']:<24} {r['summary']}" + ("  [destructive: needs --yes]" if r["destructive"]
+                                                                  else "") for r in rows) or "  (no commands)"
+        output.success({"ok": True, "result": rows}, text=text)
+        return 0
+    if word == "manifest" or (word == "describe" and not words):
+        manifest = source.manifest()
+        if options.get("output"):
+            _write(options["output"], json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
+            output.success({"ok": True, "result": {"written": options["output"]}},
+                           text=f"wrote {options['output']}")
+        else:
+            output.success({"ok": True, "result": manifest})
+        return 0
+    if word in ("describe", "schema"):
+        if not words:
+            raise CliError("J517", f"{word} needs a command name", f"e.g. {prog} {word} "
+                                                                   f"{next(iter(source.commands().values())).name if source.commands() else 'COMMAND'}")
+        command = source.find(words[0], allow_builtin_names=True)
+        entry = command.entry(prog)
+        output.success({"ok": True, "result": entry}, text=_help_text(source, words[0], prog))
+        return 0
+    if word == "agents-md":
+        block = agents_block(source)
+        if options.get("write"):
+            target = words[0] if words else (str(Path(source.app.root) / "AGENTS.md") if source.app is not None
+                                             else "AGENTS.md")
+            changed = write_block(target, block)
+            output.success({"ok": True, "result": {"written": target, "changed": changed}},
+                           text=f"{'updated' if changed else 'unchanged'} {target}")
+        else:
+            output.success({"ok": True, "result": block}, text=block)
+        return 0
+    if word == "call":
+        if not words:
+            raise CliError("J517", "call needs a tool name", f"e.g. {prog} call list_notes '{{}}'")
+        command = source.find(words[0], allow_builtin_names=True)
+        base = None
+        if len(words) > 1:
+            base = _read_json(words[1], "the arguments", io_)
+        return _run_command(command, args, source, io_, output, base=base, extra_words=words[2:])
+    if word in BUILTINS:
+        raise CliError("J517", f"{word} is a built-in command", f"see `{prog} help`")
+    command = source.find(word)
+    if options.get("help"):
+        io_.out(_help_text(source, word, prog))
+        return 0
+    return _run_command(command, args, source, io_, output, extra_words=words)
+
+
+def _run_command(command: Command, args: _Args, source: _Source, io_: _Io, output: _Output, *, base=None,
+                 extra_words=()) -> int:
+    options = args.options
+    if extra_words:
+        raise CliError("J517", f"unexpected argument {extra_words[0]!r}",
+                       f"arguments are flags: see `{source.prog} {command.name} --help`")
+    if options.get("input") is not None:
+        given = _read_json(options["input"], "--input", io_)
+        if not isinstance(given, dict):
+            raise CliError("J517", "--input must be a JSON object of arguments")
+        base = {**(base or {}), **given}
+    if base is not None and not isinstance(base, dict):
+        raise CliError("J517", "the arguments must be a JSON object")
+    arguments = parse_arguments(command, args.rest, io_, base)
+    user_name = options.get("user") or os.environ.get("JONGO_CLI_USER")
+    dry_run = bool(options.get("dry_run"))
+    local = source.app is not None
+
+    def run(dry: bool):
+        if local:
+            return _run_local(source, command, arguments, user_name=user_name, dry_run=dry, io_=io_)
+        return _run_remote(source, command, arguments, dry_run=dry)
+
+    if dry_run or command.destructive:
+        ok, value = run(True)  # validate, check scopes, guards and limits: nothing runs
+        if dry_run:
+            envelope = {"ok": True, "dry_run": True, "command": command.name,
+                        "arguments": value if ok else arguments, "destructive": command.destructive,
+                        "would_run": ok}
+            if not ok:
+                envelope["refusal"] = {k: value[k] for k in ("code", "message", "hint") if k in value}
+            text = (f"{command.name} would run with {json.dumps(envelope['arguments'], ensure_ascii=False)}" if ok
+                    else f"{command.name} would be refused: [{value.get('code')}] {value.get('message')}")
+            if output.raw:
+                output.io.out(output.dump(envelope))
+            else:
+                output.success(envelope, text=text)
+            return 0 if ok else exit_status(value)
+        if not ok:
+            output.failure(value)
+            return exit_status(value)
+        if not options.get("yes"):
+            if not (io_.tty_in and io_.tty_out):
+                raise CliError("J429", f"{command.name} is destructive: pass --yes to run it",
+                               "run it with --dry-run first to see what it would do")
+            question = _confirm_question(command, value)
+            io_.err(f"{question} [y/N] ")
+            answer = io_.stdin.readline()
+            if (answer.decode() if isinstance(answer, bytes) else answer).strip().lower() not in ("y", "yes"):
+                raise CliError("J429", f"{command.name} was not confirmed; nothing ran",
+                               "answer y to run it, or pass --yes")
+    ok, value = run(False)
+    if not ok:
+        output.failure(value)
+        return exit_status(value)
+    output.success({"ok": True, "tool": command.tool, "result": value})
+    return 0
+
+
+def _confirm_question(command: Command, arguments: dict) -> str:
+    template = command.confirm or f"Run {command.name}? It is destructive."
+    try:
+        return template.format_map(_Missing({k: v for k, v in arguments.items()}))
+    except (ValueError, IndexError, AttributeError):
+        return template
+
+
+class _Missing(dict):
+    def __missing__(self, key):
+        return "{" + key + "}"
+
+
+def _write(path: str, text: str) -> None:
+    try:
+        Path(path).write_text(text, encoding="utf-8", newline="\n")
+    except OSError as exc:
+        raise CliError("J515", f"can't write {path}: {exc.strerror or exc}") from None
+
+
+# ------------------------------------------------------------------------------------ help --
+
+
+def _exit_lines() -> list[str]:
+    return [f"  {code:>3}  {meaning}" for code, meaning in EXIT_CODES.items()]
+
+
+def _overview_text(source: _Source | None, prog: str) -> str:
+    lines = [f"usage: {prog} <command> [flags]", ""]
+    if source is not None:
+        lines.append("commands:")
+        for c in source.commands().values():
+            mark = "  (destructive: needs --yes)" if c.destructive else ""
+            lines.append(f"  {c.name:<24} {c.summary}{mark}")
+        lines.append("")
+    lines += ["built-ins:", "  list | describe [COMMAND] | schema COMMAND | manifest [-o FILE] | call TOOL ['{json}']",
+              "  agents-md [--write [FILE]] | help [COMMAND] | version", "",
+              "flags: --json --text --raw --yes/-y --dry-run --input '{...}'|@file|- --user NAME",
+              "       --url URL --token-env VAR", "", "exit status:", *_exit_lines()]
+    return "\n".join(lines)
+
+
+def _describe_flag(flag: dict) -> str:
+    kind = flag["type"]
+    if kind == "boolean":
+        spelled = f"{flag['flag']} / --no-{flag['flag'][2:]}"
+    elif kind == "array":
+        spelled = f"{flag['flag']} {flag['items'].upper()} (repeat it, or one JSON array)"
+    elif kind == "json":
+        spelled = f"{flag['flag']} JSON (or @file.json, or - for stdin)"
+    else:
+        spelled = f"{flag['flag']} {kind.upper()}"
+    notes = []
+    if flag.get("choices") is not None:
+        notes.append("one of " + ", ".join(map(str, flag["choices"])))
+    if flag["required"]:
+        notes.append("required")
+    elif "default" in flag:
+        notes.append(f"default {json.dumps(flag['default'])}")
+    if flag.get("description"):
+        notes.append(flag["description"])
+    return f"  {spelled}" + (f"  ({'; '.join(notes)})" if notes else "")
+
+
+def _help_text(source: _Source, word: str, prog: str) -> str:
+    command = source.find(word, allow_builtin_names=True)
+    a = command.annotations
+    effect = ("read-only" if a.get("readOnlyHint") else "destructive: needs --yes" if command.destructive
+              else "changes data")
+    lines = [f"usage: {prog} {command.name} [flags]", "", command.description or command.summary, "",
+             f"effect: {effect}" + ("; idempotent" if a.get("idempotentHint") else "")
+             + ("; reaches outside the app" if a.get("openWorldHint") else "")]
+    if command.scopes:
+        lines.append(f"scopes (over MCP): {', '.join(command.scopes)}")
+    lines += ["", "arguments:"] + ([_describe_flag(f) for f in command.flags()] or ["  (none)"])
+    lines += ["  --input '{...}' | @file.json | -   the whole argument object (flags override its keys)"]
+    if command.examples:
+        lines += ["", "examples:"] + [f"  {line}" for line in command.example_lines(prog)]
+    lines += ["", "exit status:", *_exit_lines()]
+    return "\n".join(lines)
+
+
+# ------------------------------------------------------------------------------- AGENTS.md --
+
+
+def agents_block(source: _Source) -> str:
+    """The marked AGENTS.md block: how to run the MCP server and the CLI, and the contract."""
+    from . import __version__
+
+    prog = source.prog
+    commands = list(source.commands().values())
+    manifest = source.manifest()
+    lines = [MARK_START, f"## Agent surfaces: {prog}", "",
+             f"Generated by `{prog} agents-md` (jongo {__version__}) from the running code. Regenerate it after "
+             "changing a tool; `--write` replaces only this block.", "", "### MCP server", ""]
+    stdio = manifest["mcp"]["stdio"]
+    if stdio:
+        app_file = stdio[-1]
+        lines.append(f"- stdio: `jongo mcp serve {Path(app_file).name}` (register it with `jongo mcp config "
+                     "--client claude-code`, which prints the exact command).")
+    if manifest["mcp"]["http"]:
+        lines.append(f"- HTTP: `{manifest['mcp']['http']}` on the running app, with `Authorization: Bearer <token>`.")
+    lines += ["- Tools are listed with their annotations; a destructive one changes data that can't be restored.", "",
+              "### Command line", "", f"`{prog} <command> [flags]`. `{prog} list` lists the commands, "
+              f"`{prog} schema COMMAND` gives one's JSON Schema, `{prog} manifest` everything as JSON.", "",
+              "| command | what it does | needs --yes |", "|---|---|---|"]
+    for c in commands:
+        lines.append(f"| `{c.name}` | {c.summary.replace('|', '/')} | {'yes' if c.destructive else 'no'} |")
+    if not commands:
+        lines.append("| _(none yet: mark a function with @app.tool)_ | | |")
+    lines += ["", "One example per command:", "", "```sh"]
+    for c in commands:
+        lines.append(c.example_lines(prog)[0] if c.examples else _default_example(prog, c))
+    lines += ["```", "", "Output and exit status (the same contract as every Jongo and WebCortex agent CLI):", "",
+              "- stdout is one line of JSON off a terminal: `{\"ok\": true, \"tool\": ..., \"result\": ...}` or "
+              "`{\"ok\": false, \"error\": {\"code\", \"message\", \"hint\"}}`. `--raw` prints the result alone.",
+              "- Arguments: flags, or `--input '{...}'` / `--input @args.json` / `--input -` (stdin is read only "
+              "for `-`).",
+              "- Destructive commands need `--yes`; without it, off a terminal, the exit status is 5. "
+              "`--dry-run` checks a call without running it.",
+              "- Exit status: " + "; ".join(f"{k} {v.split(' (')[0]}" for k, v in EXIT_CODES.items()) + ".",
+              "- `jongo explain CODE` explains any error code.", MARK_END]
+    return "\n".join(lines) + "\n"
+
+
+def _default_example(prog: str, command: Command) -> str:
+    required = [f for f in command.flags() if f["required"]]
+    parts = [prog, command.name]
+    for flag in required:
+        sample = {"integer": "1", "number": "1.5", "boolean": None, "array": "x", "json": "'{}'"}.get(
+            flag["type"], shlex.quote(str((flag.get("choices") or ["TEXT"])[0])))
+        if flag.get("choices") and flag["type"] in ("string", "integer"):
+            sample = shlex.quote(str(flag["choices"][0]))
+        parts += [flag["flag"]] + ([sample] if sample is not None else [])
+    if command.destructive:
+        parts.append("--dry-run")
+    return " ".join(parts)
+
+
+def write_block(path, block: str) -> bool:
+    """Put ``block`` between the markers in ``path`` (appending it when absent). Returns whether it changed."""
+    target = Path(path)
+    try:
+        current = target.read_text(encoding="utf-8") if target.exists() else ""
+    except OSError as exc:
+        raise CliError("J515", f"can't read {target}: {exc.strerror or exc}") from None
+    start, end = current.find(MARK_START), current.find(MARK_END)
+    if start != -1 and end != -1 and end > start:
+        updated = current[:start] + block.rstrip("\n") + current[end + len(MARK_END):]
+    else:
+        updated = current + ("\n" if current and not current.endswith("\n") else "") + \
+            ("\n" if current else "") + block
+    if updated == current:
+        return False
+    _write(str(target), updated)
+    return True
+
+
+# ------------------------------------------------------------------------------------- app --
+
+
+class AgentCli:
+    """The object ``app.cli()`` returns: call it to run the CLI. It is the console-script entry point.
+
+    Example::
+
+        cli = app.cli(name="notes", version="1.0.0")
+        # pyproject.toml:  [project.scripts]  notes = "app:cli"
+        cli(["list-notes"])     # -> 0, after printing the envelope
+    """
+
+    def __init__(self, app, *, name: str | None = None, tools=None, version: str | None = None):
+        if name is not None and (not isinstance(name, str) or not name.strip()):
+            raise JongoError("app.cli(name=...) is the program's name, e.g. \"notes\"", code="J423")
+        self.app = app
+        self.name = name or app.name
+        self.version = version
+        self.tools = None
+        if tools:
+            self.tools = [t if isinstance(t, str) else (t.tool.name if getattr(t, "tool", None) is not None
+                                                        else getattr(t, "__name__", str(t))) for t in tools]
+
+    def __call__(self, argv=None, **kwargs) -> int:
+        return main(argv, app=self.app, name=self.name, version=self.version, tools=self.tools, **kwargs)
+
+    def manifest(self) -> dict:
+        """The manifest ``<cli> manifest`` prints, as a dict."""
+        module = sys.modules.get(self.app.name)
+        source = _Source(app=self.app, names=self.tools, prog=self.name, version=self.version,
+                         app_file=getattr(module, "__file__", None))
+        return source.manifest()
+
+
+def run_cli(app, argv, *, input=None, tty: bool = False, env: dict | None = None) -> tuple:  # noqa: A002
+    """Run the CLI in-process with captured streams: ``(exit_code, stdout, stderr)``."""
+    stdin = io.StringIO(input or "")
+    stdout, stderr = io.StringIO(), io.StringIO()
+    saved = {}
+    try:
+        for key, value in (env or {}).items():
+            saved[key] = os.environ.get(key)
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        cli = getattr(app, "cli_entry", None)
+        if cli is not None:
+            code = cli(list(argv), stdin=stdin, stdout=stdout, stderr=stderr, tty=tty)
+        else:
+            code = main(list(argv), app=app, stdin=stdin, stdout=stdout, stderr=stderr, tty=tty)
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+    return code, stdout.getvalue(), stderr.getvalue()

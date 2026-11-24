@@ -1104,6 +1104,7 @@ code is never reused. `jongo explain CODE` has the explanation and an example fo
 | `J424` | Token lacks the scope | Give the token the scope in app.mcp(tokens={"VAR": {"scopes": [...]}}), or call with a token that holds it. |
 | `J425` | Tool result doesn't match its declared output | Return what the annotation says (e.g. note.to_dict() for a TypedDict of the note's fields), or fix the annotation. |
 | `J428` | Resource or prompt definition invalid | Fix the definition named in the message: one {name} per parameter, a scheme of the app's own (notes://), str prompt arguments. |
+| `J429` | Confirmation required | Run it with --dry-run first to see what it would do, then with --yes. |
 | `J430` | Return value can't be serialised | Return dicts, lists, str, int, float, bool or None (Model rows: .to_dict()); annotate the return type to match. |
 | `J431` | Call cancelled | Nothing to fix; call it again if it was cancelled by mistake. A long tool should check ctx.cancelled as it goes. |
 | `J432` | Protocol version or request headers refused | Use an MCP client that speaks 2026-07-28 or 2025-11-25 and earlier; don't rewrite MCP headers in a proxy. |
@@ -1128,6 +1129,7 @@ code is never reused. `jongo explain CODE` has the explanation and an example fo
 | `J514` | MCP endpoint token missing or too short | Set the token variable to a long random value (python -c "import secrets; print(secrets.token_urlsafe(32))"), or remove app.mcp() from the production app. |
 | `J515` | Can't write the file or directory | Pass a path inside a directory that exists and that you can write to (create it first with mkdir -p), with a shorter name if the system says it is too long. |
 | `J516` | Rust accelerator installed but not used | Reinstall it to match: pip install -U "jongo[fast]" (or pip uninstall jongo-speedups to stop the warning). |
+| `J517` | CLI usage error | Run the command with --help (or `<cli> schema COMMAND`) for its flags; pass every value as a flag off a terminal. |
 | `J518` | Can't reach the MCP endpoint | Check the URL (it ends in the mount path, e.g. https://example.com/_jongo/mcp) and that the app runs app.mcp(). |
 
 ---

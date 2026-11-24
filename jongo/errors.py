@@ -550,6 +550,11 @@ CATALOGUE: dict[str, dict] = {
         "@app.resource or @app.prompt can't be used as written: a URI without a scheme or with a reserved one (jongo:, file:, http:, https:), a template variable other than a simple {name}, variables that don't match the function's parameters, two templates that can match the same URI, a prompt argument that isn't a str, or a prompt that returned something other than text or a list of messages.",
         "Fix the definition named in the message: one {name} per parameter, a scheme of the app's own (notes://), str prompt arguments.",
     ),
+    "J429": _e(
+        'Confirmation required',
+        "The CLI command is destructive (or doesn't say it isn't) and was run without --yes where nobody can be asked: stdin or stdout isn't a terminal. Nothing ran. On a terminal the CLI asks the confirm= question instead.",
+        'Run it with --dry-run first to see what it would do, then with --yes.',
+    ),
     "J430": _e(
         "Return value can't be serialised",
         "A tool (or resource) returned something that can't become JSON: a Response that isn't a redirect, a generator, bytes from a tool, or an arbitrary object without to_dict(). `jongo check` reports a return annotation that can't be serialised before anyone calls it.",
@@ -663,6 +668,11 @@ CATALOGUE: dict[str, dict] = {
         "Nothing is wrong with the results, only the speed-up is missing.",
         "Reinstall it to match: pip install -U \"jongo[fast]\" (or pip uninstall jongo-speedups to stop the warning).",
         "pip install -U \"jongo[fast]\"    # jongo and jongo-speedups at the same version",
+    ),
+    "J517": _e(
+        'CLI usage error',
+        "A CLI command was given an unknown command or flag, a value of the wrong type, --input that isn't valid JSON (or an unreadable @file), or would have to prompt (createadmin without --username/--password) while stdin isn't a terminal. Exit status 2.",
+        'Run the command with --help (or `<cli> schema COMMAND`) for its flags; pass every value as a flag off a terminal.',
     ),
     "J518": _e(
         "Can't reach the MCP endpoint",
