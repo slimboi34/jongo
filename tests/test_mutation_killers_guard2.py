@@ -242,7 +242,8 @@ def test_os_system_is_refused_even_for_a_declared_program():
         assert refused(os.system, sys.executable).reason == "tripwire"
 
 
-def test_an_undecodable_path_is_not_under_a_write_root(tmp_path):
+def test_an_undecodable_path_is_not_under_a_write_root(tmp_path, monkeypatch):
+    monkeypatch.setitem(core._INSTALLED, "tempdir", os.path.realpath(tempfile.gettempdir()))
     policy = strict()
     policy.roots["w"] = core.Root("w", tmp_path, write=True)
     assert core._under_write_root(policy, object()) is False
@@ -264,10 +265,11 @@ def test_zwj_and_fast_path_edges(text, expected):
 @pytest.mark.parametrize("cp, emoji", [
     (0x1F000, True), (0x1FAFF, True), (0x1EFFF, False), (0x1FB00, False), (0x2600, True), (0x27BF, True),
     (0x25FF, False), (0x27C0, False), (0x2300, True), (0x23FF, True), (0x22FF, False), (0x2400, False),
-    (0x2B00, True), (0x2BFF, True), (0x2AFF, False), (0x2C00, False), (0xFE0F, True), (0x1F3FB, True),
+    (0x2B00, True), (0x2BFF, True), (0x2AFF, False), (0x2C00, False), (0xFE0F, False), (0x1F3FB, True),
+    (0x200D, False),
 ])
 def test_emoji_range_boundaries(cp, emoji):
-    assert core._emoji_like(chr(cp)) is emoji
+    assert core._emoji(chr(cp)) is emoji
 
 
 # ------------------------------------------------------------------ the last killable mutants --

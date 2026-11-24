@@ -49,7 +49,12 @@ def listener():
 def app(tmp_path, listener, monkeypatch):
     process_temp = tmp_path / "process-temp"
     process_temp.mkdir()
+    from jongo.guard import _core
+
+    _core.install_tripwire()   # first: it captures the real temp dir, not the one patched below
     monkeypatch.setattr(tempfile, "tempdir", str(process_temp))  # tmp_path is "outside" for these tests
+
+    monkeypatch.setitem(_core._INSTALLED, "tempdir", os.path.realpath(process_temp))  # captured at install
     port = listener.server_port
     app = ToolServer("strict-test", version="1.0")
     out = app.files("out", tmp_path / "out", write=True, create=True)

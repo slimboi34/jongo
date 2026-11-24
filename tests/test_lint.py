@@ -46,10 +46,10 @@ def test_each_rule_flags_exactly_its_marked_lines(rule):
 
 def test_every_rule_has_a_code_and_a_fixture_or_a_config_test():
     assert set(RULE_CODES) == set(RULES)
-    assert sorted(RULE_CODES.values()) == [f"J5{n}" for n in range(20, 34)]
+    assert sorted(RULE_CODES.values()) == [f"J5{n}" for n in (*range(20, 34), 35, 36)]   # J534 is doctor's
     for rule in SOURCE_RULES:
         assert (DATA / f"{rule}.py").exists()
-    assert PROBLEM_CODES == {"J520", "J523", "J524", "J526", "J532"}
+    assert PROBLEM_CODES == {"J520", "J523", "J524", "J526", "J532", "J535", "J536"}
 
 
 def test_allowances_are_reported_not_hidden():

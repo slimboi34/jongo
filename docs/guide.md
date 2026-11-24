@@ -1191,6 +1191,8 @@ code is never reused. `jongo explain CODE` has the explanation and an example fo
 | `J532` | Caller's token read inside a tool | Use the server's own declared credential (app.secret) for the upstream; identify the caller by its principal, not its token. |
 | `J533` | Tools-only server with nothing declared | Declare what the tools use (app.upstream, app.files, app.program), or leave strict mode on (the ToolServer default). |
 | `J534` | Audit log or exposure check failed | chmod 600 the audit log (or let Jongo create it); give the MCP endpoint a token (JONGO_MCP_TOKEN or app.mcp(tokens=...)). |
+| `J535` | A tool argument reaches a program before "--" | put "--" before the arguments a model chooses (sort.run("-f", "--", name)), or refuse values that start with "-" (refuse_options). |
+| `J536` | A tool file couldn't be checked | split the deeply nested expression into steps. |
 
 ---
 

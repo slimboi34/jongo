@@ -73,7 +73,7 @@ def _restore_redactor():
     from jongo.guard import REDACTOR
 
     with REDACTOR._lock:
-        forms, names = list(REDACTOR._forms), {k: set(v) for k, v in REDACTOR._names.items()}
+        entries, names = list(REDACTOR._entries), {k: set(v) for k, v in REDACTOR._names.items()}
     yield
     with REDACTOR._lock:
-        REDACTOR._forms, REDACTOR._names = forms, names
+        REDACTOR._entries, REDACTOR._names = entries, names

@@ -3,3 +3,5 @@ They are parsed, never imported. In each <rule>.py, every line the rule must fla
 "# expect: <rule>"; every other line of that file must not be flagged by that rule (the unmarked
 look-alikes are the negative cases). acme_server.py is the gap-analysis server (PLAN-shared A),
 written the way a hurried developer writes one; Jongo's test expects J520 J521 J522 J523 J525 J526.
+review_evasions.py and review_programs.py (review round 1) use the same markers for several rules
+at once (# expect: shell, program_args); tests/test_review_lint.py checks every marked rule.

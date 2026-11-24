@@ -1,4 +1,4 @@
-"""``jongo check``'s security lints for the files that hold an app's tools (J520-J533).
+"""``jongo check``'s security lints for the files that hold an app's tools (J520-J533, J535, J536).
 
     from jongo.lint import lint_app
     report = lint_app(app)   # {"problems": [...], "warnings": [...], "allowed": [...], "files": [...]}
@@ -10,7 +10,9 @@ the engine's configuration from the live app (declared helpers, the definitions 
 pyproject pin, strict mode), and maps the engine's rule ids to Jongo's codes.
 
 Problems (``jongo check`` exits 1): ``J520`` shell, ``J523`` SQL built from strings, ``J524``
-eval/exec/pickle, ``J526`` stdout, ``J532`` token passthrough. Everything else is a warning.
+eval/exec/pickle, ``J526`` stdout, ``J532`` token passthrough, ``J535`` a model's value before
+``--`` in a program's arguments, ``J536`` a file the lint couldn't parse. Everything else is a
+warning.
 A line may carry ``# guard: allow J521 <reason>``: the finding is then listed under
 ``allowed`` (with the reason), not hidden. Nothing is imported or executed: the files are parsed.
 """
@@ -27,10 +29,11 @@ __all__ = ["lint_app", "RULE_CODES", "PROBLEM_CODES", "find_pyproject", "lock_pa
 RULE_CODES = {
     "shell": "J520", "net_bypass": "J521", "path_taint": "J522", "sql_string": "J523", "unsafe_eval": "J524",
     "secret_env": "J525", "stdout": "J526", "description": "J527", "read_only_writes": "J528", "open_world": "J529",
-    "lock": "J530", "pin": "J531", "passthrough": "J532", "undeclared": "J533",
+    "lock": "J530", "pin": "J531", "passthrough": "J532", "undeclared": "J533", "program_args": "J535",
+    "unparsed": "J536",
 }
 #: Codes that are problems (``jongo check`` fails); the rest are warnings.
-PROBLEM_CODES = frozenset({"J520", "J523", "J524", "J526", "J532"})
+PROBLEM_CODES = frozenset({"J520", "J523", "J524", "J526", "J532", "J535", "J536"})
 _HINTS = {
     "J520": "declare the program (git = app.program(\"git\")) and call git.run(\"arg\", ...): a list, never a shell",
     "J521": "declare the API (acme = app.upstream(\"acme\", \"https://...\", bearer=app.secret(\"X\"))) and call "
@@ -47,6 +50,8 @@ _HINTS = {
     "J531": "pin the framework: dependencies = [\"jongo>=X.Y,<X.(Y+1)\"]",
     "J532": "use the server's own declared credential (app.secret), never the caller's token",
     "J533": "declare what the tools may reach (app.upstream, app.files, app.program) or turn strict mode on",
+    "J535": "put \"--\" before the arguments a model chooses: sort.run(\"-f\", \"--\", name)",
+    "J536": "split the deeply nested expression; Python can't import the file either",
 }
 
 

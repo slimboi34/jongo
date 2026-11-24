@@ -179,10 +179,73 @@ WebCortex. See guide §26 and `examples/patterns/18_tool_server.py`.
   stranger can cause (warnings, errors, 4xx) are rate-limited per kind: a burst of 20, then
   one a second, with a count of the lines suppressed.
 
+### Security review, round 1 (shared guard core)
+
+Four adversarial reviewers attacked the guard, Jongo and WebCortex; each finding below has a
+regression test that failed before the fix. The shared files (`jongo/guard/_core.py`, `_lint.py`,
+`_install.py` and the vectors) are byte-identical in WebCortex.
+
+- **`sqlite_readonly` is read-only for SQL a model writes.** It could run `PRAGMA query_only =
+  OFF`, `ATTACH` any file (reading it, or creating one with `mode=rwc`), update a database
+  outside the root and `VACUUM INTO` a copy anywhere. An authorizer now allows only SELECT,
+  reads, ordinary functions and read-only PRAGMAs; `trusted_schema` is off; and the file sqlite
+  opened is checked against the one the root's walk found.
+- **A declared program runs with its declared name as `argv[0]`** (`xzcat` ran as `xz` and
+  compressed the file, `rvim` ran unrestricted `vim`). A string `cwd=` is refused (`J451`) instead
+  of ignored; a `.bat`/`.cmd` is refused on Windows (cmd.exe is a shell). The docs say a
+  descendant that starts its own session escapes the group kill.
+- **Upstream path variables refuse dot segments** (`..`, `../x`, `%2e%2e`, `..;/x`, `．．`),
+  which a server that decodes then normalises followed out of the base path (`J447`).
+- **A redirect to another origin drops every header that carries a secret**, not only
+  Authorization and Cookie: a `headers=` value that is a Secret, or holds a registered secret
+  or a credential pattern.
+- **Root**: the root directory is opened once and held (a root replaced by a link elsewhere no
+  longer moves); a file with more than one hard link is refused (`J448`) unless the root says
+  `hardlinks=True`, and a refused `"w"` open no longer empties it; `max_bytes` caps `open()`
+  streams (writes, and reads of a file that grows); an overwrite keeps the file's mode (a 0600
+  file became 0644).
+- **HTTP client**: superscript digits in a port, `Content-Length` or `Retry-After` are refused
+  instead of raising `ValueError`; a header value outside Latin-1 is a `GuardError` that
+  doesn't echo the value; the Host header can't be set; `Response.text` decodes only UTF-8/16/32,
+  Latin-1 and ASCII (a `punycode` charset took 10 s of CPU per MB); the deadline holds when the
+  upstream answers `Connection: close` (it ran to 15 s on a 2 s timeout); `169.254.170.23`,
+  `169.254.0.23`, `169.254.42.42` and `fd20:ce::254` are metadata addresses.
+- **Redaction** also finds a registered secret lower- or upper-cased, in hex, percent-encoded in
+  any case or in part, JSON-escaped, and in base64 at any alignment (a Basic `user:secret`
+  header, an encoded JSON blob); interleaved with zero-width characters (invisible characters
+  are stripped first); and where two secrets overlap (neither tail shows). Masking JSON text
+  leaves valid JSON (`{"refresh_token": null}` stays JSON; a bare value's mask is quoted).
+- **One canonical invisible set** (in the shared vectors and checked against `unicodedata`):
+  every format character, the variation selectors (a payload hidden one byte per selector
+  survived), the Hangul fillers, U+061C, the soft hyphen and the rest; a zero-width joiner is
+  kept only alone between two emoji.
+- **The strict-mode tripwire** closed the bypasses found: a `dir_fd`-relative write is judged
+  against the directory's real path; `os.chdir` is refused; the temp directory is captured at
+  install (setting `tempfile.tempdir = "/"` exempted the disk); a bytecode cache is allowed only
+  when importlib writes it for a module on sys.path (a planted `.pyc` ran in a later process);
+  `sqlite3.connect`, `ATTACH`/`VACUUM INTO` and `os.mkfifo` outside the write roots,
+  multiprocessing's spawn path, a raw `fork_exec`, listening sockets off loopback and reverse
+  lookups are refused; threads started in a call (`threading.Thread`, executors, asyncio's
+  `run_in_executor`) carry the call's scope. Its docstrings and hints list exactly what it
+  covers and what it doesn't.
+- **Lint** (`jongo check`): follows aliases (`sp = subprocess`), `getattr(os, "system")`,
+  `__import__`, `**{"shell": True}`, `["sh", "-c", cmd]` and a declared sh/python program run
+  with `-c` (`J520`); comprehension variables, `.joinpath()` and linecache (`J522`); SQLAlchemy
+  `text(f"...")` (`J523`); runpy, `code.Interactive*` and non-literal timeit (`J524`); DNS
+  lookups and event-loop connections (`J521`). A `Literal` somewhere in an annotation no longer
+  marks a parameter safe, and a method named `eval` no longer hides a real `eval()`. New:
+  `J535` a model's value passed to a program before `"--"`, `J536` a file too deeply nested to
+  parse (it crashed `jongo check`). The Python 3.10 pyproject scan is linear (it was quadratic).
+- **`mcp install`** never writes through a symlinked directory anywhere in the target path (a
+  project's `.vscode` or `.cursor` linked elsewhere, `J474`); printed Goose YAML and Codex TOML
+  escape DEL, C1 controls and U+2028/2029; the JSON merge keeps every number byte-exact (1e999
+  was rewritten as Infinity); the `gemini mcp add` line ends gemini's options with `--` after
+  the server command, so the server's own `-e`/`-t`/`--trust` reach it.
+
 ### Known limits
 
-- Strict mode is a tripwire, not a sandbox (ctypes, C extensions and child processes can step
-  around it; threads are watched only through `ctx.run_in_thread`). File roots on Windows are
+- Strict mode is a tripwire, not a sandbox: it doesn't limit reads, and ctypes, C extensions,
+  functions captured before it was installed and permitted child processes can step around it. File roots on Windows are
   checked lexically and by real path, best effort. A marker on untrusted text is advice to the
   model. Run untrusted servers under a container or OS sandbox.
 - On Python 3.10 (no `tomllib`) `mcp install --client codex` prints the TOML table instead of

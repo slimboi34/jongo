@@ -900,6 +900,16 @@ CATALOGUE: dict[str, dict] = {
         "`jongo doctor` found the audit log (mcp serve --audit-log, JONGO_AUDIT_LOG) readable by others or not writable, or an MCP endpoint that could be reached without a usable token in production. Audit records name tools and arguments' keys; they belong to the operator only.",
         'chmod 600 the audit log (or let Jongo create it); give the MCP endpoint a token (JONGO_MCP_TOKEN or app.mcp(tokens=...)).',
     ),
+    "J535": _e(
+        'A tool argument reaches a program before "--"',
+        "jongo check found a value a model chooses passed to a declared program's run() with no \"--\" before it. A value that starts with \"-\" is then read as an option (sort -o<file> writes a file, git --upload-pack runs one).",
+        'put "--" before the arguments a model chooses (sort.run("-f", "--", name)), or refuse values that start with "-" (refuse_options).',
+    ),
+    "J536": _e(
+        "A tool file couldn't be checked",
+        "jongo check couldn't parse this file (an expression nested too deeply for the parser), so none of its lints ran. Python can't import such a file either.",
+        'split the deeply nested expression into steps.',
+    ),
 }
 
 
