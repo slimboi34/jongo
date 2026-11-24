@@ -67,6 +67,7 @@ _BY_CODE = {
     "J460": 3,                            # file not found
     "J470": 8, "J472": 8,                 # mcp serve refused to start: no token beyond loopback, digest changed
     "J471": 4,                            # Host not allowed
+    "J474": 8, "J475": 2,                 # install: target refused; unknown client
 }
 #: J446 (the upstream answered an error status): the exit status follows the upstream's status.
 _UPSTREAM_EXIT = {401: 4, 403: 4, 404: 3, 429: 6, 400: 2, 422: 2}

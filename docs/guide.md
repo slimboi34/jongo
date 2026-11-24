@@ -1149,6 +1149,9 @@ code is never reused. `jongo explain CODE` has the explanation and an example fo
 | `J470` | Non-loopback bind without a token | Pass --token-env VAR with a long random token, or bind 127.0.0.1 (the default). |
 | `J471` | Host not allowed | Connect as localhost, 127.0.0.1 or [::1]; for a tunnel or proxy, add its name to allowed_hosts= on the server. |
 | `J472` | Tool definitions changed | Review what changed (`<prog> mcp verify` names it), then `<prog> mcp pin --write` and install again to accept it. |
+| `J473` | Install entry can't be pinned | Publish the package and install it from the index (pip install acme-tools==1.2.0), or accept the path launcher for local development. |
+| `J474` | Install target refused | Run mcp install from your project directory (or with --scope user); pass --force to replace an entry you mean to replace; fix or move aside a file it can't read. |
+| `J475` | Unknown MCP client | Pass one or more of the clients the message lists, comma-separated (e.g. --client claude-code,cursor). |
 
 **Configuration, CLI and deployment**
 

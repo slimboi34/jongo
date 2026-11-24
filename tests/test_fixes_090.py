@@ -323,7 +323,7 @@ def test_install_refuses_to_write_from_inside_site_packages(fake_site_packages, 
     code = cmd_mcp_sub("install", ["--client", "claude-code", "--write", "--json", "--app",
                                    "pkg_090_installed.server"])
     out = capsys.readouterr().out
-    assert code != 0 and json.loads(out)["error"]["code"] == "J515"
+    assert code == 8 and json.loads(out)["error"]["code"] == "J474"  # J515 until S9 (PLAN-jongo S0.5)
     assert not (package / ".mcp.json").exists()
 
 

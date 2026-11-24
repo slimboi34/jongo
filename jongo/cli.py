@@ -603,9 +603,20 @@ def cmd_mcp_sub(sub: str, rest: list) -> int:
         parser.add_argument("--url", help="the endpoint, for --transport http")
         parser.add_argument("--name", help="the server's name in the client (default: the app's)")
         parser.add_argument("--token-env", metavar="VAR", help="the variable that holds the token (http)")
+        parser.add_argument("--launcher", choices=("uvx", "pipx", "path", "python"),
+                            help="how the client starts the server (default: uvx when the package is pinned)")
+        parser.add_argument("--scope", choices=("project", "user"), default=None,
+                            help="the project's file (default) or the user-level one")
+        parser.add_argument("--user-scope", action="store_true", help="the same as --scope user")
+        parser.add_argument("--env-file", metavar="PATH",
+                            help="for clients that can't reference variables (Claude Desktop): the file of secrets")
+        parser.add_argument("--lock", metavar="FILE", help="add --expect-digest from this lock file to the entry")
     if sub == "install":
-        parser.add_argument("--write", action="store_true", help="write the files (default: only show them)")
-        parser.add_argument("--user-scope", action="store_true", help="write the user-level file, not the project's")
+        parser.add_argument("--write", "--yes", action="store_true", dest="write",
+                            help="write the files (default: only show them)")
+        parser.add_argument("--dry-run", action="store_true", help="show what would be written (the default)")
+        parser.add_argument("--force", action="store_true",
+                            help="replace a different entry of the same name (the old file is kept as .bak)")
     args = parser.parse_args(rest)
     target = args.target[0] if isinstance(args.target, list) and args.target else args.target
     if not isinstance(args.target, list):
@@ -757,59 +768,47 @@ def _mcp_call(rest: list) -> int:
 
 
 def _mcp_config(sub, args, output, json) -> int:
-    from ._site import inside_site_packages
-    from .agentcli import CliError, stdio_target
-    from .mcp_config import entries, plan_install, write_install
+    from .mcp_config import configure
 
     app = _sub_load(args.app)
     module = sys.modules.get(app.name)
     app_file = getattr(module, "__file__", None) or str(app.root / "app.py")
-    name = args.name or _server_name(app, app_file)
-    # Project files go in the directory the command runs in, never next to an installed app.
-    root = Path.cwd()
-    if sub == "install" and args.write and not args.user_scope and inside_site_packages(root):
-        raise CliError("J515", f"refusing to write MCP client files inside site-packages ({root})",
-                       "run `jongo mcp install` from your project directory, or pass --user-scope")
-    token_env = args.token_env
-    if args.transport == "http" and token_env is None:
-        server = getattr(app, "mcp_server", None)
-        token_env = server.tokens[0][0] if server is not None and server.tokens else "JONGO_MCP_TOKEN"
-    url = args.url
-    configs = []
-    for client in [c.strip() for c in args.client.split(",") if c.strip()]:
-        configs.append(entries(client=client, name=name, app_file=stdio_target(app, app_file), root=root,
-                               transport=args.transport, url=url, token_env=token_env))
+    scope = "user" if args.user_scope else (args.scope or "project")
+    done = configure(app, sub=sub, clients=args.client, launcher=args.launcher, scope=scope,
+                     transport=args.transport, url=args.url, token_env=args.token_env,
+                     write=bool(getattr(args, "write", False)), dry_run=bool(getattr(args, "dry_run", False)),
+                     force=bool(getattr(args, "force", False)), lock=args.lock, env_file=args.env_file,
+                     name=args.name or _server_name(app, app_file))
+    envelope = {"ok": True, "result": done["result"]}
+    if done["warnings"]:
+        envelope["warnings"] = done["warnings"]
+    lines = [f"warning [{w['code']}]: {w['message']}" for w in done["warnings"]]
     if sub == "config":
-        lines = []
-        for c in configs:
-            lines.append(f"# {c['client']}" + (f" ({c['file'] or c['user_file']})" if c.get("file") or
-                                               c.get("user_file") else ""))
+        for c in done["result"]:
+            where = c.get("path") or c.get("file") or c.get("user_file")
+            lines.append(f"# {c['client']}" + (f" ({where})" if where else ""))
             if c.get("command"):
                 lines.append(c["command"])
-            if c.get("toml"):
-                lines.append(c["toml"].rstrip())
-            else:
-                lines.append(json.dumps({"mcpServers": {name: c["entry"]}}, indent=2))
+            lines.append(c["text"].rstrip())
+            lines += [f"# {note}" for note in c.get("notes") or []]
             lines.append("")
-        output.success({"ok": True, "result": configs}, text="\n".join(lines).rstrip())
+        output.success(envelope, text="\n".join(lines).rstrip())
         return 0
-    plans = [plan_install(c, user_scope=args.user_scope) for c in configs]
-    if args.write:
-        plans = [write_install(p) for p in plans]
-    lines = []
-    for p in plans:
-        if p.get("note"):
+    for p in done["result"]:
+        if not p.get("file"):
             lines.append(f"# {p['client']}: {p['note']}")
+            lines.append(p["text"].rstrip())
+            if p.get("command"):
+                lines.append(p["command"])
         elif not p.get("changed"):
             lines.append(f"# {p['client']}: {p['file']} already has this server")
-        elif args.write:
+        elif p.get("written"):
             lines.append(f"# {p['client']}: wrote {p['file']}" + (f" (old copy in {p['backup']})" if p.get("backup")
                                                                   else ""))
         else:
             lines += [f"# {p['client']}: would write {p['file']} (run again with --write):", p["text"].rstrip()]
-    output.success({"ok": True, "result": [{k: v for k, v in p.items() if k != "text"} for p in plans]},
-                   text="\n".join(lines))
-    del CliError
+    envelope["result"] = [{k: v for k, v in p.items() if k != "text"} for p in done["result"]]
+    output.success(envelope, text="\n".join(lines))
     return 0
 
 
