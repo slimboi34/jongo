@@ -231,3 +231,16 @@ def test_invalid_audit_args(tmp_path):
     with pytest.raises(Exception) as caught:
         app.tool(read_only=True, audit_args="values")(lambda: None)
     assert caught.value.code == "J423"
+
+
+def test_a_timed_out_call_is_recorded_twice_with_the_same_id():
+    """Review round 1 (D3): "timeout_still_running" when the caller is answered, then
+    "finished_after_timeout" with the body's final outcome, under the same id."""
+    from jongo.guard import _core as core
+
+    common = dict(server={"name": "s", "version": "1"}, surface="cli", principal="local", target=("tool", "t"),
+                  arguments={}, destructive=True, dry_run=False, duration_ms=1, output_bytes=0, record_id="abc123")
+    first = core.audit_record(outcome="timeout_still_running", **common)
+    second = core.audit_record(outcome="finished_after_timeout", final="ok", **common)
+    assert core.validate_audit(first) == [] and core.validate_audit(second) == []
+    assert first["id"] == second["id"] == "abc123" and second["final"] == "ok" and "final" not in first
