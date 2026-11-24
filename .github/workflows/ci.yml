@@ -44,6 +44,31 @@ jobs:
       - name: Run tests
         run: python -m pytest -q
 
+  # The official MCP SDK client against Jongo's MCP server (tests/test_mcp_interop.py): stdio and
+  # Streamable HTTP, in legacy, auto and 2026-07-28 modes. The SDK pulls in pydantic, starlette,
+  # httpx2 and more, so it is installed here only; the main job keeps CI's "only pytest" rule and
+  # skips that file. Nothing under jongo/ imports it.
+  interop:
+    name: MCP SDK interop
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      JONGO_EXPECT_ACCEL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: python -m pip install --upgrade pytest "mcp>=2.3,<3" -e .
+
+      - name: Run the interop tests
+        run: python -m pytest -q -rs tests/test_mcp_interop.py
+
   # Jongo with the Rust accelerator (speedups/, the jongo-speedups distribution): the wheel is
   # built from this commit and installed beside jongo. The whole suite runs accelerated
   # (tests/test_accel_select.py fails if the extension isn't really in use) and again with
