@@ -248,6 +248,11 @@ class Jongo:
         #: The mounted MCP endpoint (a jongo.mcp.McpServer) and its path, once app.mcp() is called.
         self.mcp_server = None
         self.mcp_path = None
+        #: Agent surfaces, per app: ``@app.tool`` functions by name, ``@app.resource`` by URI
+        #: (template), ``@app.prompt`` by name. See :mod:`jongo.tools`.
+        self.tools: dict = {}
+        self.resources: dict = {}
+        self.prompts: dict = {}
         self._bundle: tuple[str, str] | None = None
         self._bundle_lock = threading.Lock()
         self.monitor = Monitor()
@@ -944,6 +949,110 @@ class Jongo:
         from .admin import Admin
 
         return Admin(self, path, models=models, title=title)
+
+    def tool(self, fn=None, *, name=None, title=None, description=None, read_only=False, destructive=None,
+             idempotent=False, open_world=False, scopes=(), login_required=False, admin_required=False,
+             rate_limit=None, surfaces=("mcp", "cli"), confirm=None, examples=(), output=True):
+        """Mark a function as a tool for AI agents: an MCP tool and a command of the app's CLI.
+
+        Nothing is a tool unless it is marked. On a ``@server`` function (put ``@app.tool``
+        on top) the browser, MCP and the CLI share the one function and its guards; on a
+        plain function it is reachable by agents and the CLI only. Every call goes through
+        :func:`jongo.tools.run_tool`: scopes, guards, rate limit, argument checks, output check.
+
+        Parameters:
+            name: the tool's name (default: the function's): lowercase, digits and ``_``.
+            title, description: shown to agents (default description: the docstring). Both
+                must be text written in the source, never built from data.
+            read_only: the tool changes nothing (implies not destructive).
+            destructive: whether it destroys data. Unstated on a tool that isn't read-only
+                counts as destructive (MCP's own default) and ``jongo check`` reports ``J426``.
+                The CLI refuses a destructive command without ``--yes`` off a terminal.
+            idempotent, open_world: the other two MCP annotations.
+            scopes: what an MCP token must hold to see and call it (all of them).
+            login_required, admin_required, rate_limit: as on ``@server``, for a plain
+                function. On a ``@server`` function say them once, on ``@server`` (``J423``).
+            surfaces: ``"mcp"`` and/or ``"cli"``.
+            confirm: the CLI's question before a destructive call; ``{param}`` is filled in.
+            examples: argument dicts, shown in help and the manifest and checked by ``jongo check``.
+            output: True derives ``outputSchema`` from the return annotation, False omits it,
+                a dict is used as given. Results are checked against it (``J425``).
+
+        A parameter named ``ctx`` receives a :class:`jongo.tools.ToolContext` (progress,
+        logging, cancellation, ``dry_run``); one named ``request`` receives the request.
+
+        Example::
+
+            @app.tool(destructive=True, idempotent=True, scopes=["notes:delete"],
+                      confirm="Delete note {note}?")
+            def delete_note(note: Note) -> bool:
+                \"\"\"Delete a note permanently.\"\"\"
+                note.delete()
+                return True
+        """
+        from .tools import define_tool
+
+        def decorator(f):
+            return define_tool(self, f, name=name, title=title, description=description, read_only=read_only,
+                               destructive=destructive, idempotent=idempotent, open_world=open_world, scopes=scopes,
+                               login_required=login_required, admin_required=admin_required, rate_limit=rate_limit,
+                               surfaces=surfaces, confirm=confirm, examples=examples, output=output)
+
+        return decorator(fn) if fn is not None else decorator
+
+    def resource(self, uri: str, *, name=None, title=None, description=None, mime_type=None, scopes=(),
+                 login_required=False, admin_required=False, list=None):  # noqa: A002 - the documented name
+        """Declare an MCP resource: app data an agent can read by URI.
+
+        A URI without braces is a fixed resource (``resources/list``); ``{name}`` variables
+        make a template (``resources/templates/list``), each variable one path segment,
+        percent-decoded and checked against the parameter's type hint. The function returns
+        text (``str``), bytes (sent as base64) or JSON-able data.
+
+        Parameters:
+            uri: e.g. ``"notes://recent"`` or ``"notes://note/{note_id}"``. The schemes
+                ``jongo``, ``file``, ``http`` and ``https`` are refused (``J428``).
+            mime_type: default ``application/json`` for data, ``text/plain`` for text.
+            scopes: what an MCP token must hold to see and read it.
+            list: for a template, a function returning the concrete resources (dicts with
+                ``uri``, ``name`` and optionally ``title``/``description``) to list.
+
+        Example::
+
+            @app.resource("notes://note/{note_id}", scopes=["notes:read"])
+            def note_resource(note_id: int) -> dict:
+                \"\"\"One note by id.\"\"\"
+                return Note.get(id=note_id).to_dict()
+        """
+        from .tools import define_resource
+
+        def decorator(f):
+            return define_resource(self, f, uri, name=name, title=title, description=description,
+                                   mime_type=mime_type, scopes=scopes, login_required=login_required,
+                                   admin_required=admin_required, list=list)
+
+        return decorator
+
+    def prompt(self, fn=None, *, name=None, title=None, description=None, scopes=()):
+        """Declare an MCP prompt: a message template an agent's user can pick.
+
+        Every parameter is a ``str`` (MCP prompt arguments are text), optionally with a
+        default. Return a ``str`` (one user message) or a list of ``{"role": "user" |
+        "assistant", "content": str}``.
+
+        Example::
+
+            @app.prompt
+            def summarise_notes(topic: str, tone: str = "neutral") -> str:
+                \"\"\"Summarise the notes about a topic.\"\"\"
+                return f"Read notes://recent, then summarise what they say about {topic}."
+        """
+        from .tools import define_prompt
+
+        def decorator(f):
+            return define_prompt(self, f, name=name, title=title, description=description, scopes=scopes)
+
+        return decorator(fn) if fn is not None else decorator
 
     def mcp(self, path: str = "/_jongo/mcp", *, tools=None, act_as=None):
         """Mount an MCP endpoint, so a coding agent can inspect and call the running app.

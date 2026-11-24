@@ -1,0 +1,968 @@
+"""Agent surfaces: one definition of a tool, resource or prompt, and the one pipeline that runs a tool.
+
+    @app.tool(read_only=True, scopes=["notes:read"])
+    def list_notes(status: Literal["active", "archived"] = "active") -> list[NoteOut]:
+        \"\"\"List notes, newest first.\"\"\"
+        ...
+
+A function marked with ``@app.tool`` is reachable as an MCP tool (``jongo mcp serve``, or the
+HTTP endpoint ``app.mcp()`` mounts) and as a command of the app's agent CLI (``jongo cli``,
+or ``app.cli()``). Put ``@server`` under it as well and the browser can call it too. Whatever
+the surface, a call goes through :func:`run_tool`: the same checks, in the same order, with
+the same coded errors.
+
+Nothing is exposed unless it is marked: a function without ``@app.tool`` is not a tool of the
+app's own MCP server or CLI. ``@app.resource`` and ``@app.prompt`` declare the MCP resources
+and prompts in the same way.
+"""
+from __future__ import annotations
+
+import base64
+import contextlib
+import inspect
+import json
+import re
+import threading
+import time
+import traceback
+import typing
+import urllib.parse
+from typing import Any
+
+from .errors import HTTPError, JongoError, NotFound, app_location, classify, hint_for
+
+__all__ = ["Tool", "Resource", "Prompt", "ToolContext", "Principal", "Outcome", "Cancelled", "run_tool",
+           "RESERVED_COMMANDS", "LOCAL"]
+
+#: Names the generated CLI keeps for itself. A tool may still be called one of them; the CLI
+#: then reaches it only through ``call NAME`` (``jongo check`` says so).
+RESERVED_COMMANDS = ("list", "describe", "schema", "manifest", "call", "agents_md", "help", "version")
+SURFACES = ("mcp", "cli")
+_NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+#: MCP's log levels, least to most severe.
+LOG_LEVELS = ("debug", "info", "notice", "warning", "error", "critical", "alert", "emergency")
+_PY_LEVELS = {"debug": 10, "info": 20, "notice": 25, "warning": 30, "error": 40, "critical": 50, "alert": 50,
+              "emergency": 50}
+
+
+class Cancelled(JongoError):
+    """Raised by :meth:`ToolContext.check_cancelled` once the caller has cancelled the call."""
+
+    code = "J431"
+
+
+# ------------------------------------------------------------------------------ principal --
+
+
+class Principal:
+    """Who is calling a tool: a name, the scopes held, and the user a call runs as.
+
+    The local CLI and ``jongo mcp`` over stdio hold every scope (``"*"``); an MCP token holds
+    the scopes it was given in ``app.mcp(tokens=...)``. ``user`` is a user object, a username
+    (looked up when a call needs it), or None for anonymous.
+
+    Example::
+
+        Principal("ci-bot", scopes=["notes:read"], user="agent")
+    """
+
+    __slots__ = ("name", "scopes", "user", "kind")
+
+    def __init__(self, name: str, scopes=(), user=None, *, kind: str = "token"):
+        self.name = str(name)
+        self.scopes = frozenset(str(s) for s in scopes)
+        self.user = user
+        self.kind = kind
+
+    def holds(self, scope: str) -> bool:
+        """Whether this principal holds ``scope`` (``"*"`` holds them all)."""
+        return "*" in self.scopes or scope in self.scopes
+
+    def missing(self, scopes) -> list[str]:
+        """The scopes in ``scopes`` this principal doesn't hold."""
+        return [s for s in scopes if not self.holds(s)]
+
+    def __repr__(self):
+        return f"<Principal {self.name} scopes={sorted(self.scopes)}>"
+
+
+#: The operator on their own machine: every scope, anonymous unless a user is named.
+LOCAL = Principal("local", ("*",), kind="local")
+
+
+def resolve_user(user):
+    """A user object for ``user``: itself, or the ``auth.User`` with that username (None if none)."""
+    if user is None or not isinstance(user, str):
+        return user
+    from . import auth
+
+    return auth.User.filter(username=user).first()
+
+
+# --------------------------------------------------------------------------------- context --
+
+
+class ToolContext:
+    """What a tool sees of the call it is running in. Take it as a parameter named ``ctx``.
+
+    ``progress()`` and ``log()`` reach an MCP client that asked for them; elsewhere they are
+    no-ops (the CLI shows progress on a terminal). A cancelled call can't be stopped from
+    outside a Python thread, so a long tool checks ``ctx.cancelled`` or calls
+    ``ctx.check_cancelled()`` as it goes.
+
+    Attributes:
+        surface: ``"mcp"``, ``"cli"`` or ``"rpc"`` (the browser).
+        request: the request the call carries (a local stand-in outside HTTP).
+        principal: the :class:`Principal`, or None for a browser call.
+        dry_run: True under ``--dry-run``: the tool is not called, but a tool that is asked to
+            describe what it would do can read it.
+
+    Example::
+
+        @app.tool(read_only=True)
+        def export_notes(ctx) -> dict:
+            \"\"\"Export every note.\"\"\"
+            notes = list(Note.all())
+            for i, note in enumerate(notes):
+                ctx.check_cancelled()
+                ctx.progress(i + 1, len(notes), f"exported {note.title}")
+            return {"notes": [n.to_dict() for n in notes]}
+    """
+
+    #: The most progress notifications sent per second for one call.
+    MAX_PROGRESS_PER_SECOND = 10
+
+    def __init__(self, *, surface: str, request=None, principal: Principal | None = None, dry_run: bool = False,
+                 emit=None, progress_token=None, log_level: str | None = None, cancel: threading.Event | None = None,
+                 on_progress=None):
+        self.surface = surface
+        self.request = request
+        self.principal = principal
+        self.dry_run = bool(dry_run)
+        self._emit = emit
+        self._token = progress_token
+        self._log_level = log_level if log_level in LOG_LEVELS else None
+        self._cancel = cancel if cancel is not None else threading.Event()
+        self._on_progress = on_progress
+        self._last = None          # the last progress value accepted
+        self._sent_at = float("-inf")
+        self._pending = None       # a progress update held back by the rate cap
+        self._lock = threading.Lock()
+
+    @property
+    def cancelled(self) -> bool:
+        """True once the caller has cancelled this call (or disconnected)."""
+        return self._cancel.is_set()
+
+    def check_cancelled(self) -> None:
+        """Raise :class:`Cancelled` (``J431``) if the call has been cancelled."""
+        if self._cancel.is_set():
+            raise Cancelled("the call was cancelled", code="J431")
+
+    def progress(self, done, total=None, message: str | None = None) -> None:
+        """Report progress: ``done`` of ``total`` (either may be a float), with an optional message.
+
+        A value that doesn't increase is dropped, and at most ten updates a second are sent
+        (the last one before the result always is).
+        """
+        if isinstance(done, bool) or not isinstance(done, (int, float)):
+            return
+        with self._lock:
+            if self._last is not None and done <= self._last:
+                return
+            self._last = done
+            params: dict[str, Any] = {"progress": done}
+            if isinstance(total, (int, float)) and not isinstance(total, bool):
+                params["total"] = total
+            if message is not None:
+                params["message"] = _clean(str(message))[:500]
+            now = time.monotonic()
+            if now - self._sent_at < 1.0 / self.MAX_PROGRESS_PER_SECOND:
+                self._pending = params
+                return
+            self._sent_at, self._pending = now, None
+        self._send_progress(params)
+
+    def flush(self) -> None:
+        """Send a progress update the rate cap held back. Called before the result goes out."""
+        with self._lock:
+            params, self._pending = self._pending, None
+        if params is not None:
+            self._send_progress(params)
+
+    def _send_progress(self, params: dict) -> None:
+        if self._on_progress is not None:
+            try:
+                self._on_progress(params)
+            except Exception:
+                pass
+        if self._emit is not None and self._token is not None and not self._cancel.is_set():
+            self._emit({"jsonrpc": "2.0", "method": "notifications/progress",
+                        "params": {"progressToken": self._token, **params}})
+
+    def log(self, level: str, message: str, **data) -> None:
+        """Write to Jongo's log and, if the MCP client asked for this level, send it as a notification.
+
+        ``level`` is one of MCP's: debug, info, notice, warning, error, critical, alert,
+        emergency. The message and data pass through the log redactor first.
+        """
+        from . import log as jlog
+        from .monitor import redact
+
+        level = level if level in LOG_LEVELS else "info"
+        text = redact(str(message), 2000)
+        safe = {str(k): redact(str(v), 500) for k, v in data.items()}
+        jlog.get_logger("tools").log(_PY_LEVELS[level], text, extra=jlog.fields(surface=self.surface, **safe))
+        if self._emit is None or self._log_level is None or self._cancel.is_set():
+            return
+        if LOG_LEVELS.index(level) < LOG_LEVELS.index(self._log_level):
+            return
+        payload: dict[str, Any] = {"message": text}
+        if safe:
+            payload["data"] = safe
+        self._emit({"jsonrpc": "2.0", "method": "notifications/message",
+                    "params": {"level": level, "logger": "jongo", "data": payload}})
+
+
+# ----------------------------------------------------------------------------------- tools --
+
+
+def _clean(text: str) -> str:
+    """Remove control characters (keeping newlines and tabs) from text that goes to an agent."""
+    return _CONTROL.sub("", text)
+
+
+def _where(fn) -> tuple[str | None, int | None]:
+    code = getattr(fn, "__code__", None)
+    return (code.co_filename, code.co_firstlineno) if code is not None else (None, None)
+
+
+def _invalid(fn, message: str, hint: str | None = None, code: str = "J423") -> JongoError:
+    file, line = _where(fn)
+    return JongoError(message, code=code, hint=hint, file=file, line=line)
+
+
+def _text_option(fn, value, what: str, code: str = "J423") -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise _invalid(fn, f"{what} must be a str written in the source, not {type(value).__name__}",
+                       "descriptions are source code: write the text in the decorator or the docstring, "
+                       "never build it from data", code)
+    return _clean(value).strip()
+
+
+def _description(fn, given) -> str:
+    text = _text_option(fn, given, "description=")
+    if text is None:
+        doc = inspect.getdoc(fn)
+        text = _clean(doc).strip() if isinstance(doc, str) else ""
+    return text
+
+
+class Tool:
+    """One function marked with ``@app.tool``: its MCP description and its CLI command.
+
+    You get one from ``app.tools[name]`` (or ``fn.tool``); ``@app.tool`` builds it.
+    """
+
+    def __init__(self, app, function, *, name: str, title: str | None, description: str, read_only: bool,
+                 destructive: bool | None, idempotent: bool, open_world: bool, scopes, surfaces, confirm: str | None,
+                 examples, output, implicit: bool = False):
+        self.app = app
+        #: The :class:`jongo.rpc.ServerFunction` that validates and runs the call.
+        self.function = function
+        self.name = name
+        self.title = title
+        self.description = description
+        self.read_only = bool(read_only)
+        self.destructive = destructive
+        self.idempotent = bool(idempotent)
+        self.open_world = bool(open_world)
+        self.scopes = tuple(scopes)
+        self.surfaces = tuple(surfaces)
+        self.confirm = confirm
+        self.examples = [dict(e) for e in examples]
+        self.output = output
+        #: True for an unmarked ``@server`` function the 0.6.0 developer server exposes.
+        self.implicit = implicit
+
+    @property
+    def id(self) -> str:
+        return self.function.id
+
+    @property
+    def fn(self):
+        return self.function.fn
+
+    @property
+    def is_destructive(self) -> bool:
+        """Read-only tools aren't; a tool that doesn't say (``destructive=None``) is."""
+        return not self.read_only and self.destructive is not False
+
+    @property
+    def stated(self) -> bool:
+        """Whether the definition says if the tool is destructive (``jongo check`` wants it to: J426)."""
+        return self.read_only or self.destructive is not None
+
+    def annotations(self) -> dict:
+        """The four MCP annotations, always explicit."""
+        return {"readOnlyHint": self.read_only, "destructiveHint": self.is_destructive,
+                "idempotentHint": self.idempotent, "openWorldHint": self.open_world}
+
+    def input_schema(self) -> dict:
+        from .schema import function_schema
+
+        return function_schema(self.function)
+
+    def value_schema(self) -> dict | None:
+        """The schema of the value the function returns, unwrapped (None: no promise)."""
+        if self.output is False or self.implicit:
+            return None
+        if isinstance(self.output, dict):
+            return self.output
+        from .schema import output_schema
+
+        return output_schema(self.function)
+
+    def wraps(self) -> bool | None:
+        """Whether results go out as ``{"result": value}``: True/False by the schema, None to decide per value."""
+        schema = self.value_schema()
+        if schema is None:
+            return None
+        return not (schema.get("type") == "object" and "anyOf" not in schema)
+
+    def output_schema(self) -> dict | None:
+        """The MCP ``outputSchema``: the value's schema, wrapped when the value isn't an object."""
+        schema = self.value_schema()
+        if schema is None:
+            return None
+        if self.wraps():
+            return {"type": "object", "properties": {"result": schema}, "required": ["result"]}
+        return schema
+
+    def summary(self) -> str:
+        return self.description.strip().splitlines()[0] if self.description.strip() else ""
+
+    def describe(self) -> dict:
+        """Name, description, schemas, annotations and the rest, as data (for ``describe`` and the manifest)."""
+        return {
+            "name": self.name, "title": self.title, "description": self.description,
+            "function": self.id, "scopes": list(self.scopes), "surfaces": list(self.surfaces),
+            "annotations": self.annotations(), "destructive": self.is_destructive, "stated": self.stated,
+            "login_required": bool(self.function.login_required),
+            "admin_required": bool(self.function.admin_required),
+            "rate_limit": str(self.function.rate_limit) if self.function.rate_limit is not None else None,
+            "confirm": self.confirm, "examples": self.examples,
+            "input_schema": self.input_schema(), "output_schema": self.output_schema(),
+        }
+
+    def __repr__(self):
+        return f"<tool {self.name}>"
+
+
+def define_tool(app, fn, *, name=None, title=None, description=None, read_only=False, destructive=None,
+                idempotent=False, open_world=False, scopes=(), login_required=False, admin_required=False,
+                rate_limit=None, surfaces=SURFACES, confirm=None, examples=(), output=True):
+    """What ``@app.tool`` does; see :meth:`jongo.Jongo.tool`."""
+    from .rpc import ServerFunction
+
+    target = fn.fn if isinstance(fn, ServerFunction) else fn
+    if not callable(target) or not hasattr(target, "__code__"):
+        raise JongoError(f"@app.tool decorates a function, not {type(fn).__name__}", code="J423",
+                         hint="put @app.tool directly above a def (or above @server)")
+    if isinstance(fn, ServerFunction):
+        if fn.tool is not None:
+            raise _invalid(target, f"{target.__name__}() is already a tool ({fn.tool.name})")
+        given = [k for k, v in (("login_required", login_required), ("admin_required", admin_required),
+                                ("rate_limit", rate_limit)) if v]
+        if given and fn.registered:
+            raise _invalid(target, f"{', '.join(given)} given to @app.tool on {target.__name__}(), which is "
+                                   "also @server", "say it once, on @server: the browser and agents share the guards")
+        function = fn
+    else:
+        function = ServerFunction(target, login_required=login_required, admin_required=admin_required,
+                                  rate_limit=rate_limit, register=False)
+    name = target.__name__ if name is None else name
+    if not isinstance(name, str) or not _NAME.fullmatch(name):
+        raise _invalid(target, f"tool name {name!r} isn't valid: use lowercase letters, digits and _, "
+                               "starting with a letter, at most 64 characters", "e.g. name=\"add_note\"")
+    if name.startswith("jongo_"):
+        raise _invalid(target, f"tool name {name!r} starts with jongo_, which the framework's own tools use")
+    existing = app.tools.get(name)
+    if existing is not None and existing.fn is not target:
+        file, line = _where(existing.fn)
+        raise _invalid(target, f"two tools are called {name!r} (the other is at {file}:{line})",
+                       "give one of them name=\"...\"")
+    if read_only and destructive:
+        raise _invalid(target, f"{name}: read_only=True and destructive=True contradict each other")
+    if destructive is not None and not isinstance(destructive, bool):
+        raise _invalid(target, f"{name}: destructive= must be True, False or left out")
+    title = _text_option(target, title, "title=")
+    text = _description(target, description)
+    confirm = _text_option(target, confirm, "confirm=")
+    if isinstance(scopes, str):
+        scopes = [scopes]
+    if not all(isinstance(s, str) and s and not s.isspace() for s in scopes):
+        raise _invalid(target, f"{name}: scopes= takes a list of scope names, e.g. [\"notes:read\"]")
+    if isinstance(surfaces, str):
+        surfaces = [surfaces]
+    bad = [s for s in surfaces if s not in SURFACES]
+    if bad or not surfaces:
+        raise _invalid(target, f"{name}: surfaces= takes \"mcp\" and/or \"cli\", not {bad or 'nothing'}")
+    if not all(isinstance(e, dict) for e in examples):
+        raise _invalid(target, f"{name}: each of examples= is a dict of arguments, e.g. {{\"title\": \"Buy milk\"}}")
+    if not (output is True or output is False or isinstance(output, dict)):
+        raise _invalid(target, f"{name}: output= is True, False or a JSON Schema dict")
+    if function.ctx_param is None and "ctx" in function.signature.parameters:
+        function.ctx_param = "ctx"
+    tool = Tool(app, function, name=name, title=title, description=text, read_only=read_only,
+                destructive=destructive, idempotent=idempotent, open_world=open_world, scopes=scopes,
+                surfaces=surfaces, confirm=confirm, examples=examples, output=output)
+    function.tool = tool
+    app.tools[name] = tool
+    return function
+
+
+def implicit_tool(app, function, name: str) -> Tool:
+    """A Tool for an unmarked ``@server`` function the developer server (``jongo mcp``) exposes."""
+    doc = inspect.getdoc(function.fn)
+    notes = []
+    if function.admin_required:
+        notes.append("Admins only.")
+    elif function.login_required:
+        notes.append("Requires a signed-in user.")
+    if function.rate_limit is not None:
+        notes.append(f"Rate limit: {function.rate_limit}.")
+    description = " ".join(part for part in (_clean(doc).strip() if doc else f"The app's server function "
+                                             f"{function.id}.", *notes) if part)
+    return Tool(app, function, name=name, title=function.fn.__name__.replace("_", " ").capitalize(),
+                description=description, read_only=False, destructive=None, idempotent=False, open_world=False,
+                scopes=(), surfaces=SURFACES, confirm=None, examples=(), output=False, implicit=True)
+
+
+# -------------------------------------------------------------------------------- pipeline --
+
+
+class Outcome:
+    """The result of :func:`run_tool`: ``ok`` and ``value``, or ``ok=False`` and ``error``.
+
+    ``error`` is ``{code, type, message, hint, status, errors, retry_after, explain}`` (the keys
+    that apply). Each surface renders it its own way: an MCP tool error, the CLI's envelope and
+    exit status.
+    """
+
+    __slots__ = ("ok", "value", "error", "dry_run")
+
+    def __init__(self, ok: bool, value=None, error: dict | None = None, dry_run: bool = False):
+        self.ok, self.value, self.error, self.dry_run = ok, value, error, dry_run
+
+    def __repr__(self):
+        return f"<Outcome ok {self.value!r}>" if self.ok else f"<Outcome error {self.error.get('code')}>"
+
+
+def local_request(app, method: str = "POST", path: str = "/_jongo/mcp"):
+    """A request standing in for one, for calls that don't come over HTTP (stdio, the CLI)."""
+    import io
+
+    from .http import IN_PROCESS_HOST, Request
+
+    path, _, query = path.partition("?")
+    environ = {
+        "REQUEST_METHOD": method, "PATH_INFO": path.encode("utf-8").decode("latin-1"), "QUERY_STRING": query,
+        "SERVER_NAME": "mcp.local", "SERVER_PORT": "80", "SERVER_PROTOCOL": "HTTP/1.1", "HTTP_HOST": "mcp.local",
+        "REMOTE_ADDR": "127.0.0.1", "wsgi.input": io.BytesIO(b""), "wsgi.url_scheme": "http",
+        "wsgi.errors": io.StringIO(), "CONTENT_LENGTH": "0", "CONTENT_TYPE": "",
+        IN_PROCESS_HOST: "mcp.local",  # made up in-process: the app's Host check lets it through
+    }
+    request = Request(environ, app)
+    app._load_session(request)
+    return request
+
+
+def detail_for(app, detail: bool | None) -> bool:
+    """Whether errors from the app's own code show their message and location (dev mode only)."""
+    return app._status_open() if detail is None else bool(detail)
+
+
+def failure(app, exc: BaseException, detail: bool, *, surface: str = "mcp") -> dict:
+    """The error dict for an exception: what a browser would be told, plus the code and hint.
+
+    In production an exception from the app's own code says only "Server error" and its code;
+    in dev the message, file, line and (redacted) traceback are added.
+    """
+    from .monitor import redact
+
+    code, hint = classify(exc)
+    expected = isinstance(exc, HTTPError) or type(exc).__name__ == "ValidationError" or code in (
+        "J425", "J430", "J431", "J423", "J424")
+    if code == "J000":
+        code, hint = "J407", hint_for("J407")
+    error: dict[str, Any] = {"code": code, "type": type(exc).__name__}
+    if expected or detail:
+        message = getattr(exc, "message", None)
+        error["message"] = message if isinstance(message, str) else str(exc)
+        if not expected:
+            error["message"] = redact(error["message"], 2000)
+        if hint:
+            error["hint"] = hint
+    else:  # production, and the app's own code raised: say no more than a browser would be told
+        error["message"] = "Server error"
+    errors = getattr(exc, "errors", None)
+    if isinstance(errors, dict):
+        error["errors"] = {str(k): str(v) for k, v in errors.items()}
+    status = getattr(exc, "status", None)
+    if isinstance(status, int):
+        error["status"] = status
+    elif not expected:
+        error["status"] = 500
+    if getattr(exc, "retry_after", None):
+        error["retry_after"] = exc.retry_after
+    if detail and not expected:
+        file, line = app_location(exc, app.root)
+        if file:
+            error["file"], error["line"] = file, line
+        error["traceback"] = redact("".join(traceback.format_exception(exc))[-4000:], 4000)
+    error["explain"] = f"jongo explain {code}"
+    if not expected:
+        try:
+            app.monitor.record_error(exc, rid=None, method=surface.upper(), path="/_jongo/mcp", root=app.root,
+                                     code=code, hint=hint)
+        except Exception:
+            pass
+    return error
+
+
+def _shown_arguments(function, bound) -> dict:
+    """The coerced arguments as JSON, for ``--dry-run``: a model row appears as its id."""
+    from .vdom import to_json_data
+
+    out = {}
+    for name, value in bound.arguments.items():
+        if (function.wants_request and name == "request") or name == function.ctx_param:
+            continue
+        if hasattr(value, "_meta") and hasattr(value, "pk"):
+            out[name] = value.pk
+            continue
+        try:
+            out[name] = to_json_data(value, name)
+        except Exception:
+            out[name] = str(value)
+    return out
+
+
+def run_tool(app, tool: Tool, arguments: dict, *, request, principal: Principal, surface: str,
+             ctx: ToolContext | None = None, dry_run: bool = False, detail: bool | None = None) -> Outcome:
+    """Run one tool call through every check, in order, and return its :class:`Outcome`.
+
+    The order (each step can refuse; none is skipped on any surface):
+
+    1. the tool is offered on this surface;
+    2. the principal holds every scope the tool needs (``J424``);
+    3. ``login_required`` / ``admin_required`` against the user (``J208`` / ``J209``);
+    4. the rate limit, on the same counter a browser call uses (only checked, not spent, in a dry run);
+    5. the arguments: unknown names (``J404``), each value coerced (``J403``), a ``forms.Schema``
+       cleaned, a model loaded (``J411``);
+    6. ``dry_run``: stop here, returning the coerced arguments;
+    7. the call itself, with ``ctx``;
+    8. the result made JSON (``J430``) and checked against the output schema (``J425``).
+
+    Parameters:
+        request: the request the call carries; its ``user`` must already be set.
+        principal: who is calling.
+        surface: ``"mcp"`` or ``"cli"``.
+
+    Example::
+
+        outcome = run_tool(app, app.tools["add_note"], {"data": {"title": "Buy milk"}},
+                           request=local_request(app), principal=LOCAL, surface="cli")
+        outcome.ok, outcome.value
+    """
+    from .http import Response
+    from .ratelimit import check as _check_rate
+    from .schema import conforms
+    from .vdom import to_json_data
+
+    function = tool.function
+    detail = detail_for(app, detail)
+    try:
+        if surface not in tool.surfaces:
+            raise HTTPError(404, f"no tool named {tool.name!r}", code="J421")
+        missing = principal.missing(tool.scopes)
+        if missing:
+            raise HTTPError(403, f"{tool.name} needs the scope(s) {', '.join(missing)}, which this caller doesn't "
+                                 "hold", code="J424")
+        function.check_access(request)
+        if function.rate_limit is not None:
+            identities = None
+            if principal.kind == "token" and getattr(request, "user", None) is None:
+                from .ratelimit import _address
+
+                identities = [f"token:{principal.name}", f"ip:{_address(request)}"]
+            _check_rate(request, function.rate_limit, f"@server {function.id}", identities=identities,
+                        peek=dry_run)
+        if not isinstance(arguments, dict):
+            raise HTTPError(400, f"the arguments of {tool.name} must be an object", code="J404")
+        if ctx is None:
+            ctx = ToolContext(surface=surface, request=request, principal=principal, dry_run=dry_run)
+        bound = function.bind(request, [], arguments, ctx)
+        if dry_run:
+            return Outcome(True, _shown_arguments(function, bound), dry_run=True)
+        result = function.call(bound)
+        ctx.flush()
+        if isinstance(result, Response):
+            location = result.headers.get("Location")
+            if not location:
+                raise HTTPError(500, "a tool can return data or redirect(), not other responses", code="J408")
+            result = {"redirect": location}
+        try:
+            value = to_json_data(result, f"{tool.name}() result")
+        except JongoError as exc:
+            raise JongoError(f"{tool.name}() returned something that isn't JSON: {exc}", code="J430",
+                             hint=hint_for("J430")) from None
+        schema = tool.value_schema()
+        if schema is not None:
+            problems = conforms(value, schema)
+            if problems:
+                if detail:
+                    message = f"{tool.name}() returned a value its output schema doesn't allow: {problems[0]}"
+                else:
+                    from . import log as jlog
+
+                    jlog.get_logger("tools").error("tool %s returned a value its output schema doesn't allow: %s",
+                                                   tool.name, problems[0], extra=jlog.fields(code="J425"))
+                    message = "Server error"
+                raise JongoError(message, code="J425", hint=hint_for("J425") if detail else None)
+        return Outcome(True, value)
+    except Exception as exc:  # noqa: BLE001 - every failure becomes data
+        return Outcome(False, error=failure(app, exc, detail, surface=surface))
+
+
+# ------------------------------------------------------------------------------- resources --
+
+_RESERVED_SCHEMES = ("jongo", "file", "http", "https")
+_VARIABLE = re.compile(r"\{([^{}]*)\}")
+_SCHEME = re.compile(r"([a-zA-Z][a-zA-Z0-9+.\-]*):")
+
+
+class Resource:
+    """One ``@app.resource``: a fixed URI, or a URI template with ``{name}`` variables."""
+
+    def __init__(self, app, fn, uri: str, *, name: str, title, description: str, mime_type, scopes, login_required,
+                 admin_required, lister, variables: list[str]):
+        self.app = app
+        self.fn = fn
+        self.uri = uri
+        self.name = name
+        self.title = title
+        self.description = description
+        self.mime_type = mime_type
+        self.scopes = tuple(scopes)
+        self.login_required = bool(login_required or admin_required)
+        self.admin_required = bool(admin_required)
+        self.lister = lister
+        self.variables = variables
+        parts, last = [], 0
+        for match in _VARIABLE.finditer(uri):
+            parts.append(re.escape(uri[last:match.start()]))
+            parts.append(f"(?P<{match.group(1)}>[^/]+)")
+            last = match.end()
+        parts.append(re.escape(uri[last:]))
+        self._pattern = re.compile("".join(parts), re.DOTALL)
+
+    @property
+    def is_template(self) -> bool:
+        return bool(self.variables)
+
+    def match(self, uri: str) -> dict | None:
+        """The variables of ``uri`` (percent-decoded once), or None if it isn't this resource."""
+        if not self.is_template:
+            return {} if uri == self.uri else None
+        found = self._pattern.fullmatch(uri)
+        if found is None:
+            return None
+        return {k: urllib.parse.unquote(v) for k, v in found.groupdict().items()}
+
+    def listing(self) -> dict:
+        out: dict[str, Any] = {("uriTemplate" if self.is_template else "uri"): self.uri, "name": self.name}
+        if self.title:
+            out["title"] = self.title
+        if self.description:
+            out["description"] = self.description
+        out["mimeType"] = self.mime_type or "application/json"
+        return out
+
+    def read(self, uri: str, raw: dict, request) -> list[dict]:
+        """Run the function for ``uri`` and return MCP ``contents``. Raises coded errors."""
+        from .rpc import coerce
+        from .vdom import to_json_data
+
+        if self.login_required and not getattr(request, "user", None):
+            raise HTTPError(401, "Please log in first", code="J208")
+        if self.admin_required and not getattr(getattr(request, "user", None), "is_admin", False):
+            raise HTTPError(403, "Admins only", code="J209")
+        try:
+            hints = typing.get_type_hints(self.fn)
+        except Exception:
+            hints = {}
+        kwargs = {}
+        for name in self.variables:
+            hint = hints.get(name, str)
+            value = raw[name]
+            if hint is bool:  # text from the URI; coerce() already reads digits as numbers
+                value = {"true": True, "false": False}.get(value.lower(), value)
+            kwargs[name] = coerce(value, hint, name)
+        params = inspect.signature(self.fn).parameters
+        if "request" in params and "request" not in kwargs:
+            kwargs["request"] = request
+        result = self.fn(**kwargs)
+        if inspect.isawaitable(result):
+            from .rpc import _run_sync
+
+            result = _run_sync(result)
+        if isinstance(result, str):
+            return [{"uri": uri, "mimeType": self.mime_type or "text/plain", "text": result}]
+        if isinstance(result, (bytes, bytearray)):
+            return [{"uri": uri, "mimeType": self.mime_type or "application/octet-stream",
+                     "blob": base64.b64encode(bytes(result)).decode("ascii")}]
+        try:
+            data = to_json_data(result, f"{self.name}() result")
+        except JongoError as exc:
+            raise JongoError(f"resource {self.uri} returned something that isn't JSON: {exc}", code="J430") from None
+        return [{"uri": uri, "mimeType": self.mime_type or "application/json",
+                 "text": json.dumps(data, ensure_ascii=False, indent=2)}]
+
+
+def _template_overlap(a: str, b: str) -> bool:
+    """Whether two URI templates can match one URI (a variable is one or more non-/ characters)."""
+    def tokens(template):
+        out, last = [], 0
+        for match in _VARIABLE.finditer(template):
+            out.extend(template[last:match.start()])
+            out += [ANY, STAR]
+            last = match.end()
+        out.extend(template[last:])
+        return out
+
+    ANY, STAR = object(), object()  # noqa: N806 - sentinels: one non-/ character; zero or more of them
+    p, q = tokens(a), tokens(b)
+    alphabet = {t for t in p + q if isinstance(t, str)} | {"/", "\x00"}
+
+    def closure(tokens_, states):
+        out, todo = set(states), list(states)
+        while todo:
+            i = todo.pop()
+            if i < len(tokens_) and tokens_[i] is STAR and i + 1 not in out:
+                out.add(i + 1)
+                todo.append(i + 1)
+        return frozenset(out)
+
+    def step(tokens_, states, char):
+        nxt = set()
+        for i in states:
+            if i >= len(tokens_):
+                continue
+            t = tokens_[i]
+            if t is ANY and char != "/":
+                nxt.add(i + 1)
+            elif t is STAR and char != "/":
+                nxt.add(i)
+            elif isinstance(t, str) and t == char:
+                nxt.add(i + 1)
+        return closure(tokens_, nxt)
+
+    start = (closure(p, {0}), closure(q, {0}))
+    seen, todo = {start}, [start]
+    while todo:
+        sp, sq = todo.pop()
+        if len(p) in sp and len(q) in sq:
+            return True
+        for char in alphabet:
+            pair = (step(p, sp, char), step(q, sq, char))
+            if pair[0] and pair[1] and pair not in seen:
+                seen.add(pair)
+                todo.append(pair)
+    return False
+
+
+def define_resource(app, fn, uri, *, name=None, title=None, description=None, mime_type=None, scopes=(),
+                    login_required=False, admin_required=False, list=None):  # noqa: A002 - the documented name
+    """What ``@app.resource`` does; see :meth:`jongo.Jongo.resource`."""
+    def bad(message, hint=None):
+        return _invalid(fn, message, hint, code="J428")
+
+    if not callable(fn) or not hasattr(fn, "__code__"):
+        raise JongoError("@app.resource decorates a function", code="J428")
+    if not isinstance(uri, str) or not uri:
+        raise bad("@app.resource needs a URI, e.g. @app.resource(\"notes://recent\")")
+    scheme = _SCHEME.match(uri)
+    if scheme is None:
+        raise bad(f"resource URI {uri!r} has no scheme", "name app data with a scheme of its own: notes://recent")
+    if scheme.group(1).lower() in _RESERVED_SCHEMES:
+        raise bad(f"resource URI {uri!r} uses the scheme {scheme.group(1)}:, which is reserved",
+                  "a resource names app data, not a path or URL to fetch: use a scheme such as notes://")
+    variables = []
+    for match in _VARIABLE.finditer(uri):
+        var = match.group(1)
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", var):
+            raise bad(f"resource URI {uri!r}: {{{var}}} isn't supported; only simple {{name}} variables are",
+                      "RFC 6570 level 1 only: {note_id}, not {+path} or {?query}")
+        if var in variables:
+            raise bad(f"resource URI {uri!r} uses {{{var}}} twice")
+        variables.append(var)
+    if _VARIABLE.sub("", uri).count("{") or _VARIABLE.sub("", uri).count("}"):
+        raise bad(f"resource URI {uri!r} has a stray brace")
+    params = [p for p in inspect.signature(fn).parameters.values() if p.name != "request"]
+    names = [p.name for p in params]
+    if any(p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD) for p in params):
+        raise bad(f"{fn.__name__}(): a resource function takes the URI's variables by name, not *args/**kwargs")
+    if sorted(names) != sorted(variables):
+        raise bad(f"{fn.__name__}() takes {names or 'no parameters'} but {uri!r} has the variables "
+                  f"{variables or 'none'}", "each {variable} is a parameter, and each parameter a {variable}")
+    if list is not None and not variables:
+        raise bad(f"list= is for a template (a URI with {{variables}}); {uri!r} is a fixed resource")
+    if list is not None and not callable(list):
+        raise bad("list= takes a function returning the concrete resources")
+    name = fn.__name__ if name is None else name
+    if not isinstance(name, str) or not name:
+        raise bad("name= must be a non-empty str")
+    if isinstance(scopes, str):
+        scopes = [scopes]
+    if mime_type is not None and not isinstance(mime_type, str):
+        raise bad("mime_type= must be a str such as \"application/json\"")
+    if uri in app.resources and app.resources[uri].fn is not fn:
+        raise bad(f"two resources have the URI {uri!r}")
+    if variables:
+        for other in app.resources.values():
+            if other.is_template and other.fn is not fn and _template_overlap(uri, other.uri):
+                raise bad(f"the templates {uri!r} and {other.uri!r} can match the same URI",
+                          "make the fixed text differ, e.g. notes://note/{id} and notes://tag/{name}")
+    resource = Resource(app, fn, uri, name=_clean(name), title=_text_option(fn, title, "title=", "J428"),
+                        description=_description_for(fn, description, "J428"), mime_type=mime_type, scopes=scopes,
+                        login_required=login_required, admin_required=admin_required, lister=list,
+                        variables=variables)
+    try:
+        hints = typing.get_type_hints(fn)
+    except Exception:
+        hints = {}
+    from .rpc import _uncheckable
+
+    for var in variables:
+        problem = _uncheckable(hints.get(var, str), deferred_ok=True)
+        if problem:
+            raise bad(f"{fn.__name__}(): can't check the variable {var} of type {problem}",
+                      "annotate it with str, int, float, bool, a Literal, an Enum or another type Jongo checks")
+    app.resources[uri] = resource
+    return fn
+
+
+def _description_for(fn, given, code: str) -> str:
+    text = _text_option(fn, given, "description=", code)
+    if text is None:
+        doc = inspect.getdoc(fn)
+        text = _clean(doc).strip() if isinstance(doc, str) else ""
+    return text
+
+
+# --------------------------------------------------------------------------------- prompts --
+
+
+class Prompt:
+    """One ``@app.prompt``: a named message template with string arguments."""
+
+    def __init__(self, app, fn, *, name: str, title, description: str, scopes, arguments: list[dict]):
+        self.app = app
+        self.fn = fn
+        self.name = name
+        self.title = title
+        self.description = description
+        self.scopes = tuple(scopes)
+        self.arguments = arguments
+
+    def listing(self) -> dict:
+        out: dict[str, Any] = {"name": self.name}
+        if self.title:
+            out["title"] = self.title
+        if self.description:
+            out["description"] = self.description
+        out["arguments"] = [dict(a) for a in self.arguments]
+        return out
+
+    def get(self, arguments: dict) -> dict:
+        """Render the prompt: ``{"description", "messages": [...]}``. Raises J422 for bad arguments."""
+        if not isinstance(arguments, dict):
+            raise JongoError(f"the arguments of prompt {self.name!r} must be an object", code="J422")
+        known = {a["name"] for a in self.arguments}
+        unknown = sorted(set(arguments) - known)
+        if unknown:
+            raise JongoError(f"prompt {self.name!r} has no argument(s) {', '.join(map(repr, unknown))}", code="J422")
+        missing = [a["name"] for a in self.arguments if a["required"] and a["name"] not in arguments]
+        if missing:
+            raise JongoError(f"prompt {self.name!r} needs the argument(s) {', '.join(missing)}", code="J422")
+        if not all(isinstance(v, str) for v in arguments.values()):
+            raise JongoError(f"prompt arguments are text; {self.name!r} was sent another type", code="J422")
+        result = self.fn(**arguments)
+        if isinstance(result, str):
+            messages = [{"role": "user", "content": result}]
+        elif isinstance(result, list):
+            messages = result
+        else:
+            raise JongoError(f"prompt {self.name!r} must return a str or a list of messages", code="J428")
+        out = []
+        for message in messages:
+            if not (isinstance(message, dict) and message.get("role") in ("user", "assistant")
+                    and isinstance(message.get("content"), str)):
+                raise JongoError(f"prompt {self.name!r} returned a message that isn't "
+                                 "{\"role\": \"user\" | \"assistant\", \"content\": str}", code="J428")
+            out.append({"role": message["role"], "content": {"type": "text", "text": message["content"]}})
+        result_out: dict[str, Any] = {"messages": out}
+        if self.description:
+            result_out["description"] = self.description
+        return result_out
+
+
+def define_prompt(app, fn, *, name=None, title=None, description=None, scopes=()):
+    """What ``@app.prompt`` does; see :meth:`jongo.Jongo.prompt`."""
+    def bad(message, hint=None):
+        return _invalid(fn, message, hint, code="J428")
+
+    if not callable(fn) or not hasattr(fn, "__code__"):
+        raise JongoError("@app.prompt decorates a function", code="J428")
+    name = fn.__name__ if name is None else name
+    if not isinstance(name, str) or not _NAME.fullmatch(name):
+        raise bad(f"prompt name {name!r} isn't valid: lowercase letters, digits and _, starting with a letter")
+    if name in app.prompts and app.prompts[name].fn is not fn:
+        raise bad(f"two prompts are called {name!r}")
+    try:
+        hints = typing.get_type_hints(fn)
+    except Exception:
+        hints = {}
+    arguments = []
+    for param in inspect.signature(fn).parameters.values():
+        if param.kind in (param.VAR_POSITIONAL, param.VAR_KEYWORD, param.POSITIONAL_ONLY):
+            raise bad(f"{fn.__name__}(): a prompt's arguments are named strings, not *args, **kwargs or "
+                      "positional-only parameters")
+        hint = hints.get(param.name, str)
+        if hint is not str:
+            raise bad(f"{fn.__name__}(): prompt argument {param.name} must be a str (MCP prompt arguments are text)")
+        if param.default is not param.empty and not isinstance(param.default, str):
+            raise bad(f"{fn.__name__}(): the default of {param.name} must be a str")
+        arguments.append({"name": param.name, "required": param.default is param.empty})
+    if isinstance(scopes, str):
+        scopes = [scopes]
+    prompt = Prompt(app, fn, name=name, title=_text_option(fn, title, "title=", "J428"),
+                    description=_description_for(fn, description, "J428"), scopes=scopes, arguments=arguments)
+    app.prompts[name] = prompt
+    return fn
+
+
+@contextlib.contextmanager
+def worker_scope():
+    """Around a call on a worker thread: close the thread's database connection when it ends."""
+    try:
+        yield
+    finally:
+        from .db import connection
+
+        connection.close_thread_connection()

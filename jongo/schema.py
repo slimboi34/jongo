@@ -28,7 +28,8 @@ import typing
 import uuid
 from typing import Any
 
-__all__ = ["json_schema", "model_schema", "form_schema", "function_schema", "openapi"]
+__all__ = ["json_schema", "model_schema", "form_schema", "function_schema", "output_schema", "conforms",
+           "openapi"]
 
 _PRIMITIVES = {
     bool: {"type": "boolean"},
@@ -331,9 +332,7 @@ def function_schema(fn) -> dict:
     except Exception:
         hints = {}
     properties, required, open_ended = {}, [], False
-    for name, parameter in fn.signature.parameters.items():
-        if name == "request" and fn.wants_request:
-            continue
+    for name, parameter in fn.client_params():
         if parameter.kind is parameter.VAR_KEYWORD:
             open_ended = True
             continue
@@ -356,6 +355,181 @@ def function_schema(fn) -> dict:
         out["required"] = required
     out["additionalProperties"] = bool(open_ended)
     return out
+
+
+def _specific(hint, seen=None) -> bool:
+    """Whether a return annotation says enough to promise a shape (see :func:`output_schema`)."""
+    if hint is None or hint is type(None):
+        return True
+    if hint is typing.Any or hint is inspect.Parameter.empty or hint is object:
+        return False
+    if getattr(hint, "__jongo_schema__", False) or _is_model(hint):
+        return True
+    if any(hint is primitive for primitive in _PRIMITIVES):
+        return True
+    if isinstance(hint, type) and issubclass(hint, enum.Enum):
+        return True
+    supertype = getattr(hint, "__supertype__", None)
+    if supertype is not None:
+        return _specific(supertype, seen)
+    origin, args = typing.get_origin(hint), typing.get_args(hint)
+    if origin is typing.Literal:
+        return True
+    if origin is typing.Annotated:
+        return _specific(args[0], seen)
+    if origin in _UNIONS:
+        return all(_specific(a, seen) for a in args)
+    container = origin or hint
+    if container is tuple or container in _ARRAYS or container in _MAPPINGS:
+        if not args:
+            return False  # bare list / dict / tuple: no promise about what is inside
+        if container in _MAPPINGS:
+            return len(args) == 2 and _specific(args[1], seen)
+        return all(a is Ellipsis or _specific(a, seen) for a in args)
+    if (dataclasses.is_dataclass(hint) and isinstance(hint, type)) or _is_typeddict(hint):
+        return True
+    return False
+
+
+def output_schema(fn) -> dict | None:
+    """The JSON Schema of what a function returns, or None when its annotation promises no shape.
+
+    Derived from the return annotation through :func:`json_schema` with ``output=True``, when
+    the annotation is specific: a ``TypedDict``, dataclass, ``db.Model``, ``forms.Schema``,
+    scalar, ``Literal``, ``Enum``, or a ``list``/``dict``/union of those. A bare ``dict`` or
+    ``list``, ``Any`` or no annotation gives None.
+
+    Parameters:
+        fn: a plain function or a ``@server`` function.
+
+    Example::
+
+        def latest() -> list[int]: ...
+        output_schema(latest)      # {"type": "array", "items": {"type": "integer"}}
+    """
+    target = getattr(fn, "fn", fn)
+    try:
+        hints = typing.get_type_hints(target)
+    except Exception:
+        return None
+    if "return" not in hints or not _specific(hints["return"]):
+        return None
+    return json_schema(hints["return"], output=True)
+
+
+_JSON_TYPES = {
+    "null": lambda v: v is None,
+    "boolean": lambda v: isinstance(v, bool),
+    "integer": lambda v: (isinstance(v, int) and not isinstance(v, bool))
+    or (isinstance(v, float) and v.is_integer()),
+    "number": lambda v: isinstance(v, (int, float)) and not isinstance(v, bool),
+    "string": lambda v: isinstance(v, str),
+    "array": lambda v: isinstance(v, list),
+    "object": lambda v: isinstance(v, dict),
+}
+
+
+def _same_json(a, b) -> bool:
+    """JSON equality: ``1 == 1.0``, but ``True`` is not ``1`` (as JSON Schema's enum and uniqueItems use it)."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return isinstance(a, bool) and isinstance(b, bool) and a == b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return a == b
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_same_json(x, y) for x, y in zip(a, b))
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_same_json(a[k], b[k]) for k in a)
+    return type(a) is type(b) and a == b
+
+
+def conforms(value, schema: dict, path: str = "$") -> list[str]:
+    """Check JSON data against a JSON Schema; returns the problems found (an empty list when it fits).
+
+    It covers exactly the keywords Jongo's own schemas use (``type``, ``enum``, ``anyOf``,
+    ``properties``, ``required``, ``additionalProperties``, ``propertyNames``, ``items``,
+    ``prefixItems``, ``minItems``, ``maxItems``, ``uniqueItems``, ``minLength``, ``maxLength``,
+    ``pattern``, ``minimum``, ``maximum``); ``format`` is an annotation, as in JSON Schema
+    itself. A tool's result is checked with it before it is sent (``J425``).
+
+    Example::
+
+        conforms({"id": "7"}, {"type": "object", "properties": {"id": {"type": "integer"}}})
+        # ["$.id: expected integer, got string"]
+    """
+    import re as _re
+
+    problems: list[str] = []
+    if not isinstance(schema, dict):
+        return problems
+    kind = schema.get("type")
+    if kind is not None:
+        kinds = kind if isinstance(kind, list) else [kind]
+        if not any(_JSON_TYPES.get(k, lambda v: False)(value) for k in kinds):
+            return [f"{path}: expected {' or '.join(map(str, kinds))}, got {_json_kind(value)}"]
+    if "enum" in schema and not any(_same_json(value, option) for option in schema["enum"]):
+        problems.append(f"{path}: {_shown_value(value)} is not one of the allowed values")
+    if "anyOf" in schema:
+        options = [conforms(value, option, path) for option in schema["anyOf"]]
+        if all(options):
+            problems.append(f"{path}: matches none of the allowed shapes ({options[0][0]})")
+    if isinstance(value, str):
+        if "minLength" in schema and len(value) < schema["minLength"]:
+            problems.append(f"{path}: shorter than {schema['minLength']} characters")
+        if "maxLength" in schema and len(value) > schema["maxLength"]:
+            problems.append(f"{path}: longer than {schema['maxLength']} characters")
+        if "pattern" in schema and _re.search(schema["pattern"], value) is None:
+            problems.append(f"{path}: doesn't match the pattern {schema['pattern']}")
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if "minimum" in schema and value < schema["minimum"]:
+            problems.append(f"{path}: less than {schema['minimum']}")
+        if "maximum" in schema and value > schema["maximum"]:
+            problems.append(f"{path}: more than {schema['maximum']}")
+    if isinstance(value, list):
+        prefix = schema.get("prefixItems") or []
+        for i, (item, item_schema) in enumerate(zip(value, prefix)):
+            problems += conforms(item, item_schema, f"{path}[{i}]")
+        if "items" in schema:
+            for i in range(len(prefix), len(value)):
+                problems += conforms(value[i], schema["items"], f"{path}[{i}]")
+        if "minItems" in schema and len(value) < schema["minItems"]:
+            problems.append(f"{path}: fewer than {schema['minItems']} items")
+        if "maxItems" in schema and len(value) > schema["maxItems"]:
+            problems.append(f"{path}: more than {schema['maxItems']} items")
+        if schema.get("uniqueItems"):
+            for i in range(len(value)):
+                if any(_same_json(value[i], value[j]) for j in range(i)):
+                    problems.append(f"{path}: items aren't unique")
+                    break
+    if isinstance(value, dict):
+        properties = schema.get("properties") or {}
+        for key in schema.get("required") or ():
+            if key not in value:
+                problems.append(f"{path}: missing {key!r}")
+        for key, item in value.items():
+            where = f"{path}.{key}"
+            if key in properties:
+                problems += conforms(item, properties[key], where)
+            elif schema.get("additionalProperties") is False:
+                problems.append(f"{path}: unexpected key {key!r}")
+            elif isinstance(schema.get("additionalProperties"), dict):
+                problems += conforms(item, schema["additionalProperties"], where)
+            if isinstance(schema.get("propertyNames"), dict):
+                problems += conforms(key, schema["propertyNames"], f"{path} key {key!r}")
+    return problems
+
+
+def _json_kind(value) -> str:
+    for name in ("null", "boolean", "integer", "number", "string", "array", "object"):
+        if name == "integer" and isinstance(value, float):
+            continue
+        if _JSON_TYPES[name](value):
+            return name
+    return type(value).__name__
+
+
+def _shown_value(value) -> str:
+    text = json.dumps(value, default=str)
+    return text if len(text) <= 40 else text[:40] + "…"
 
 
 # -------------------------------------------------------------------------------- openapi --
@@ -429,8 +603,7 @@ def _request_body(sf, hints: dict) -> tuple[dict, bool]:
     """
     by_name = function_schema(sf)
     properties = by_name["properties"]
-    params = [(name, p) for name, p in sf.signature.parameters.items()
-              if not (name == "request" and sf.wants_request)]
+    params = sf.client_params()
     positional = [name for name, p in params if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
     positional_only = {name for name, p in params if p.kind is p.POSITIONAL_ONLY}
     star_args = next((name for name, p in params if p.kind is p.VAR_POSITIONAL), None)

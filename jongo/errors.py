@@ -536,6 +536,37 @@ CATALOGUE: dict[str, dict] = {
         "arguments that aren't an object, or a tool argument outside what the tool accepts.",
         "Send one JSON-RPC object per request (or per line over stdio) with \"jsonrpc\": \"2.0\", a method and object params.",
     ),
+    "J423": _e(
+        'Tool definition invalid',
+        "@app.tool was given something it can't use: a name that isn't lowercase letters, digits and _ (or starts with jongo_, or is taken by another tool), read_only=True together with destructive=True, a description or title that isn't text written in the source, login_required/admin_required/rate_limit given to both @app.tool and @server, or @server placed above @app.tool. `jongo check` also reports an examples= entry whose arguments don't validate.",
+        'Fix the option named in the message; on a @server function give the guards once, on @server, and put @app.tool on top.',
+        '@server\n@app.tool(read_only=True)     # J423: @app.tool goes on top\ndef list_notes(): ...',
+    ),
+    "J424": _e(
+        'Token lacks the scope',
+        "The tool, resource or prompt declares scopes=[...] and the MCP token (or the principal of an auth= function) doesn't hold all of them. Over MCP a tool outside the caller's scopes isn't listed, and calling it gets the same answer as an unknown tool, so a token can't probe for what it may not use.",
+        'Give the token the scope in app.mcp(tokens={"VAR": {"scopes": [...]}}), or call with a token that holds it.',
+    ),
+    "J425": _e(
+        "Tool result doesn't match its declared output",
+        'A tool\'s return annotation (or output=) promises a shape, MCP clients rely on it (outputSchema), and the value the function returned doesn\'t fit: a missing key, a wrong type, an extra item. The result is checked before it is sent. In dev the error names the path; in production the caller sees "Server error" and the detail is logged.',
+        "Return what the annotation says (e.g. note.to_dict() for a TypedDict of the note's fields), or fix the annotation.",
+    ),
+    "J428": _e(
+        'Resource or prompt definition invalid',
+        "@app.resource or @app.prompt can't be used as written: a URI without a scheme or with a reserved one (jongo:, file:, http:, https:), a template variable other than a simple {name}, variables that don't match the function's parameters, two templates that can match the same URI, a prompt argument that isn't a str, or a prompt that returned something other than text or a list of messages.",
+        "Fix the definition named in the message: one {name} per parameter, a scheme of the app's own (notes://), str prompt arguments.",
+    ),
+    "J430": _e(
+        "Return value can't be serialised",
+        "A tool (or resource) returned something that can't become JSON: a Response that isn't a redirect, a generator, bytes from a tool, or an arbitrary object without to_dict(). `jongo check` reports a return annotation that can't be serialised before anyone calls it.",
+        'Return dicts, lists, str, int, float, bool or None (Model rows: .to_dict()); annotate the return type to match.',
+    ),
+    "J431": _e(
+        'Call cancelled',
+        'The MCP client cancelled the call (or disconnected), or the CLI was interrupted. A tool stops where it calls ctx.check_cancelled() or reads ctx.cancelled; no response is sent for a cancelled MCP request.',
+        'Nothing to fix; call it again if it was cancelled by mistake. A long tool should check ctx.cancelled as it goes.',
+    ),
     # -- J5xx configuration, CLI and deployment -----------------------------------------------
     "J501": _e(
         "Secret key not set (or too weak) for production",

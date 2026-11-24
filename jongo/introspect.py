@@ -197,9 +197,7 @@ def describe(app) -> dict:
             entry["error"] = str(exc)
             hints = {}
         params = []
-        for pname, p in sf.signature.parameters.items():
-            if pname == "request" and sf.wants_request:
-                continue
+        for pname, p in sf.client_params():
             hint = hints.get(pname)
             param = {"name": pname, "type": _type_name(hint)}
             if p.default is not p.empty:

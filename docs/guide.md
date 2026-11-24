@@ -1100,6 +1100,12 @@ code is never reused. `jongo explain CODE` has the explanation and an example fo
 | `J420` | MCP endpoint refused the request | Set JONGO_MCP_TOKEN on the server and give the same token to the MCP client as a bearer token; locally, use `jongo mcp` (stdio) or connect to 127.0.0.1. |
 | `J421` | Unknown MCP tool | Call tools/list to see the tools; expose a function with app.mcp(tools=[fn]) or tools="all". |
 | `J422` | Malformed MCP message | Send one JSON-RPC object per request (or per line over stdio) with "jsonrpc": "2.0", a method and object params. |
+| `J423` | Tool definition invalid | Fix the option named in the message; on a @server function give the guards once, on @server, and put @app.tool on top. |
+| `J424` | Token lacks the scope | Give the token the scope in app.mcp(tokens={"VAR": {"scopes": [...]}}), or call with a token that holds it. |
+| `J425` | Tool result doesn't match its declared output | Return what the annotation says (e.g. note.to_dict() for a TypedDict of the note's fields), or fix the annotation. |
+| `J428` | Resource or prompt definition invalid | Fix the definition named in the message: one {name} per parameter, a scheme of the app's own (notes://), str prompt arguments. |
+| `J430` | Return value can't be serialised | Return dicts, lists, str, int, float, bool or None (Model rows: .to_dict()); annotate the return type to match. |
+| `J431` | Call cancelled | Nothing to fix; call it again if it was cancelled by mistake. A long tool should check ctx.cancelled as it goes. |
 
 **Configuration, CLI and deployment**
 
