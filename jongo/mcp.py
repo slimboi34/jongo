@@ -555,8 +555,10 @@ class McpServer:
             except Exception:
                 pass
             return _error(message.get("id"), _INTERNAL, text)
-        if is_notification or result is None:
+        if is_notification:
             return None
+        if result is None:  # a notification method sent as a request (with an id) still gets an answer
+            result = {}
         if call.era == "modern":
             result = {"resultType": "complete", **result}
             result["_meta"] = {**(result.get("_meta") or {}), SERVER_META: self._server_info()}
