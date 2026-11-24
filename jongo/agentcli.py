@@ -184,7 +184,7 @@ class Command:
 
 #: Argument names whose flag would collide with one of the CLI's own; their flag is ``--arg-NAME``.
 GLOBAL_NAMES = frozenset({"json", "text", "raw", "yes", "y", "dry_run", "help", "h", "write", "version", "progress",
-                          "user", "url", "token_env", "input", "app", "output", "o"})
+                          "user", "url", "token_env", "input", "app", "output", "o", "debug"})
 
 
 def _flag(name: str, schema: dict, required: bool) -> dict:
@@ -254,7 +254,7 @@ def example_line(prog: str, command: Command, arguments: dict) -> str:
 
 _GLOBAL_VALUE = {"--user", "--url", "--token-env", "--input", "--app", "-o", "--output"}
 _GLOBAL_SWITCH = {"--json", "--text", "--raw", "--yes", "-y", "--dry-run", "--help", "-h", "--write", "--version",
-                  "--progress"}
+                  "--progress", "--debug"}
 
 
 class _Args:
@@ -519,7 +519,8 @@ def _user(app, name: str | None):
     return user
 
 
-def _run_local(source: _Source, command: Command, arguments: dict, *, user_name, dry_run: bool, io_: _Io) -> tuple:
+def _run_local(source: _Source, command: Command, arguments: dict, *, user_name, dry_run: bool, io_: _Io,
+               debug: bool = False) -> tuple:
     """Run in-process. Returns ``(outcome_ok, value_or_error, shown_arguments)``."""
     from .tools import Principal, ToolContext, local_request, run_tool
 
@@ -537,7 +538,35 @@ def _run_local(source: _Source, command: Command, arguments: dict, *, user_name,
     ctx = ToolContext(surface="cli", request=request, principal=principal, dry_run=dry_run, on_progress=show_progress)
     outcome = run_tool(app, command.local, arguments, request=request, principal=principal, surface="cli", ctx=ctx,
                        dry_run=dry_run, detail=True)
-    return outcome.ok, outcome.value if outcome.ok else outcome.error
+    if outcome.ok:
+        return True, outcome.value
+    return False, _envelope_error(outcome.error, debug=bool(debug and io_.tty_err), io_=io_)
+
+
+#: The longest error message an envelope carries.
+MAX_MESSAGE = 500
+
+
+def _envelope_error(error: dict, *, debug: bool = False, io_: _Io | None = None) -> dict:
+    """An error dict fit for stdout, which is the agent's context: no traceback, ever (0.9.0).
+
+    An unexpected exception is reported as ``"<ExceptionType>: <message>"``, redacted and cut
+    to :data:`MAX_MESSAGE` characters. With ``--debug`` on a terminal the (redacted)
+    traceback goes to stderr instead.
+    """
+    from .monitor import redact
+
+    error = dict(error)
+    trace = error.pop("traceback", None)
+    if error.get("status") == 500 and error.get("type") and error.get("code") == "J407":
+        message = str(error.get("message") or "")
+        prefix = f"{error['type']}: "
+        error["message"] = redact(message if message.startswith(prefix) else prefix + message, MAX_MESSAGE)
+    elif isinstance(error.get("message"), str):
+        error["message"] = redact(error["message"], max(MAX_MESSAGE, len(error["message"])))
+    if debug and trace and io_ is not None:
+        io_.err(trace.rstrip())
+    return error
 
 
 def _run_remote(source: _Source, command: Command, arguments: dict, *, dry_run: bool, progress=None) -> tuple:
@@ -556,7 +585,7 @@ def _run_remote(source: _Source, command: Command, arguments: dict, *, dry_run: 
     try:
         value = unwrap(result)
     except ToolError as exc:
-        return False, exc.error
+        return False, _envelope_error(exc.error)
     if dry_run and isinstance(value, dict) and value.get("dry_run"):
         return True, value.get("arguments", arguments)
     return True, value
@@ -605,6 +634,7 @@ class _Output:
                                                                        default=str)))
 
     def failure(self, error: dict) -> None:
+        error = {k: v for k, v in error.items() if k != "traceback"}  # stdout is the agent's context: never one
         if self.json or self.raw:
             self.io.out(self.dump({"ok": False, "error": error}))
             return
@@ -822,7 +852,8 @@ def _run_command(command: Command, args: _Args, source: _Source, io_: _Io, outpu
 
     def run(dry: bool):
         if local:
-            return _run_local(source, command, arguments, user_name=user_name, dry_run=dry, io_=io_)
+            return _run_local(source, command, arguments, user_name=user_name, dry_run=dry, io_=io_,
+                              debug=bool(options.get("debug")))
         def show(params):
             total = params.get("total")
             io_.err(f"[{params.get('progress')}{'/' + str(total) if total is not None else ''}] "
@@ -904,7 +935,7 @@ def _overview_text(source: _Source | None, prog: str) -> str:
         lines.append("")
     lines += ["built-ins:", "  list | describe [COMMAND] | schema COMMAND | manifest [-o FILE] | call TOOL ['{json}']",
               "  agents-md [--write [FILE]] | help [COMMAND] | version", "",
-              "flags: --json --text --raw --yes/-y --dry-run --input '{...}'|@file|- --user NAME",
+              "flags: --json --text --raw --yes/-y --dry-run --input '{...}'|@file|- --user NAME --debug",
               "       --url URL --token-env VAR", "", "exit status:", *_exit_lines()]
     return "\n".join(lines)
 

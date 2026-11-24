@@ -14,7 +14,8 @@ request — no I/O, no formatting until someone asks.
 
 What is never recorded: query strings (they carry tokens), headers, cookies, bodies,
 form values, SQL parameters, the database URL. Error messages are redacted of
-``scheme://user:password@`` credentials and truncated.
+``scheme://user:password@`` credentials, ``Authorization`` header values, bearer tokens and
+``api_key=``/``token=``/``secret=``/``password=``/``signature=`` parameters, and truncated.
 """
 from __future__ import annotations
 
@@ -31,12 +32,24 @@ __all__ = ["Monitor", "status"]
 
 _CREDENTIALS = re.compile(r"(://[^:/@\s]*:)[^@\s]*@")
 _CUT_CREDENTIAL = re.compile(r"(://[^:/@\s]*:)[^@\s]*$")  # one whose "@" fell past the cut
+#: ``Authorization: Bearer <value>`` (any scheme, or none) and a bare ``Bearer <value>``.
+_AUTH_HEADER = re.compile(r"(?i)\b((?:proxy-)?authorization[\"']?\s*[:=]\s*[\"']?)(?:(bearer|basic|token|digest)\s+)?"
+                          r"[^\s,;\"'}]+")
+_BEARER = re.compile(r"(?i)\b(bearer|basic)\s+(?!\[redacted\])[A-Za-z0-9._~+/=:-]{6,}")
+#: ``api_key=...``, ``token=...`` and the like, in a query string or a message.
+_SECRET_PARAM = re.compile(r"(?i)\b((?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|refresh[_-]?token|"
+                           r"client[_-]?secret|token|secret|password|passwd|pwd|signature|sig|x-api-key)"
+                           r"[\"']?\s*[=:]\s*[\"']?)(?!\[redacted\])[^&\s#\"',;}]+")
 _MAX_MESSAGE = 300
 _MAX_PATH = 200
 
 
 def redact(text: str, limit: int = _MAX_MESSAGE) -> str:
-    """``text`` with ``scheme://user:password@`` passwords masked, cut to ``limit`` characters.
+    """``text`` with credentials masked, cut to ``limit`` characters.
+
+    Masked: ``scheme://user:password@`` passwords, ``Authorization: <scheme> <value>`` (and a
+    bare ``Bearer <value>``), and the values of ``api_key=``, ``token=``, ``secret=``,
+    ``password=``, ``signature=`` and similar parameters.
 
     The text is cut *before* the pattern runs: on a long message made of many ``://`` and
     no ``@`` the substitution is quadratic, and error messages can carry request data (one
@@ -50,6 +63,9 @@ def redact(text: str, limit: int = _MAX_MESSAGE) -> str:
     text = _CREDENTIALS.sub(r"\1***@", text)
     if cut:
         text = _CUT_CREDENTIAL.sub(r"\1***", text)
+    text = _AUTH_HEADER.sub(lambda m: m.group(1) + (m.group(2) + " " if m.group(2) else "") + "[redacted]", text)
+    text = _BEARER.sub(lambda m: m.group(1) + " [redacted]", text)
+    text = _SECRET_PARAM.sub(lambda m: m.group(1) + "[redacted]", text)
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 

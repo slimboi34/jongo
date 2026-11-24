@@ -165,3 +165,63 @@ def test_claim_stdio_restores_the_descriptors(tmp_path):
     done = subprocess.run([sys.executable, str(script)], cwd=tmp_path, capture_output=True, input=b"", timeout=30)
     assert done.stdout.splitlines() == [b"to-protocol", b"back-on-stdout"]
     assert b"to-stderr" in done.stderr
+
+
+# ------------------------------------------------------------------------- S0.3 tracebacks --
+
+
+@pytest.fixture
+def leaky_app(monkeypatch, tmp_path):
+    monkeypatch.setenv("ACME_API_TOKEN", TOKEN)
+    app = Jongo("leaky_app_090", title="leaky", root=tmp_path)
+
+    @app.tool(read_only=True)
+    def leak() -> dict:
+        """Fails the way a client library does: with the credential in the message."""
+        raise RuntimeError(f"401 from https://api.acme.test/v1?api_key={TOKEN} Authorization: Bearer {TOKEN} "
+                           + "x" * 2000)
+
+    return app
+
+
+def test_cli_envelope_has_no_traceback_and_no_secret(leaky_app):
+    result = run_cli(leaky_app, ["leak"])
+    assert result.exit_code == 1
+    error = result.json["error"]
+    assert "traceback" not in error
+    assert TOKEN not in result.stdout and TOKEN not in result.stderr
+    assert error["message"].startswith("RuntimeError: 401 from")
+    assert len(error["message"]) <= 500
+    assert "api_key=[redacted]" in error["message"] and "Bearer [redacted]" in error["message"]
+
+
+def test_cli_debug_sends_the_redacted_traceback_to_stderr_on_a_terminal_only(leaky_app):
+    piped = run_cli(leaky_app, ["leak", "--debug", "--json"])
+    assert "Traceback" not in piped.stderr
+    tty = run_cli(leaky_app, ["leak", "--debug", "--json"], tty=True)
+    assert "Traceback" in tty.stderr and TOKEN not in tty.stderr
+    assert "traceback" not in json.loads(tty.stdout)["error"]
+
+
+@pytest.mark.parametrize("text, expected", [
+    (f"GET /v1?api_key={TOKEN}&q=1", "api_key=[redacted]&q=1"),
+    (f"Authorization: Bearer {TOKEN}", "Authorization: Bearer [redacted]"),
+    (f'{{"authorization": "token {TOKEN}"}}', "[redacted]"),
+    (f"password={TOKEN}", "password=[redacted]"),
+    (f"x-api-key: {TOKEN}", "x-api-key: [redacted]"),
+    (f"bearer {TOKEN}", "bearer [redacted]"),
+    ("postgres://user:hunter2@db/app", "postgres://user:***@db/app"),
+])
+def test_monitor_redact_masks_credentials(text, expected):
+    from jongo.monitor import redact
+
+    shown = redact(text, 500)
+    assert expected in shown
+    assert TOKEN not in shown and "hunter2" not in shown
+
+
+def test_monitor_redact_leaves_ordinary_text_alone():
+    from jongo.monitor import redact
+
+    for text in ("the token expired", "Basic auth is off", "keyboard=us", "a b c"):
+        assert redact(text, 500) == text
