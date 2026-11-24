@@ -51,7 +51,7 @@ jongo = "jongo.cli:main"
 include = ["jongo*"]
 
 [tool.setuptools.package-data]
-jongo = ["compiler/*.js", "scaffold/*", "scaffold/tests/*", "scaffolds/*/*", "scaffolds/*/tests/*"]
+jongo = ["compiler/*.js", "scaffold/*", "scaffold/tests/*", "scaffolds/*/*", "scaffolds/*/tests/*", "scaffolds/*/src/pkg/*", "scaffolds/*/dot-github/workflows/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

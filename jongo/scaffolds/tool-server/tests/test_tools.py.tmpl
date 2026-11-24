@@ -1,0 +1,42 @@
+"""Tests against a fake API: no network, no real token."""
+import json
+
+from jongo.testing import FakeUpstream, McpClient, run_cli
+
+from {{pkg}}.server import api, app
+
+ISSUE = {"id": 7, "title": "Printer on fire", "state": "open"}
+
+
+def test_get_issue_over_mcp():
+    with FakeUpstream({"GET /issues/7": ISSUE}) as fake:
+        fake.attach(api)
+        client = McpClient(app)
+        assert client.call("get_issue", issue_id=7) == ISSUE
+        assert fake.requests[0]["headers"]["Authorization"] == "Bearer test-token-0123456789abcdef"
+
+
+def test_list_issues_from_the_cli():
+    with FakeUpstream({"GET /issues": [ISSUE]}) as fake:
+        fake.attach(api)
+        result = run_cli(app, ["list-issues", "--state", "all"])
+        assert result.exit_code == 0 and result.json["result"] == [ISSUE]
+        assert result.json["untrusted"] is True  # issue text comes from users
+        assert fake.requests[0]["query"] == {"state": ["all"]}
+
+
+def test_delete_needs_yes():
+    with FakeUpstream({"DELETE /issues/7": (204, None)}) as fake:
+        fake.attach(api)
+        assert run_cli(app, ["delete-issue", "--issue-id", "7"]).exit_code == 5  # no --yes: refused
+        assert fake.requests == []
+        assert run_cli(app, ["delete-issue", "--issue-id", "7", "--yes"]).json["result"] == {"deleted": 7}
+
+
+def test_a_note_outside_the_folder_is_refused():
+    result = run_cli(app, ["read-note", "--name", "../.ssh/id_rsa"])
+    assert result.exit_code == 4 and result.json["error"]["code"] == "J447"
+
+
+def test_the_definitions_match_the_lock():
+    assert run_cli(app, ["mcp", "verify"]).exit_code == 0, "run `{{name}} mcp pin --write` and commit tools.lock"

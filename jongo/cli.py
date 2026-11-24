@@ -212,23 +212,62 @@ def cmd_new(args):
 
         template = getattr(args, "template", "app") or "app"
         origin = SCAFFOLD_DIR if template == "app" else SCAFFOLDS_DIR / template
+        pkg, env, next_minor = _scaffold_names(name, __version__)
+        if template == "tool-server" and not pkg.isidentifier():
+            die(f"{name!r} can't be a Python package name", hint="use letters, digits, - and _, starting with a letter")
         for source in sorted(origin.rglob("*")):
             if source.is_dir() or "__pycache__" in source.parts:
                 continue
-            relative = source.relative_to(origin)
-            dest = target / str(relative).replace("dot-", ".").replace(".tmpl", "")
+            relative = source.relative_to(origin).as_posix()
+            if relative.startswith("src/pkg/"):
+                relative = f"src/{pkg}/" + relative[len("src/pkg/"):]
+            dest = target / relative.replace("dot-", ".").replace(".tmpl", "")
             dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_text(source.read_text().replace("{{name}}", name).replace("{{jongo_version}}", __version__))
+            text = source.read_text(encoding="utf-8")
+            for key, value in (("{{name}}", name), ("{{jongo_version}}", __version__), ("{{pkg}}", pkg),
+                               ("{{env}}", env), ("{{next_minor}}", next_minor)):
+                text = text.replace(key, value)
+            dest.write_text(text, encoding="utf-8", newline="\n")
+        if template == "tool-server":
+            _scaffold_lock(target, pkg)
     except OSError as exc:
         die(f"can't create the project at {args.name}: {exc.strerror or exc}", error="J515")
     print(f"\n  {_c('Created', '32;1')} {name}/" + (f" (template {template})" if template != "app" else "") + "\n")
     print(f"    cd {args.name}")
     if template == "app":
         print("    jongo dev\n")
+    elif template == "tool-server":
+        print("    pip install -e . pytest && pytest")
+        print(f"    {name} list                      # the tools as commands")
+        print(f"    {name} mcp install --client claude-code --write")
+        print()
     else:
         print("    jongo migrate")
         print("    jongo mcp list" if template == "mcp" else f"    pip install -e . && {name} list")
         print()
+
+
+def _scaffold_names(name: str, version: str) -> tuple[str, str, str]:
+    """``(package, ENV_PREFIX, next minor version)`` for a project called ``name``."""
+    import re
+
+    pkg = re.sub(r"[^0-9a-zA-Z_]", "_", name).lower()
+    env = pkg.upper()
+    major, minor = (version.split(".") + ["0", "0"])[:2]
+    return pkg, env, f"{major}.{int(minor) + 1}" if minor.isdigit() else "1.0"
+
+
+def _scaffold_lock(target: Path, pkg: str) -> None:
+    """Write tools.lock for a new tool server (its definitions digest), importing it in a subprocess."""
+    import subprocess
+
+    code = (f"import sys; sys.path.insert(0, 'src'); from jongo.lockfile import pin; from {pkg}.server import app; "
+            "pin(app, 'tools.lock', write=True)")
+    try:
+        subprocess.run([sys.executable, "-c", code], cwd=target, capture_output=True, timeout=60, check=True,
+                       env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+    except (OSError, subprocess.SubprocessError):
+        note("couldn't write tools.lock; run `<name> mcp pin --write` after installing", error=None)
 
 
 def cmd_dev(args):
@@ -1029,9 +1068,10 @@ def main(argv=None):
 
     p = add("new", cmd_new, "create a new project", app_arg=False)
     p.add_argument("name")
-    p.add_argument("--template", choices=("app", "mcp", "cli"), default="app",
+    p.add_argument("--template", choices=("app", "mcp", "cli", "tool-server"), default="app",
                    help="app: a web app (default); mcp: tools for AI agents over MCP; cli: the same as a "
-                        "command-line program")
+                        "command-line program; tool-server: a standalone MCP server and CLI for another system "
+                        "(an installable package with its own command)")
 
     p = add("dev", cmd_dev, "run the dev server with auto-reload")
     p.add_argument("--host", default="127.0.0.1")

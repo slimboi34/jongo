@@ -304,3 +304,101 @@ def run_cli(app, argv, *, input: str | None = None, tty: bool = False, env: dict
 
     code, out, err = _run(app, argv, input=input, tty=tty, env=env)
     return CliResult(code, out, err)
+
+
+class FakeUpstream:
+    """A stand-in for the API a tool server wraps: a 127.0.0.1 HTTP server with canned routes.
+
+    ``routes`` maps ``"METHOD /path"`` (relative to the upstream's base URL) to a JSON value
+    (200), a ``(status, body)`` or ``(status, body, headers)`` tuple, or ``fn(request) -> one of
+    those``. ``requests`` records each request: method, path, query, headers, body.
+    :meth:`attach` points a declared upstream at the fake for the ``with`` block (tests only:
+    refused outside pytest unless ``JONGO_TESTING=1``).
+
+    Example::
+
+        with FakeUpstream({"GET /issues/7": {"id": 7}}) as fake:
+            fake.attach(api)                      # api = app.upstream("api", "https://...")
+            assert run_cli(app, ["get-issue", "--issue-id", "7"]).json["result"] == {"id": 7}
+            fake.requests[0]["headers"]["Authorization"]   # "Bearer <the test token>"
+    """
+
+    def __init__(self, routes: dict | None = None):
+        self.routes = dict(routes or {})
+        self.requests: list = []
+        self._server = None
+        self._attached: list = []
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self._server.server_port}"
+
+    def __enter__(self):
+        import http.server
+        import threading
+        import urllib.parse
+
+        fake = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def _any(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length) if length else b""
+                path, _, query = self.path.partition("?")
+                request = {"method": self.command, "path": path, "query": urllib.parse.parse_qs(query),
+                           "headers": dict(self.headers.items()), "body": body}
+                fake.requests.append(request)
+                answer = fake.routes.get(f"{self.command} {path}")
+                if callable(answer):
+                    answer = answer(request)
+                if answer is None and f"{self.command} {path}" not in fake.routes:
+                    status, payload, headers = 404, {"error": f"no fake route {self.command} {path}"}, {}
+                elif isinstance(answer, tuple):
+                    status, payload, headers = (answer + ({},))[:3] if len(answer) == 2 else answer
+                else:
+                    status, payload, headers = 200, answer, {}
+                data = b"" if payload is None else (payload if isinstance(payload, bytes) else _json.dumps(
+                    payload).encode("utf-8"))
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                for key, value in (headers or {}).items():
+                    self.send_header(key, value)
+                self.end_headers()
+                self.wfile.write(data)
+
+            do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = _any
+
+        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._server.daemon_threads = True
+        threading.Thread(target=self._server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        return self
+
+    def attach(self, upstream) -> None:
+        """Point ``upstream`` (an ``app.upstream(...)``) at this fake until the block ends."""
+        import os as _os
+        import sys as _sys
+
+        from .errors import JongoError
+        from .guard import Origin
+
+        if "pytest" not in _sys.modules and _os.environ.get("JONGO_TESTING") != "1":
+            raise JongoError("FakeUpstream.attach() is for tests: it points a declared upstream at 127.0.0.1",
+                             code="J440", hint="run it under pytest, or set JONGO_TESTING=1")
+        origin = Origin.parse(self.url, allow_private=True)
+        self._attached.append((upstream, upstream.origin, upstream.base_path, upstream.policy.net))
+        upstream.policy.add_origin(origin)
+        upstream.origin, upstream.base_path = origin, ""
+
+    def __exit__(self, *exc):
+        for upstream, origin, base_path, net in reversed(self._attached):
+            upstream.origin, upstream.base_path, upstream.policy.net = origin, base_path, net
+        self._attached.clear()
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()

@@ -60,3 +60,81 @@ def test_every_scaffolds_file_is_shipped_in_the_wheel():
             continue
         relative = str(path.relative_to(PACKAGE)).replace(os.sep, "/")
         assert any(fnmatch.fnmatchcase(relative, g) and relative.count("/") == g.count("/") for g in globs), relative
+
+
+def test_the_tool_server_template(tmp_path):
+    """`jongo new --template tool-server`: an installable package with its own command that checks clean,
+    passes its tests against a fake API, serves over stdio through its console script, installs a
+    pinned entry for Claude Code in a temporary HOME, and verifies its lock."""
+    sys.path.insert(0, str(Path(__file__).parent))
+    from standalone_helpers import init, stdio_session
+
+    made = run(tmp_path, "-m", "jongo", "new", "acme-tools", "--template", "tool-server")
+    assert made.returncode == 0, made.stderr
+    project = tmp_path / "acme-tools"
+    pyproject = (project / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'acme-tools = "acme_tools.server:main"' in pyproject and "py-modules" not in pyproject
+    assert '"jongo>=' in pyproject and ",<0." in pyproject or ",<1." in pyproject
+    assert not (project / ".mcp.json").exists() and (project / "tools.lock").exists()
+    assert not list(project.rglob("__pycache__"))
+    workflow = (project / ".github" / "workflows" / "publish.yml").read_text(encoding="utf-8")
+    assert all("@" in line and "#" in line for line in workflow.splitlines() if "uses:" in line)  # pinned by SHA
+    env = {**_env(), "PYTHONPATH": os.pathsep.join([str(project / "src"), str(ROOT)]),
+           "ACME_TOOLS_API_TOKEN": "sk-fake-0123456789abcdef", "HOME": str(tmp_path / "home")}
+    (tmp_path / "home").mkdir()
+    tests = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"], cwd=project, env=env,
+                           capture_output=True, text=True, timeout=120)
+    assert tests.returncode == 0, tests.stdout + tests.stderr
+    check = subprocess.run([sys.executable, "-m", "jongo", "check", "--json", "acme_tools.server"], cwd=project,
+                           env=env, capture_output=True, text=True, timeout=120)
+    report = json.loads(check.stdout)
+    assert check.returncode == 0 and report["problems"] == [], report
+    # "installed": a dist-info and a console script, as pip would lay them out
+    site = tmp_path / "site"
+    info = site / "acme_tools-0.1.0.dist-info"
+    info.mkdir(parents=True)
+    (info / "METADATA").write_text("Metadata-Version: 2.1\nName: acme-tools\nVersion: 0.1.0\n", encoding="utf-8")
+    (info / "entry_points.txt").write_text("[console_scripts]\nacme-tools = acme_tools.server:main\n",
+                                           encoding="utf-8")
+    (info / "top_level.txt").write_text("acme_tools\n", encoding="utf-8")
+    (tmp_path / "bin").mkdir()
+    script = tmp_path / "bin" / "acme-tools"
+    script.write_text(f"#!{sys.executable}\nimport sys\nfrom acme_tools.server import main\nsys.exit(main())\n",
+                      encoding="utf-8")
+    env["PYTHONPATH"] = os.pathsep.join([str(site), env["PYTHONPATH"]])
+    argv = [sys.executable, str(script)]
+    (tmp_path / "home" / "acme-tools-notes").mkdir()  # the declared root; doctor fails a missing one (J460)
+    doctor = subprocess.run([*argv, "doctor", "--json"], cwd=project, env=env, capture_output=True, text=True,
+                            timeout=60)
+    assert json.loads(doctor.stdout)["result"]["summary"]["fail"] == 0, doctor.stdout
+    lines, stderr, _ = stdio_session([*argv, "mcp", "serve"], [init()], env=env, cwd=project)
+    info_ = json.loads(lines[0])["result"]["serverInfo"]
+    assert (info_["name"], info_["version"]) == ("acme-tools", "0.1.0"), stderr
+    installed = subprocess.run([*argv, "mcp", "install", "--client", "claude-code", "--write", "--json"],
+                               cwd=project, env=env, capture_output=True, text=True, timeout=60)
+    assert installed.returncode == 0, installed.stdout + installed.stderr
+    entry = json.loads((project / ".mcp.json").read_text(encoding="utf-8"))["mcpServers"]["acme-tools"]
+    assert entry["command"] == "uvx" and entry["args"][:2] == ["--from", "acme-tools==0.1.0"]
+    assert "sk-fake" not in (project / ".mcp.json").read_text(encoding="utf-8")
+    assert subprocess.run([*argv, "mcp", "verify"], cwd=project, env=env, capture_output=True,
+                          timeout=60).returncode == 0
+
+
+def test_fake_upstream_attaches_only_in_tests(monkeypatch):
+    from jongo import ToolServer
+    from jongo.testing import FakeUpstream
+
+    app = ToolServer("fake-test", version="1")
+    api = app.upstream("api", "https://api.example.com/v1")
+    with FakeUpstream({"GET /x": {"ok": True}, "POST /y": (201, {"made": 1}, {"X-Id": "9"})}) as fake:
+        fake.attach(api)
+        assert api.get("/x").json() == {"ok": True}
+        response = api.post("/y", json={"a": 1})
+        assert (response.status, response.headers["x-id"]) == (201, "9")
+        assert [r["path"] for r in fake.requests] == ["/x", "/y"]
+        monkeypatch.delitem(sys.modules, "pytest")
+        monkeypatch.delenv("JONGO_TESTING", raising=False)
+        with pytest.raises(Exception) as caught:
+            fake.attach(api)
+        assert caught.value.code == "J440"
+    assert api.base_url == "https://api.example.com/v1"  # restored after the block
