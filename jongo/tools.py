@@ -966,3 +966,153 @@ def worker_scope():
         from .db import connection
 
         connection.close_thread_connection()
+
+
+# ------------------------------------------------------------------------------ jongo check --
+
+_DESTRUCTIVE_WORDS = ("delete", "remove", "drop", "destroy", "purge", "wipe", "reset", "revoke")
+#: Longer descriptions are a ``jongo check`` warning: agents read every one on every list.
+MAX_DESCRIPTION = 2000
+
+
+def _place(fn, root) -> tuple[str | None, int | None]:
+    from .introspect import _where
+
+    return _where(fn, root)
+
+
+def _return_problem(function) -> str | None:
+    """Why a return annotation can't be sent as JSON (J430), or None."""
+    import collections.abc
+
+    from .http import Response
+
+    try:
+        hint = typing.get_type_hints(function.fn).get("return")
+    except Exception:
+        return None
+    if hint is None:
+        return None
+    origin = typing.get_origin(hint) or hint
+    if isinstance(origin, type) and issubclass(origin, Response):
+        return "a Response"
+    if origin in (collections.abc.Generator, collections.abc.Iterator, collections.abc.AsyncGenerator,
+                  collections.abc.AsyncIterator, collections.abc.Callable):
+        return f"a {getattr(origin, '__name__', origin)}"
+    from .schema import _specific
+
+    if isinstance(hint, type) and not _specific(hint) and hint not in (dict, list, tuple, set, frozenset, object) \
+            and not hasattr(hint, "to_dict") and not issubclass(hint, (str, int, float, bool)):
+        return f"{hint.__name__}, a class JSON can't carry"
+    return None
+
+
+def _example_problem(function, example: dict) -> str | None:
+    """Why an ``examples=`` entry wouldn't pass the argument checks, or None."""
+    from .rpc import _is_model, coerce
+
+    names = dict(function.client_params())
+    unknown = [k for k in example if k not in names]
+    if unknown and not any(p.kind is p.VAR_KEYWORD for p in names.values()):
+        return f"unknown argument(s) {', '.join(map(repr, unknown))}"
+    missing = [n for n, p in names.items() if p.default is p.empty and p.kind not in (p.VAR_POSITIONAL,
+                                                                                         p.VAR_KEYWORD)
+               and n not in example]
+    if missing:
+        return f"missing {', '.join(map(repr, missing))}"
+    try:
+        hints = function.hints
+        for name, value in example.items():
+            hint = hints.get(name, typing.Any)
+            coerce(value, int if _is_model(hint) else hint, name)
+    except Exception as exc:
+        errors = getattr(exc, "errors", None)
+        return "; ".join(f"{k}: {v}" for k, v in errors.items()) if isinstance(errors, dict) else str(
+            getattr(exc, "message", exc))
+    return None
+
+
+def surface_report(app) -> tuple[list[dict], list[dict]]:
+    """``(problems, warnings)`` for the app's tools, resources, prompts and MCP setup (``jongo check``)."""
+    from .agentcli import GLOBAL_NAMES
+
+    problems: list[dict] = []
+    warnings: list[dict] = []
+    root = app.root
+
+    def add(target, kind, name, message, *, code=None, hint=None, fn=None):
+        file, line = _place(fn, root) if fn is not None else (None, None)
+        entry = {"kind": kind, "name": name, "message": message, "file": file, "line": line}
+        if code:
+            entry["code"] = code
+        if hint:
+            entry["hint"] = hint
+        target.append(entry)
+
+    for name, tool in sorted(app.tools.items()):
+        fn = tool.fn
+        if not tool.stated:
+            add(problems, "tool", name, f"{name} doesn't say whether it is destructive, so it is treated as "
+                                        "destructive everywhere (agents are warned, the CLI needs --yes)",
+                code="J426", hint="say read_only=True, destructive=False or destructive=True", fn=fn)
+        if not tool.description:
+            add(problems, "tool", name, f"{name} has no description (no docstring, no description=)", code="J427",
+                hint="agents choose tools by their descriptions: add a docstring", fn=fn)
+        try:
+            tool.function.hints
+        except JongoError as exc:
+            add(problems, "tool", name, str(exc), code="J405", hint=exc.hint, fn=fn)
+        returned = _return_problem(tool.function)
+        if returned:
+            add(problems, "tool", name, f"{name}() is annotated to return {returned}, which can't be sent as JSON",
+                code="J430", hint=hint_for("J430"), fn=fn)
+        for i, example in enumerate(tool.examples):
+            problem = _example_problem(tool.function, example)
+            if problem:
+                add(problems, "tool", name, f"examples[{i}] of {name} doesn't validate: {problem}", code="J423",
+                    hint="fix the example so it is a call that would pass the argument checks", fn=fn)
+        if tool.output is True and tool.value_schema() is None and not returned:
+            add(warnings, "tool", name, f"{name} has no specific return annotation, so it has no outputSchema",
+                hint="annotate the return type (a TypedDict, a dataclass, list[...], a model, a scalar)", fn=fn)
+        lowered = name.lower()
+        if lowered.startswith(_DESTRUCTIVE_WORDS) and (tool.read_only or tool.destructive is False):
+            add(warnings, "tool", name, f"{name} sounds destructive but is declared "
+                                        f"{'read_only' if tool.read_only else 'destructive=False'}",
+                hint="check the annotation: clients use it to decide whether to ask before calling", fn=fn)
+        if len(tool.description) > MAX_DESCRIPTION:
+            add(warnings, "tool", name, f"{name}'s description is {len(tool.description)} characters (over "
+                                        f"{MAX_DESCRIPTION}); every agent reads it on every list", fn=fn)
+        params = tool.input_schema().get("properties") or {}
+        if len(params) > 5:
+            bare = [p for p, s in params.items() if not s.get("description")]
+            if bare:
+                add(warnings, "tool", name, f"{name} has {len(params)} arguments and these have no description: "
+                                            f"{', '.join(bare)}", hint="use a forms.Schema with help= text, or "
+                                                                       "fewer arguments", fn=fn)
+        if name in RESERVED_COMMANDS and "cli" in tool.surfaces:
+            add(warnings, "tool", name, f"{name} is also a built-in command of the CLI, so there it is reachable "
+                                        f"only as `call {name}`", hint="rename it with name=... if that matters", fn=fn)
+        clashes = [p for p in params if p in GLOBAL_NAMES]
+        if clashes and "cli" in tool.surfaces:
+            add(warnings, "tool", name, f"{name}'s argument(s) {', '.join(clashes)} share a name with a CLI flag, so "
+                                        f"their flags are {', '.join('--arg-' + c.replace('_', '-') for c in clashes)}",
+                fn=fn)
+    for uri, resource in sorted(app.resources.items()):
+        if not resource.description:
+            add(problems, "resource", uri, f"resource {uri} has no description", code="J427",
+                hint="add a docstring to its function", fn=resource.fn)
+    for name, prompt in sorted(app.prompts.items()):
+        if not prompt.description:
+            add(problems, "prompt", name, f"prompt {name} has no description", code="J427",
+                hint="add a docstring to its function", fn=prompt.fn)
+    server = getattr(app, "mcp_server", None)
+    if server is not None and server.tokens:
+        held: set = set()
+        for _env, scopes, _user in server.tokens:
+            held |= set(scopes)
+        lacking = sorted({s for t in app.tools.values() for s in t.scopes if s not in held})
+        if lacking:
+            add(warnings, "mcp", server.path or "/_jongo/mcp",
+                f"no token in app.mcp(tokens=...) holds the scope(s) {', '.join(lacking)} (only JONGO_MCP_TOKEN can "
+                "use those tools)", hint="give a token the scope, or drop it from the tools")
+    return problems, warnings

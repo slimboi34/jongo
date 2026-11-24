@@ -540,7 +540,7 @@ def _run_local(source: _Source, command: Command, arguments: dict, *, user_name,
     return outcome.ok, outcome.value if outcome.ok else outcome.error
 
 
-def _run_remote(source: _Source, command: Command, arguments: dict, *, dry_run: bool) -> tuple:
+def _run_remote(source: _Source, command: Command, arguments: dict, *, dry_run: bool, progress=None) -> tuple:
     from .mcp_client import McpError, ToolError, unwrap
     from .schema import conforms
 
@@ -550,7 +550,7 @@ def _run_remote(source: _Source, command: Command, arguments: dict, *, dry_run: 
             return False, {"code": "J403", "message": problems[0], "status": 400}
         return True, arguments
     try:
-        result = source.client.call_raw(command.tool, arguments, dry_run=dry_run)
+        result = source.client.call_raw(command.tool, arguments, dry_run=dry_run, progress=progress)
     except McpError as exc:
         return False, _mcp_error(exc, command)
     try:
@@ -625,7 +625,7 @@ class _Output:
 
 
 def main(argv=None, *, app=None, name: str | None = None, version: str | None = None, tools=None, stdin=None,
-         stdout=None, stderr=None, tty: bool | None = None) -> int:
+         stdout=None, stderr=None, tty: bool | None = None, client=None) -> int:
     """Run one CLI command and return its exit status (see :data:`EXIT_CODES`).
 
     Parameters:
@@ -634,6 +634,8 @@ def main(argv=None, *, app=None, name: str | None = None, version: str | None = 
         name: the program name used in help and examples.
         tools: narrow which marked tools become commands.
         stdin, stdout, stderr, tty: for tests (``jongo.testing.run_cli`` sets them).
+        client: run the commands through this :class:`jongo.mcp_client.McpClient` instead
+            (``jongo mcp call`` passes one wired to the app's MCP server).
 
     Example::
 
@@ -654,7 +656,7 @@ def main(argv=None, *, app=None, name: str | None = None, version: str | None = 
             return exit_status(exc.error)
         output = _Output(io_, args.options)
         try:
-            return _main(args, io_, output, app=app, name=name, version=version, tools=tools)
+            return _main(args, io_, output, app=app, name=name, version=version, tools=tools, client=client)
         except CliError as exc:
             output.failure(exc.error)
             return exit_status(exc.error)
@@ -699,7 +701,7 @@ def _load(args: _Args, app):
     return loaded, getattr(module, "__file__", None)
 
 
-def _main(args: _Args, io_: _Io, output: _Output, *, app, name, version, tools) -> int:
+def _main(args: _Args, io_: _Io, output: _Output, *, app, name, version, tools, client=None) -> int:
     from . import __version__
     from .mcp_client import McpClient, McpError, Unreachable, token_from_env
 
@@ -715,7 +717,9 @@ def _main(args: _Args, io_: _Io, output: _Output, *, app, name, version, tools) 
         return 0
 
     url = options.get("url")
-    if url:
+    if client is not None and not url:
+        source = _Source(client=client, names=tools, prog=prog, version=version)
+    elif url:
         token_env = options.get("token_env")
         token = token_from_env(token_env)
         if token_env and token is None:
@@ -819,7 +823,13 @@ def _run_command(command: Command, args: _Args, source: _Source, io_: _Io, outpu
     def run(dry: bool):
         if local:
             return _run_local(source, command, arguments, user_name=user_name, dry_run=dry, io_=io_)
-        return _run_remote(source, command, arguments, dry_run=dry)
+        def show(params):
+            total = params.get("total")
+            io_.err(f"[{params.get('progress')}{'/' + str(total) if total is not None else ''}] "
+                    f"{params.get('message') or ''}".rstrip())
+
+        return _run_remote(source, command, arguments, dry_run=dry,
+                           progress=show if options.get("progress") and not dry else None)
 
     if dry_run or command.destructive:
         ok, value = run(True)  # validate, check scopes, guards and limits: nothing runs

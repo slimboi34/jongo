@@ -1103,6 +1103,8 @@ code is never reused. `jongo explain CODE` has the explanation and an example fo
 | `J423` | Tool definition invalid | Fix the option named in the message; on a @server function give the guards once, on @server, and put @app.tool on top. |
 | `J424` | Token lacks the scope | Give the token the scope in app.mcp(tokens={"VAR": {"scopes": [...]}}), or call with a token that holds it. |
 | `J425` | Tool result doesn't match its declared output | Return what the annotation says (e.g. note.to_dict() for a TypedDict of the note's fields), or fix the annotation. |
+| `J426` | Tool doesn't say whether it is destructive | State it: @app.tool(read_only=True), destructive=False (adds or changes data reversibly) or destructive=True. |
+| `J427` | No description | Add a docstring (its first line is the summary), or description="...". |
 | `J428` | Resource or prompt definition invalid | Fix the definition named in the message: one {name} per parameter, a scheme of the app's own (notes://), str prompt arguments. |
 | `J429` | Confirmation required | Run it with --dry-run first to see what it would do, then with --yes. |
 | `J430` | Return value can't be serialised | Return dicts, lists, str, int, float, bool or None (Model rows: .to_dict()); annotate the return type to match. |

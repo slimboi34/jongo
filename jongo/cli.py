@@ -458,13 +458,288 @@ def cmd_mcp(args):
                 raise database_failure(exc, "look up the user") from None
             if actor is None:
                 die(f"no user called {args.user!r}", hint="create one with `jongo createadmin`, or drop --user")
-        server = McpServer(app, tools=None if args.read_only else "all", act_as=actor, detail=True)
+        server = McpServer(app, tools="all", act_as=actor, detail=True, read_only=args.read_only)
         if args.list:
             out.write(json.dumps({"server": f"jongo-{app.name}", "tools": server.tools()}, indent=2) + "\n")
             return
         serve_stdio(server, sys.stdin.buffer, out.buffer)
     finally:
         sys.stdout = out
+
+
+MCP_SUBCOMMANDS = ("serve", "dev", "list", "call", "read", "prompt", "config", "install")
+
+
+def _sub_output(options: dict):
+    from .agentcli import _Io, _Output
+
+    io_ = _Io()
+    return io_, _Output(io_, options)
+
+
+def _sub_fail(output, error: dict) -> int:
+    from .agentcli import exit_status
+
+    output.failure(error)
+    return exit_status(error)
+
+
+def _sub_load(target):
+    """The app for a ``jongo mcp`` subcommand; a failure is the CLI's exit status 8 (with its code)."""
+    from .agentcli import CliError
+
+    try:
+        return _import_app(target)
+    except AppLoadError as exc:
+        d = load_error_dict(exc)
+        raise CliError(d.get("code") or "J509", d["message"], d.get("hint")) from None
+
+
+def _sub_client(args, app=None):
+    """An MCP client for ``list``, ``read``, ``prompt`` and ``call``: over --url, or in-process."""
+    from .agentcli import CliError
+    from .mcp import McpServer
+    from .mcp_client import McpClient, token_from_env
+    from .tools import Principal
+
+    if getattr(args, "url", None):
+        token = token_from_env(args.token_env)
+        if args.token_env and token is None:
+            raise CliError("J517", f"--token-env {args.token_env}: that environment variable isn't set")
+        return McpClient.http(args.url, token=token)
+    app = app or _sub_load(args.app)
+    if getattr(args, "user", None):
+        from .agentcli import _user
+
+        _user(app, args.user)  # an unknown user is a usage error, before anything runs
+    principal = Principal("local", ("*",), user=getattr(args, "user", None), kind="local")
+    server = McpServer(app, tools=None, principal=principal, dev_tools=bool(getattr(args, "dev_tools", False)),
+                       detail=True)
+    return McpClient.memory(server, principal=principal)
+
+
+def _server_name(app, app_file) -> str:
+    import re
+
+    entry = getattr(app, "cli_entry", None)
+    name = entry.name if entry is not None else (Path(app_file).parent.name if app_file else app.name)
+    name = re.sub(r"[^a-z0-9_-]+", "-", name.lower()).strip("-")
+    return name or "app"
+
+
+def cmd_mcp_sub(sub: str, rest: list) -> int:
+    """``jongo mcp serve|dev|list|call|read|prompt|config|install``."""
+    import json
+
+    from .agentcli import CliError
+
+    if sub == "dev":
+        return main(["mcp", *rest]) or 0
+    if sub == "call":
+        return _mcp_call(rest)
+    parser = argparse.ArgumentParser(prog=f"jongo mcp {sub}")
+    parser.add_argument("target", nargs="*" if sub in ("read", "prompt") else "?", help=argparse.SUPPRESS)
+    parser.add_argument("--app", help="app file or module (default: app.py)")
+    if sub in ("serve", "list", "read", "prompt"):
+        parser.add_argument("--user", metavar="NAME", help="run as this user (default: anonymous)")
+        parser.add_argument("--dev-tools", action="store_true", help="also offer the jongo_* tools")
+    if sub == "serve":
+        parser.add_argument("--scopes", metavar="A,B", help="the scopes this session holds (default: all)")
+    if sub in ("list", "read", "prompt"):
+        parser.add_argument("--url", help="a deployed MCP endpoint instead of the local app")
+        parser.add_argument("--token-env", metavar="VAR", help="the environment variable holding the bearer token")
+    if sub in ("list", "read", "prompt", "config", "install"):
+        parser.add_argument("--json", action="store_true", help="JSON even on a terminal")
+        parser.add_argument("--text", action="store_true", help="text even off a terminal")
+    if sub in ("config", "install"):
+        parser.add_argument("--client", required=True, help=f"one or more of {', '.join(_clients())}, comma-separated")
+        parser.add_argument("--transport", choices=("stdio", "http"), default="stdio")
+        parser.add_argument("--url", help="the endpoint, for --transport http")
+        parser.add_argument("--name", help="the server's name in the client (default: the app's)")
+        parser.add_argument("--token-env", metavar="VAR", help="the variable that holds the token (http)")
+    if sub == "install":
+        parser.add_argument("--write", action="store_true", help="write the files (default: only show them)")
+        parser.add_argument("--user-scope", action="store_true", help="write the user-level file, not the project's")
+    args = parser.parse_args(rest)
+    target = args.target[0] if isinstance(args.target, list) and args.target else args.target
+    if not isinstance(args.target, list):
+        args.app = args.app or args.target
+    io_, output = _sub_output({"json": getattr(args, "json", False), "text": getattr(args, "text", False)})
+    real_stdout = sys.stdout
+    sys.stdout = sys.stderr  # anything the app prints goes to stderr
+    try:
+        if sub == "serve":
+            return _mcp_serve(args, real_stdout)
+        if sub == "list":
+            client = _sub_client(args)
+            data = {"tools": client.list_tools(), "resources": client.list_resources(),
+                    "resource_templates": client.list_templates(), "prompts": client.list_prompts()}
+            lines = []
+            for tool in data["tools"]:
+                a = tool.get("annotations") or {}
+                effect = "read-only" if a.get("readOnlyHint") else ("destructive" if a.get("destructiveHint", True)
+                                                                   else "writes")
+                scopes = ", ".join((tool.get("_meta") or {}).get("jongo/scopes") or [])
+                lines.append(f"  tool      {tool['name']:<28} {effect:<11} {scopes}")
+            lines += [f"  resource  {r['uri']}" for r in data["resources"]]
+            lines += [f"  template  {r['uriTemplate']}" for r in data["resource_templates"]]
+            lines += [f"  prompt    {p['name']}" for p in data["prompts"]]
+            output.success({"ok": True, "result": data}, text="\n".join(lines) or "  (nothing offered)")
+            return 0
+        if sub == "read":
+            if not args.target:
+                raise CliError("J517", "jongo mcp read needs a resource URI")
+            client = _sub_client(args)
+            output.success({"ok": True, "result": client.read(args.target[0])})
+            return 0
+        if sub == "prompt":
+            if not args.target:
+                raise CliError("J517", "jongo mcp prompt needs a prompt name, then key=value arguments")
+            pairs = {}
+            for word in args.target[1:]:
+                key, eq, value = word.partition("=")
+                if not eq:
+                    raise CliError("J517", f"prompt arguments are key=value, not {word!r}")
+                pairs[key] = value
+            client = _sub_client(args)
+            result = client.get_prompt(args.target[0], **pairs)
+            text = "\n\n".join(f"[{m['role']}] {m['content'].get('text', '')}" for m in result.get("messages", []))
+            output.success({"ok": True, "result": result}, text=text)
+            return 0
+        return _mcp_config(sub, args, output, json)
+    except CliError as exc:
+        return _sub_fail(output, exc.error)
+    except JongoError as exc:
+        from .mcp_client import McpError  # noqa: F401
+        return _sub_fail(output, {"code": exc.code or "J517", "message": str(exc), "hint": exc.hint or
+                                  hint_for(exc.code)})
+    except Exception as exc:
+        from .mcp_client import McpError, Unreachable
+
+        if isinstance(exc, Unreachable):
+            return _sub_fail(output, {"code": "J518", "message": str(exc)})
+        if isinstance(exc, McpError):
+            from .agentcli import _mcp_error
+
+            return _sub_fail(output, _mcp_error(exc))
+        raise
+    finally:
+        sys.stdout = real_stdout
+
+
+def _clients():
+    from .mcp_config import CLIENTS
+
+    return CLIENTS
+
+
+def _mcp_serve(args, out) -> int:
+    from .agentcli import CliError
+    from .mcp import McpServer, serve_stdio
+    from .tools import Principal
+
+    app = _sub_load(args.app)
+    scopes = [s.strip() for s in args.scopes.split(",") if s.strip()] if args.scopes else ["*"]
+    if args.user:
+        from .agentcli import _user
+
+        _user(app, args.user)
+    principal = Principal("local", scopes, user=args.user, kind="local")
+    server = McpServer(app, tools=None, principal=principal, dev_tools=True if args.dev_tools else False)
+    if not app.tools and not app.resources and not app.prompts and not args.dev_tools:
+        note("this app marks nothing with @app.tool, @app.resource or @app.prompt, so the server offers nothing; "
+             "`jongo mcp` serves the developer tools instead", error=None)
+    del CliError
+    serve_stdio(server, sys.stdin.buffer, out.buffer)
+    return 0
+
+
+def _mcp_call(rest: list) -> int:
+    """``jongo mcp call TOOL ['{json}'] [flags]``: one tool call over MCP, with the agent CLI's conventions."""
+    from .agentcli import main as cli_main
+
+    own, passed, i = {}, [], 0
+    while i < len(rest):
+        word = rest[i]
+        name, eq, value = word.partition("=")
+        if name in ("--app", "--user") and (eq or i + 1 < len(rest)):
+            own[name[2:]] = value if eq else rest[i + 1]
+            i += 1 if eq else 2
+            continue
+        if word == "--dev-tools":
+            own["dev_tools"] = True
+            i += 1
+            continue
+        passed.append(word)
+        i += 1
+    if "--url" in passed or any(w.startswith("--url=") for w in passed):
+        return cli_main(["call", *passed], name="jongo mcp")
+    args = argparse.Namespace(app=own.get("app"), user=own.get("user"), dev_tools=own.get("dev_tools", False),
+                              url=None)
+    from .agentcli import CliError
+
+    real_stdout = sys.stdout
+    sys.stdout = sys.stderr
+    try:
+        client = _sub_client(args)
+    except CliError as exc:
+        sys.stdout = real_stdout
+        _, output = _sub_output({"json": "--json" in passed, "text": "--text" in passed})
+        return _sub_fail(output, exc.error)
+    finally:
+        sys.stdout = real_stdout
+    return cli_main(["call", *passed], name="jongo mcp", client=client)
+
+
+def _mcp_config(sub, args, output, json) -> int:
+    from .agentcli import CliError
+    from .mcp_config import entries, plan_install, write_install
+
+    app = _sub_load(args.app)
+    module = sys.modules.get(app.name)
+    app_file = getattr(module, "__file__", None) or str(app.root / "app.py")
+    name = args.name or _server_name(app, app_file)
+    token_env = args.token_env
+    if args.transport == "http" and token_env is None:
+        server = getattr(app, "mcp_server", None)
+        token_env = server.tokens[0][0] if server is not None and server.tokens else "JONGO_MCP_TOKEN"
+    url = args.url
+    configs = []
+    for client in [c.strip() for c in args.client.split(",") if c.strip()]:
+        configs.append(entries(client=client, name=name, app_file=app_file, root=app.root, transport=args.transport,
+                               url=url, token_env=token_env))
+    if sub == "config":
+        lines = []
+        for c in configs:
+            lines.append(f"# {c['client']}" + (f" ({c['file'] or c['user_file']})" if c.get("file") or
+                                               c.get("user_file") else ""))
+            if c.get("command"):
+                lines.append(c["command"])
+            if c.get("toml"):
+                lines.append(c["toml"].rstrip())
+            else:
+                lines.append(json.dumps({"mcpServers": {name: c["entry"]}}, indent=2))
+            lines.append("")
+        output.success({"ok": True, "result": configs}, text="\n".join(lines).rstrip())
+        return 0
+    plans = [plan_install(c, user_scope=args.user_scope) for c in configs]
+    if args.write:
+        plans = [write_install(p) for p in plans]
+    lines = []
+    for p in plans:
+        if p.get("note"):
+            lines.append(f"# {p['client']}: {p['note']}")
+        elif not p.get("changed"):
+            lines.append(f"# {p['client']}: {p['file']} already has this server")
+        elif args.write:
+            lines.append(f"# {p['client']}: wrote {p['file']}" + (f" (old copy in {p['backup']})" if p.get("backup")
+                                                                  else ""))
+        else:
+            lines += [f"# {p['client']}: would write {p['file']} (run again with --write):", p["text"].rstrip()]
+    output.success({"ok": True, "result": [{k: v for k, v in p.items() if k != "text"} for p in plans]},
+                   text="\n".join(lines))
+    del CliError
+    return 0
 
 
 def cmd_cli(args):
@@ -724,10 +999,13 @@ def main(argv=None):
     p = add("mcp", cmd_mcp,
             "serve this app to a coding agent over MCP on stdin/stdout: the jongo_* tools (context, check, doctor, "
             "explain, status, openapi, get) plus one tool per @server function. "
-            "Register it with: claude mcp add myapp -- jongo mcp")
+            "Register it with: claude mcp add myapp -- jongo mcp. "
+            "Subcommands: serve (the app's own tools for its users' agents), dev (this), list, call, read, prompt, "
+            "config, install; `jongo mcp serve --help` and so on.")
     p.add_argument("--list", action="store_true", help="print the tools as JSON and exit, instead of serving")
     p.add_argument("--read-only", action="store_true",
-                   help="offer only the jongo_* tools, not the app's @server functions")
+                   help="offer only the jongo_* tools (and tools marked read_only=True), not the app's @server "
+                        "functions")
     p.add_argument("--user", metavar="USERNAME",
                    help="run tool calls as this user (default: anonymous, so login_required functions refuse)")
 
@@ -759,6 +1037,8 @@ def main(argv=None):
     if argv[:1] == ["cli"]:  # the agent CLI parses its own arguments (its commands come from the app)
         cmd_cli(argparse.Namespace(rest=argv[1:]))
         return
+    if argv[:1] == ["mcp"] and len(argv) > 1 and argv[1] in MCP_SUBCOMMANDS:
+        raise SystemExit(cmd_mcp_sub(argv[1], argv[2:]))
     sub.add_parser("cli", help="the app's agent CLI: every @app.tool as a command (jongo cli --help)")
     args = parser.parse_args(argv)
     if not getattr(args, "fn", None):

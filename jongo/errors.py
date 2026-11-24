@@ -545,6 +545,16 @@ CATALOGUE: dict[str, dict] = {
         'A tool\'s return annotation (or output=) promises a shape, MCP clients rely on it (outputSchema), and the value the function returned doesn\'t fit: a missing key, a wrong type, an extra item. The result is checked before it is sent. In dev the error names the path; in production the caller sees "Server error" and the detail is logged.',
         "Return what the annotation says (e.g. note.to_dict() for a TypedDict of the note's fields), or fix the annotation.",
     ),
+    "J426": _e(
+        "Tool doesn't say whether it is destructive",
+        "A tool that isn't read_only=True and doesn't state destructive= is treated as destructive everywhere (MCP's own default): clients warn before calling it and the CLI refuses it without --yes. That is safe, but probably not what was meant for a tool that only adds data.",
+        'State it: @app.tool(read_only=True), destructive=False (adds or changes data reversibly) or destructive=True.',
+    ),
+    "J427": _e(
+        'No description',
+        'A tool, resource or prompt has no docstring and no description=. Agents choose tools by their descriptions, so one without a description is hard for a model to use correctly.',
+        'Add a docstring (its first line is the summary), or description="...".',
+    ),
     "J428": _e(
         'Resource or prompt definition invalid',
         "@app.resource or @app.prompt can't be used as written: a URI without a scheme or with a reserved one (jongo:, file:, http:, https:), a template variable other than a simple {name}, variables that don't match the function's parameters, two templates that can match the same URI, a prompt argument that isn't a str, or a prompt that returned something other than text or a list of messages.",
