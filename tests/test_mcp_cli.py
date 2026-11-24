@@ -114,7 +114,7 @@ def test_config_parses_for_every_client_and_never_holds_the_token(project):
             assert configs["claude-code"]["entry"]["args"][:4] == ["-m", "jongo", "mcp", "serve"]
         else:
             assert configs["claude-code"]["entry"]["headers"] == {"Authorization": "Bearer ${NOTES_AGENT_TOKEN}"}
-            assert '--header "Authorization: Bearer ${NOTES_AGENT_TOKEN}"' in configs["claude-code"]["command"]
+            assert "--header 'Authorization: Bearer ${NOTES_AGENT_TOKEN}'" in configs["claude-code"]["command"]
             assert configs["codex"]["toml"].endswith('bearer_token_env_var = "NOTES_AGENT_TOKEN"\n')
     refused = jongo(project, "mcp", "config", "--client", "claude-desktop", "--transport", "http", "--url", "x")
     assert refused.returncode == 2

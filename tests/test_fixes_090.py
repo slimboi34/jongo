@@ -284,6 +284,49 @@ def fake_site_packages(tmp_path, monkeypatch):
         del sys.modules[name]
 
 
+# ------------------------------------------------------------------------ S0.5 site-packages --
+
+
+def test_an_installed_app_writes_no_secret_file(fake_site_packages, monkeypatch):
+    site_dir, package = fake_site_packages
+    monkeypatch.delenv("JONGO_SECRET_KEY", raising=False)
+    import importlib
+
+    module = importlib.import_module("pkg_090_installed.server")
+    assert module.app.secret_source == "ephemeral"
+    assert not (package / ".jongo").exists()
+
+
+def test_install_writes_in_the_current_directory_never_site_packages(fake_site_packages, monkeypatch, tmp_path,
+                                                                     capsys):
+    from jongo.cli import cmd_mcp_sub
+
+    site_dir, package = fake_site_packages
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.chdir(project)
+    code = cmd_mcp_sub("install", ["--client", "claude-code,cursor", "--write", "--json",
+                                   "--app", "pkg_090_installed.server"])
+    assert code == 0
+    assert (project / ".mcp.json").exists() and (project / ".cursor" / "mcp.json").exists()
+    assert sorted(p.name for p in package.iterdir() if p.name != "__pycache__") == ["__init__.py", "server.py"]
+    entry = json.loads((project / ".mcp.json").read_text())["mcpServers"]
+    (args,) = [e["args"] for e in entry.values()]
+    assert args[-1] == "pkg_090_installed.server"  # the module, not a file inside site-packages
+
+
+def test_install_refuses_to_write_from_inside_site_packages(fake_site_packages, monkeypatch, capsys):
+    from jongo.cli import cmd_mcp_sub
+
+    site_dir, package = fake_site_packages
+    monkeypatch.chdir(package)
+    code = cmd_mcp_sub("install", ["--client", "claude-code", "--write", "--json", "--app",
+                                   "pkg_090_installed.server"])
+    out = capsys.readouterr().out
+    assert code != 0 and json.loads(out)["error"]["code"] == "J515"
+    assert not (package / ".mcp.json").exists()
+
+
 # ---------------------------------------------------------------------------- S0.6 manifest --
 
 

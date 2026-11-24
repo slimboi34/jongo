@@ -24,7 +24,13 @@ CLIENTS = ("claude-code", "claude-desktop", "cursor", "codex")
 
 
 def _stdio_argv(app_file: str) -> list[str]:
-    return [sys.executable, "-m", "jongo", "mcp", "serve", str(Path(app_file).resolve())]
+    """``python -m jongo mcp serve TARGET``: TARGET is a module name (an installed app) or a file."""
+    target = app_file if _is_module_name(app_file) else str(Path(app_file).resolve())
+    return [sys.executable, "-m", "jongo", "mcp", "serve", target]
+
+
+def _is_module_name(text: str) -> bool:
+    return not text.endswith(".py") and all(part.isidentifier() for part in text.split("."))
 
 
 def desktop_config_path() -> Path:
@@ -67,8 +73,11 @@ def entries(*, client: str, name: str, app_file: str, root, transport: str = "st
             out["command"] = f"claude mcp add --transport stdio {name} -- {shlex.join(argv)}"
         else:
             out["entry"] = {"type": "http", "url": url, **({"headers": {"Authorization": header}} if header else {})}
+            # Single quotes: the shell must pass ${VAR} through for Claude Code to expand when it
+            # connects. In double quotes the shell expands it, and the token lands in argv and in
+            # the client's configuration file.
             out["command"] = f"claude mcp add --transport http {name} {shlex.quote(url)}" + (
-                f' --header "Authorization: Bearer ${{{token_env}}}"' if token_env else "")
+                f" --header 'Authorization: Bearer ${{{token_env}}}'" if token_env else "")
         out["file"] = str(root / ".mcp.json")
         out["user_file"] = None  # user scope: run the command with --scope user
     elif client == "claude-desktop":

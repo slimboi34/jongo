@@ -727,13 +727,19 @@ def _mcp_call(rest: list) -> int:
 
 
 def _mcp_config(sub, args, output, json) -> int:
-    from .agentcli import CliError
+    from ._site import inside_site_packages
+    from .agentcli import CliError, stdio_target
     from .mcp_config import entries, plan_install, write_install
 
     app = _sub_load(args.app)
     module = sys.modules.get(app.name)
     app_file = getattr(module, "__file__", None) or str(app.root / "app.py")
     name = args.name or _server_name(app, app_file)
+    # Project files go in the directory the command runs in, never next to an installed app.
+    root = Path.cwd()
+    if sub == "install" and args.write and not args.user_scope and inside_site_packages(root):
+        raise CliError("J515", f"refusing to write MCP client files inside site-packages ({root})",
+                       "run `jongo mcp install` from your project directory, or pass --user-scope")
     token_env = args.token_env
     if args.transport == "http" and token_env is None:
         server = getattr(app, "mcp_server", None)
@@ -741,8 +747,8 @@ def _mcp_config(sub, args, output, json) -> int:
     url = args.url
     configs = []
     for client in [c.strip() for c in args.client.split(",") if c.strip()]:
-        configs.append(entries(client=client, name=name, app_file=app_file, root=app.root, transport=args.transport,
-                               url=url, token_env=token_env))
+        configs.append(entries(client=client, name=name, app_file=stdio_target(app, app_file), root=root,
+                               transport=args.transport, url=url, token_env=token_env))
     if sub == "config":
         lines = []
         for c in configs:

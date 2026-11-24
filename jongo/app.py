@@ -593,7 +593,14 @@ class Jongo:
     # -- sessions and auth ---------------------------------------------------------------------
 
     def _local_secret(self) -> str:
+        from ._site import inside_site_packages
+
         path = self.root / ".jongo" / "secret"
+        if inside_site_packages(self.root):
+            # An installed package (site-packages/acme_tools): never write there. The key lives
+            # in memory, so sessions reset on restart, and `jongo doctor` says so (J501).
+            self.secret_source = "ephemeral"
+            return secrets.token_urlsafe(48)
         self.secret_source = "file"
         try:
             if path.exists():
