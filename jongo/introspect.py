@@ -317,6 +317,19 @@ def describe(app) -> dict:
     except Exception:
         database = None
 
+    tools, resources, prompts, cli = _surfaces(app, root)
+    server = getattr(app, "mcp_server", None)
+    endpoint = None
+    if server is not None:
+        import os
+
+        from .mcp import MIN_TOKEN
+
+        endpoint = {"path": getattr(app, "mcp_path", None), "dev_tools": server.dev_tools,
+                    "tokens": [{"env": env, "scopes": list(scopes), "user": user,
+                                "set": len((os.environ.get(env) or "").strip()) >= MIN_TOKEN}
+                               for env, scopes, user in server._configured_tokens()],
+                    "rate_limit": str(server.rate_limit) if server.rate_limit is not None else None}
     app_file, _ = _where(app.router.routes[0].handler, root) if pages or routes else (None, None)
     return {
         "jongo": __version__,
@@ -330,6 +343,7 @@ def describe(app) -> dict:
             "layout": app.layout_component.name if app.layout_component is not None else None,
             "login_url": app.login_url,
             "mcp": getattr(app, "mcp_path", None),
+            "mcp_endpoint": endpoint,
         },
         "models": models,
         "server_functions": server_functions,
@@ -338,7 +352,49 @@ def describe(app) -> dict:
         "components": components,
         "channels": channels,
         "schemas": schemas,
+        "tools": tools,
+        "resources": resources,
+        "prompts": prompts,
+        "cli": cli,
     }
+
+
+def _surfaces(app, root) -> tuple[list, list, list, dict]:
+    """The agent surfaces as data: tools, resources, prompts and the CLI's commands."""
+    tools = []
+    for name, tool in sorted(app.tools.items()):
+        entry = tool.describe()
+        entry["file"], entry["line"] = _where(tool.fn, root)
+        tools.append(entry)
+    resources = []
+    for uri, resource in sorted(app.resources.items()):
+        file, line = _where(resource.fn, root)
+        resources.append({"uri": uri, "template": resource.is_template, "name": resource.name,
+                          "title": resource.title, "description": resource.description,
+                          "mime_type": resource.mime_type, "scopes": list(resource.scopes),
+                          "variables": list(resource.variables), "file": file, "line": line})
+    prompts = []
+    for name, prompt in sorted(app.prompts.items()):
+        file, line = _where(prompt.fn, root)
+        prompts.append({"name": name, "title": prompt.title, "description": prompt.description,
+                        "arguments": prompt.arguments, "scopes": list(prompt.scopes), "file": file, "line": line})
+    entry = getattr(app, "cli_entry", None)
+    commands = []
+    try:
+        from .agentcli import Command
+
+        prog = entry.name if entry is not None else "jongo cli"
+        names = set(entry.tools) if entry is not None and entry.tools else None
+        for tool in sorted(app.tools.values(), key=lambda t: t.name):
+            if "cli" in tool.surfaces and (names is None or tool.name in names):
+                command = Command.from_tool(tool)
+                command.prog = prog
+                commands.append(command.entry(prog))
+    except Exception as exc:  # reported, never hidden
+        commands = [{"error": str(exc)}]
+    cli = {"name": entry.name if entry is not None else None, "version": entry.version if entry is not None else None,
+           "commands": commands}
+    return tools, resources, prompts, cli
 
 
 # ------------------------------------------------------------------------------- context --
@@ -436,7 +492,8 @@ def context(app) -> str:
         "exits 1 on a failure. With the app running, `jongo status --json` shows the recent requests, errors "
         "(code, traceback, request id), per-route counters and likely N+1 queries.",
         "- **Tools instead of commands:** `jongo mcp` serves all of the above, plus every `@server` function, "
-        "as MCP tools over stdio (`claude mcp add app -- jongo mcp`)."
+        "as MCP tools over stdio (`claude mcp add app -- jongo mcp`). The app's own tools for its users' agents "
+        "(`@app.tool`) are served by `jongo mcp serve` and run from the shell with `jongo cli`."
         + (f" The running server also answers MCP at `{a['mcp']}`." if a.get("mcp") else "")
         + " `jongo openapi` prints the OpenAPI document generated from the type hints.",
         f"- Database: {a['database']['backend']} ({a['database']['database']})." if a["database"] else
@@ -543,7 +600,39 @@ def context(app) -> str:
         for ch in d["channels"]:
             params = f" · params {', '.join(ch['params'])}" if ch["params"] else ""
             lines.append(f"- `{ch['pattern']}` — guarded by `{ch['guard']}`{params}")
+    lines += _agent_lines(d)
     return "\n".join(lines).rstrip() + "\n"
+
+
+def _agent_lines(d: dict) -> list[str]:
+    """The "Tools for agents" section: the app's MCP server and CLI, its tools, resources and prompts."""
+    from .agentcli import EXIT_CODES
+
+    tools, resources, prompts = d["tools"], d["resources"], d["prompts"]
+    lines = ["", f"## Tools for agents ({len(tools)})", ""]
+    if not tools and not resources and not prompts:
+        lines.append("_None yet. Mark a function with `@app.tool` (and `@app.resource`, `@app.prompt`) to offer it "
+                     "to AI agents over MCP and as a command of the app's CLI; nothing else is exposed._")
+        return lines
+    prog = d["cli"]["name"] or "jongo cli"
+    endpoint = d["app"].get("mcp")
+    lines += [f"- MCP over stdio: `jongo mcp serve` (`jongo mcp config --client claude-code` prints the "
+              "registration)." + (f" Over HTTP: `{endpoint}` on the running app, with a bearer token." if endpoint
+                                  else ""),
+              f"- CLI: `{prog} <command>`; JSON on a pipe, `--dry-run` checks a call, a destructive command needs "
+              "`--yes`. Exit status: " + "; ".join(f"{k} {v.split(' (')[0]}" for k, v in EXIT_CODES.items()) + ".",
+              "", "| tool | what it does | effect | scopes |", "|---|---|---|---|"]
+    for t in tools:
+        a = t["annotations"]
+        effect = "read-only" if a["readOnlyHint"] else ("destructive" if a["destructiveHint"] else "writes")
+        summary = (t["description"].splitlines() or [""])[0].replace("|", "/")
+        lines.append(f"| `{t['name']}` | {summary} | {effect} | {', '.join(t['scopes']) or '-'} |")
+    for r in resources:
+        lines.append(f"- resource `{r['uri']}`: {(r['description'].splitlines() or [''])[0]}")
+    for pr in prompts:
+        args = ", ".join(a["name"] + ("" if a["required"] else "?") for a in pr["arguments"])
+        lines.append(f"- prompt `{pr['name']}({args})`: {(pr['description'].splitlines() or [''])[0]}")
+    return lines
 
 
 def _route_line(r: dict) -> str:
@@ -625,7 +714,11 @@ def check(app) -> dict:
 
     Problem kinds: ``compile`` (a component can't be compiled), ``server_function`` (a
     type hint can't be resolved), ``channel`` (a guard that never returns a value, so it
-    refuses everyone: ``J412``) and ``migrations`` (the schema couldn't be planned).
+    refuses everyone: ``J412``), ``tool``, ``resource`` and ``prompt`` (an agent surface
+    that is unclear or can't work: ``J426``, ``J427``, ``J430``, ``J405``, ``J423``) and
+    ``migrations`` (the schema couldn't be planned). ``warnings`` lists what is allowed but
+    probably not meant (a tool with no output schema, a destructive-sounding read-only
+    tool); ``ok`` depends on ``problems`` only.
     """
     from . import __version__
 
@@ -663,6 +756,11 @@ def check(app) -> dict:
                 "hint": "return True to allow the subscription and False to refuse it",
             })
 
+    from .tools import surface_report
+
+    surface_problems, warnings = surface_report(app)
+    problems += surface_problems
+
     pending: list[dict] = []
     if d["app"]["database"] is not None:
         from . import db
@@ -687,7 +785,8 @@ def check(app) -> dict:
         "app": d["app"]["name"],
         "ok": not problems,
         "problems": problems,
+        "warnings": warnings,
         "counts": {k: len(d[k]) for k in ("models", "server_functions", "pages", "routes", "components", "channels",
-                                          "schemas")},
+                                          "schemas", "tools", "resources", "prompts")},
         "pending_migrations": pending,
     }

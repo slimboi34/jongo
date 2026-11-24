@@ -289,7 +289,7 @@ def test_the_builtin_tools_return_the_same_reports_as_the_cli(app):
     assert list(mcp.call("jongo_describe", {"section": "models"})["structuredContent"]) == ["models"]
     assert mcp.call("jongo_describe", {"section": "nope"})["isError"]
     check = mcp.call("jongo_check")["structuredContent"]
-    assert set(check) == {"jongo", "app", "ok", "problems", "counts", "pending_migrations"}
+    assert set(check) == {"jongo", "app", "ok", "problems", "warnings", "counts", "pending_migrations"}  # 0.9.0: warnings
     doctor = mcp.call("jongo_doctor", {"production": True})["structuredContent"]
     assert doctor["production"] is True and "checks" in doctor
     explained = mcp.call("jongo_explain", {"code": "J302"})["structuredContent"]

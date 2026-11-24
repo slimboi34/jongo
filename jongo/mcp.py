@@ -570,8 +570,7 @@ class McpServer:
         """Decide the message's era and, for a 2026-07-28 request, check its envelope (and headers)."""
         meta = params.get("_meta")
         header = (call.headers or {}).get("mcp-protocol-version")
-        modern = (isinstance(meta, dict) and PV_META in meta) or (
-            method != "initialize" and header is not None and header not in PROTOCOL_VERSIONS)
+        modern = (isinstance(meta, dict) and PV_META in meta) or (method != "initialize" and header in MODERN_VERSIONS)
         if not modern:
             return
         call.era = "modern"

@@ -387,7 +387,8 @@ def cmd_check(args):
     else:
         c = report["counts"]
         print(f"  {c['components']} components, {c['server_functions']} server functions, {c['pages']} pages, "
-              f"{c['routes']} routes, {c['models']} models, {c['channels']} channels")
+              f"{c['routes']} routes, {c['models']} models, {c['channels']} channels"
+              + (f", {c['tools']} tools" if c.get("tools") else ""))
         for op in report["pending_migrations"]:
             flag = _c(" (destructive)", "31") if op["destructive"] else ""
             print(f"  • pending migration: {op['describe']}{flag}")
@@ -399,6 +400,11 @@ def cmd_check(args):
                 print(_c(f"      {p['source'].strip()}", "2"))
             if p.get("hint"):
                 print(_c(f"      hint: {p['hint']}", "2"))
+        for w in report.get("warnings", []):
+            where = f" ({w['file']}:{w['line']})" if w.get("file") else ""
+            print(_c(f"! {w['kind']}", "33;1") + f"{where}: {w['message']}")
+            if w.get("hint"):
+                print(_c(f"      hint: {w['hint']}", "2"))
         if not report["ok"]:
             print(_c("  `jongo explain CODE` explains a code; `jongo doctor` checks the whole setup.", "2"))
         if report["ok"]:
@@ -414,6 +420,22 @@ def cmd_context(args):
     from .introspect import context, describe
 
     app = load_app_for(args)
+    if getattr(args, "update", None):
+        from .agentcli import _Source, agents_block, write_block
+
+        module = sys.modules.get(app.name)
+        entry = getattr(app, "cli_entry", None)
+        source = _Source(app=app, prog=entry.name if entry is not None else "jongo cli",
+                         version=entry.version if entry is not None else None,
+                         names=entry.tools if entry is not None else None,
+                         app_file=getattr(module, "__file__", None))
+        try:
+            changed = write_block(args.update, agents_block(source))
+        except Exception as exc:  # a CliError: the file can't be read or written
+            fail(args, str(exc), error=getattr(exc, "error", {}).get("code", "J515"))
+        print(_c("✓", "32;1"), f"{'updated' if changed else 'unchanged'} {args.update} (the block between "
+                               "<!-- jongo:agent-surfaces:start --> and <!-- jongo:agent-surfaces:end -->)")
+        return
     text = json.dumps(describe(app), indent=2) if args.json else context(app)
     if args.output:
         write_output(args, text.rstrip("\n") + "\n")
@@ -988,6 +1010,9 @@ def main(argv=None):
     p = add("context", cmd_context, "describe this app for an AI coding tool: the rules, then the app's map")
     p.add_argument("--json", action="store_true", help="the map as JSON instead of Markdown")
     p.add_argument("-o", "--output", metavar="FILE", help="write to FILE (e.g. AGENTS.md) instead of stdout")
+    p.add_argument("--update", metavar="FILE",
+                   help="rewrite only the agent-surfaces block of FILE (e.g. AGENTS.md): how agents use the app's "
+                        "MCP server and CLI; appended if the file has none")
 
     p = add("openapi", cmd_openapi,
             "print the OpenAPI 3.1 document for this app: every server function, page and route, from the type hints")
