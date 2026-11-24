@@ -567,6 +567,11 @@ CATALOGUE: dict[str, dict] = {
         'The MCP client cancelled the call (or disconnected), or the CLI was interrupted. A tool stops where it calls ctx.check_cancelled() or reads ctx.cancelled; no response is sent for a cancelled MCP request.',
         'Nothing to fix; call it again if it was cancelled by mistake. A long tool should check ctx.cancelled as it goes.',
     ),
+    "J432": _e(
+        'Protocol version or request headers refused',
+        "An MCP request named a protocol revision this server doesn't serve (JSON-RPC -32022, with the supported list), or its MCP-Protocol-Version, Mcp-Method or Mcp-Name header disagrees with the body (-32020), or a 2026-07-28 request used a method that revision removed (initialize, ping).",
+        "Use an MCP client that speaks 2026-07-28 or 2025-11-25 and earlier; don't rewrite MCP headers in a proxy.",
+    ),
     # -- J5xx configuration, CLI and deployment -----------------------------------------------
     "J501": _e(
         "Secret key not set (or too weak) for production",

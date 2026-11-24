@@ -1106,6 +1106,7 @@ code is never reused. `jongo explain CODE` has the explanation and an example fo
 | `J428` | Resource or prompt definition invalid | Fix the definition named in the message: one {name} per parameter, a scheme of the app's own (notes://), str prompt arguments. |
 | `J430` | Return value can't be serialised | Return dicts, lists, str, int, float, bool or None (Model rows: .to_dict()); annotate the return type to match. |
 | `J431` | Call cancelled | Nothing to fix; call it again if it was cancelled by mistake. A long tool should check ctx.cancelled as it goes. |
+| `J432` | Protocol version or request headers refused | Use an MCP client that speaks 2026-07-28 or 2025-11-25 and earlier; don't rewrite MCP headers in a proxy. |
 
 **Configuration, CLI and deployment**
 

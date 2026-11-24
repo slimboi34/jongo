@@ -1,116 +1,168 @@
-"""An MCP server for the app: let a coding agent inspect it and call it, with no glue code.
+"""An MCP server for the app: its marked tools, resources and prompts, and the developer's own tools.
 
-The Model Context Protocol is how agents such as Claude Code discover and call tools. A
-Jongo app already knows everything such a tool list needs: its ``@server`` functions have
-names, docstrings and type hints, and ``jongo context/check/doctor`` already answer in
-JSON. This module serves that over MCP, two ways:
+The Model Context Protocol is how agents such as Claude Code discover and call tools. Two
+kinds of server come from one class:
 
-**From the project, over stdio** (what a coding agent on your machine uses)::
+**The app's own server**, for its users' agents. It offers what the app marks with
+``@app.tool``, ``@app.resource`` and ``@app.prompt`` (nothing else: default deny)::
 
-    jongo mcp                       # speaks MCP on stdin/stdout for the app in this directory
+    jongo mcp serve app.py              # over stdio
+    app.mcp(tokens={...})               # POST /_jongo/mcp on the running server (Streamable HTTP)
+
+**The developer server**, for the coding agent working ON the app (0.6.0)::
+
+    jongo mcp                           # stdio: the jongo_* tools, every @server function, the marked tools
     claude mcp add myapp -- jongo mcp
 
-**From the running server, over HTTP** (opt in, in ``app.py``)::
+The ``jongo_*`` tools (context, describe, check, doctor, explain, status, openapi, get) are
+the same reports as the CLI commands. Over HTTP they are offered to a token holding the
+scope ``jongo:dev`` (which ``*``, the scope of ``JONGO_MCP_TOKEN``, includes).
 
-    app.mcp()                                   # POST /_jongo/mcp: the diagnostic tools
-    app.mcp(tools=[add_todo, list_todos])       # ...plus these server functions
-    app.mcp(tools="all", act_as=lambda request: User.get(username="agent"))
-
-Tools an agent gets:
-
-* ``jongo_context``, ``jongo_describe``, ``jongo_check``, ``jongo_doctor``, ``jongo_explain``,
-  ``jongo_status``, ``jongo_openapi``: the same reports as the CLI commands, read from the
-  live registries.
-* ``jongo_get``: render a page or call a GET route in-process and return the result.
-* One tool per exposed ``@server`` function, named after it. Its input schema is generated
-  from the type hints (:func:`jongo.schema.function_schema`), and a call goes through the
-  same checks as a call from the browser: arguments validated against the hints,
-  ``login_required``/``admin_required`` enforced, rate limits counted.
+**Protocol revisions.** The server speaks 2026-07-28 (stateless: every request carries its
+version in ``_meta``, ``server/discover`` replaces the handshake) and, for clients that still
+open with ``initialize``, 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05. Each message is
+answered in the era it was sent in.
 
 A failed call comes back as a tool error carrying the Jongo error code and hint, so the
-agent can run ``jongo_explain`` on it.
+agent can run ``jongo_explain`` on it (or ``jongo explain`` the code).
 
 **Who may connect over HTTP.** The endpoint doesn't exist until ``app.mcp()`` is called.
 Under ``jongo dev`` it accepts connections from this machine only, addressed as
-``localhost`` or ``127.0.0.1``. In production it requires
-``Authorization: Bearer $JONGO_MCP_TOKEN`` (at least 16 characters); without that variable
-set it refuses everyone. A request carrying a browser ``Origin`` from another site, or (in
-dev) a ``Host`` that isn't this machine, is refused (``J420``): together those stop a web
-page from reaching a local server, directly or by DNS rebinding.
-
-The transport is MCP's Streamable HTTP in its simplest form: each POST carries one
-JSON-RPC message and gets one JSON response; the server pushes nothing, so there is no
-session and no stream to keep open.
+``localhost`` or ``127.0.0.1``. Otherwise it requires a bearer token: ``JONGO_MCP_TOKEN``
+(every scope) or one named in ``app.mcp(tokens=...)`` (its scopes). A request carrying a
+browser ``Origin`` from another site, or (in dev) a ``Host`` that isn't this machine, is
+refused (``J420``): together those stop a web page from reaching a local server, directly or
+by DNS rebinding.
 """
 from __future__ import annotations
 
+import base64
+import contextvars
+import hashlib
 import hmac
-import io
 import json
 import os
 import sys
-import traceback
+import threading
 import urllib.parse
 from typing import Any
 
-from .errors import HTTPError, JongoError, app_location, classify, hint_for
-from .http import _LOCAL_NAMES, IN_PROCESS_HOST, _hostname
+from .errors import HTTPError, JongoError, hint_for
+from .http import _LOCAL_NAMES, _hostname
+from .tools import LOCAL, Principal, ToolContext, failure, implicit_tool, local_request, resolve_user, run_tool
 
-__all__ = ["McpServer", "serve_stdio", "PROTOCOL_VERSIONS"]
+__all__ = ["McpServer", "serve_stdio", "PROTOCOL_VERSIONS", "MODERN_VERSIONS"]
 
-#: Protocol revisions this server answers to, newest first. A client asking for one of
-#: them gets it; any other request is answered with the newest.
+#: Revisions reached through the ``initialize`` handshake, newest first. A client asking for
+#: one of them gets it; any other request is answered with the newest.
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+#: Revisions where every request carries its own version (no handshake, no session).
+MODERN_VERSIONS = ("2026-07-28",)
+
+PV_META = "io.modelcontextprotocol/protocolVersion"
+CAPS_META = "io.modelcontextprotocol/clientCapabilities"
+LOG_META = "io.modelcontextprotocol/logLevel"
+SERVER_META = "io.modelcontextprotocol/serverInfo"
 
 #: The longest page body ``jongo_get`` returns, in characters.
 MAX_BODY = 20_000
+#: How long a production client may cache a list (``ttlMs``); 0 in dev, where a reload changes it.
+LIST_TTL_MS = 300_000
 
 _PARSE_ERROR, _INVALID_REQUEST, _METHOD_NOT_FOUND, _INVALID_PARAMS, _INTERNAL = -32700, -32600, -32601, -32602, -32603
+_HEADER_MISMATCH, _UNSUPPORTED_VERSION, _RESOURCE_NOT_FOUND = -32020, -32022, -32002
+#: The HTTP status for a JSON-RPC error in a 2026-07-28 exchange.
+_MODERN_STATUS = {_PARSE_ERROR: 400, _INVALID_REQUEST: 400, _INVALID_PARAMS: 400, _HEADER_MISMATCH: 400,
+                  _UNSUPPORTED_VERSION: 400, _METHOD_NOT_FOUND: 404}
+_LISTS = ("tools/list", "resources/list", "resources/templates/list", "prompts/list")
+_NAME_BEARING = {"tools/call": "name", "prompts/get": "name", "resources/read": "uri"}
 
 _NO_ARGS = {"type": "object", "properties": {}, "additionalProperties": False}
-
-
 _LOOPBACK = ("127.0.0.1", "::1", "::ffff:127.0.0.1")
 
 
 class _RpcError(Exception):
     """A JSON-RPC protocol error (as opposed to a tool that ran and failed)."""
 
-    def __init__(self, number: int, message: str, code: str | None = None):
+    def __init__(self, number: int, message: str, code: str | None = None, data: dict | None = None):
         super().__init__(message)
         self.number = number
         self.message = message
         self.code = code
+        self.data = data
 
 
-def _local_environ(method: str, path: str) -> dict:
-    path, _, query = path.partition("?")
-    return {
-        "REQUEST_METHOD": method, "PATH_INFO": path.encode("utf-8").decode("latin-1"), "QUERY_STRING": query,
-        "SERVER_NAME": "mcp.local", "SERVER_PORT": "80", "SERVER_PROTOCOL": "HTTP/1.1", "HTTP_HOST": "mcp.local",
-        "REMOTE_ADDR": "127.0.0.1", "wsgi.input": io.BytesIO(b""), "wsgi.url_scheme": "http",
-        "wsgi.errors": io.StringIO(), "CONTENT_LENGTH": "0", "CONTENT_TYPE": "",
-        IN_PROCESS_HOST: "mcp.local",  # made up in-process: the app's Host check lets it through
-    }
+class _Call:
+    """One message being handled: its era, how it arrived, who sent it and the way back."""
+
+    __slots__ = ("era", "version", "transport", "principal", "request", "emit", "cancel", "progress_token",
+                 "log_level", "headers", "dry_run", "set_level")
+
+    def __init__(self, *, transport: str, principal: Principal, request=None, emit=None, cancel=None, headers=None):
+        self.era = "legacy"
+        self.version: str | None = None
+        self.transport = transport
+        self.principal = principal
+        self.request = request
+        self.emit = emit
+        self.cancel = cancel if cancel is not None else threading.Event()
+        self.progress_token = None
+        self.log_level: str | None = None
+        self.headers = headers  # lowercase name -> value, for an HTTP request
+        self.dry_run = False    # tools/call with _meta["jongo/dryRun"]: validate and check, don't run
+        self.set_level = None   # legacy stdio: where logging/setLevel stores the connection's level
+
+
+#: The stdio connection a message arrived on (its transport, principal, writer and log level),
+#: so ``serve_stdio`` can go through the public ``McpServer.handle(message)``.
+_CHANNEL: contextvars.ContextVar = contextvars.ContextVar("jongo_mcp_channel", default=None)
+
+
+def _decode_header(value: str | None) -> str | None:
+    """An ``Mcp-Name`` value: verbatim, or the ``=?base64?...?=`` form decoded (None if malformed)."""
+    if value is None or not (value.startswith("=?base64?") and value.endswith("?=")):
+        return value
+    payload = value[len("=?base64?"):-2]
+    try:
+        decoded = base64.b64decode(payload, validate=True)
+        if base64.b64encode(decoded).decode("ascii") != payload:
+            return None
+        return decoded.decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        return None
+
+
+def _encode_cursor(offset: int, fingerprint: str) -> str:
+    raw = json.dumps({"o": offset, "f": fingerprint}, separators=(",", ":")).encode()
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def _fingerprint(names) -> str:
+    return hashlib.sha256("\x00".join(names).encode("utf-8")).hexdigest()[:12]
 
 
 class McpServer:
     """The MCP face of one app: its tool list, and the handler for each JSON-RPC message.
 
-    You rarely build one yourself: ``jongo mcp`` and ``app.mcp()`` do. It is public so a
-    test (or another transport) can drive it directly.
+    You rarely build one yourself: ``jongo mcp``, ``jongo mcp serve`` and ``app.mcp()`` do.
+    It is public so a test (or another transport) can drive it directly.
 
     Parameters:
         app: the Jongo app.
-        tools: which ``@server`` functions to expose as tools: ``"all"`` for every one the
-            app defines, a list of the functions themselves, or ``None`` for none (the
-            ``jongo_*`` tools are always there).
-        act_as: who a tool call runs as. A callable ``act_as(request) -> User | None``,
-            or a user, or ``None`` for anonymous. Functions marked ``login_required`` fail
-            with ``J208`` for an anonymous caller.
+        tools: which unmarked ``@server`` functions to expose as well, as in 0.6.0: ``"all"``,
+            a list of the functions, or ``None`` for none. Functions marked with
+            ``@app.tool`` are always offered (to a caller holding their scopes).
+        act_as: who a tool call runs as when the caller names no user: a callable
+            ``act_as(request) -> User | None``, a user, or ``None`` for anonymous.
         detail: include exception messages, file and line in tool errors when the app's own
-            code raises. Defaults to dev mode (and never when ``JONGO_ENV=production``);
-            ``jongo mcp`` turns it on, since its caller is the developer.
+            code raises. Defaults to dev mode (and never when ``JONGO_ENV=production``).
+        principal: who a stdio or in-process caller is (default: every scope, anonymous).
+        dev_tools: the ``jongo_*`` tools and ``jongo://`` resources: ``None`` offers them to a
+            principal holding ``jongo:dev``, ``True`` to everyone, ``False`` to nobody.
+        read_only: offer only read-only tools (the ``jongo_*`` tools and tools marked
+            ``read_only=True``).
+        page_size: list page size (1 to 1,000).
+        instructions: the server instructions sent to clients.
 
     Example::
 
@@ -119,10 +171,22 @@ class McpServer:
         server.call("add_todo", {"title": "Write docs"})    # -> {"content": [...], "isError": False, ...}
     """
 
-    def __init__(self, app, *, tools="all", act_as=None, detail: bool | None = None):
+    def __init__(self, app, *, tools="all", act_as=None, detail: bool | None = None, principal: Principal | None = None,
+                 dev_tools: bool | None = None, read_only: bool = False, page_size: int = 100,
+                 instructions: str | None = None, name: str | None = None):
         self.app = app
         self.act_as = act_as
         self.detail = detail
+        self.principal = principal or LOCAL
+        self.dev_tools = dev_tools
+        self.read_only = bool(read_only)
+        if isinstance(page_size, bool) or not isinstance(page_size, int) or not 1 <= page_size <= 1000:
+            raise JongoError(f"page_size must be a whole number from 1 to 1000, not {page_size!r}", code="J422")
+        self.page_size = page_size
+        if instructions is not None and not isinstance(instructions, str):
+            raise JongoError("instructions= must be a str written in the source", code="J423")
+        self.instructions = instructions
+        self.name = name
         self._selection = tools
         if tools is not None and tools != "all":
             from .rpc import ServerFunction
@@ -134,32 +198,77 @@ class McpServer:
                     code="J421", hint='pass the decorated functions themselves, or tools="all"',
                 )
             self._selection = list(tools)
+        self._inflight: dict = {}
+        self._inflight_lock = threading.Lock()
 
-    # -- the tool list ---------------------------------------------------------------------
+    # -- what is offered ------------------------------------------------------------------
 
-    def _functions(self) -> dict:
-        """Exposed server functions by tool name (looked up live, so a reload is reflected)."""
+    def _dev_tools_for(self, principal: Principal) -> bool:
+        if self.dev_tools is None:
+            return principal.holds("jongo:dev")
+        return bool(self.dev_tools)
+
+    def _app_tools(self) -> dict:
+        """Every app tool by name: the marked ones, then the selected unmarked @server functions."""
         from .introspect import _belongs_to_app
         from .rpc import SERVER_FUNCTIONS
 
+        out = {name: tool for name, tool in self.app.tools.items() if "mcp" in tool.surfaces}
         if self._selection is None:
             chosen = []
         elif self._selection == "all":
             chosen = [f for f in SERVER_FUNCTIONS.values() if _belongs_to_app(f.fn)]
         else:
             chosen = list(self._selection)
+        chosen = [f for f in chosen if f.tool is None or f.tool.app is not self.app]
         counts: dict[str, int] = {}
         for fn in chosen:
             counts[fn.fn.__name__] = counts.get(fn.fn.__name__, 0) + 1
-        out = {}
         for fn in sorted(chosen, key=lambda f: f.id):
             name = fn.fn.__name__
-            if counts[name] > 1 or name.startswith("jongo_"):  # two modules, one name: qualify both
+            if counts[name] > 1 or name.startswith("jongo_") or name in out:  # two modules, one name: qualify
                 name = fn.id.replace(".", "_")
-            out[name[:64]] = fn
+            if len(name) > 64:  # never cut silently: two long names would collide
+                name = name[:55] + "_" + hashlib.sha256(fn.id.encode()).hexdigest()[:8]
+            out[name] = implicit_tool(self.app, fn, name)
         return out
 
-    def tools(self) -> list[dict]:
+    def _tool_table(self, principal: Principal) -> dict:
+        """The tools this principal may see and call, in list order: jongo_* first, then by name."""
+        table: dict[str, Any] = {}
+        if self._dev_tools_for(principal):
+            table.update({t["name"]: None for t in _BUILTIN_TOOLS})
+        for name, tool in sorted(self._app_tools().items()):
+            if principal.missing(tool.scopes) or (self.read_only and not tool.read_only):
+                continue
+            table[name] = tool
+        return table
+
+    def _describe_tool(self, name: str, tool) -> dict:
+        if tool is None:
+            return dict(next(t for t in _BUILTIN_TOOLS if t["name"] == name))
+        out: dict[str, Any] = {"name": name}
+        if tool.title:
+            out["title"] = tool.title
+        out["description"] = tool.description or f"The app's tool {name}."
+        out["inputSchema"] = tool.input_schema()
+        schema = tool.output_schema()
+        if schema is not None:
+            out["outputSchema"] = schema
+        out["annotations"] = tool.annotations()
+        meta: dict[str, Any] = {"jongo/function": tool.id}
+        if not tool.implicit:
+            if tool.scopes:
+                meta["jongo/scopes"] = list(tool.scopes)
+            if tool.confirm:
+                meta["jongo/confirm"] = tool.confirm
+            if tool.examples:
+                meta["jongo/examples"] = tool.examples
+            meta["jongo/dryRun"] = True
+        out["_meta"] = meta
+        return out
+
+    def tools(self, principal: Principal | None = None) -> list[dict]:
         """Every tool as MCP describes one: ``name``, ``description``, ``inputSchema``, ``annotations``.
 
         Example::
@@ -167,47 +276,92 @@ class McpServer:
             [t["name"] for t in McpServer(app).tools()]
             # ['jongo_context', 'jongo_describe', ..., 'add_todo', 'toggle_todo']
         """
-        from .schema import function_schema
+        principal = principal or self.principal
+        return [self._describe_tool(name, tool) for name, tool in self._tool_table(principal).items()]
 
-        out = [dict(tool) for tool in _BUILTIN_TOOLS]
-        for name, fn in self._functions().items():
-            doc = (fn.fn.__doc__ or "").strip()
-            notes = []
-            if fn.admin_required:
-                notes.append("Admins only.")
-            elif fn.login_required:
-                notes.append("Requires a signed-in user.")
-            if fn.rate_limit is not None:
-                notes.append(f"Rate limit: {fn.rate_limit}.")
-            description = " ".join(part for part in (doc or f"The app's server function {fn.id}.", *notes) if part)
-            out.append({
-                "name": name,
-                "title": fn.fn.__name__.replace("_", " ").capitalize(),
-                "description": description,
-                "inputSchema": function_schema(fn),
-                "annotations": {"readOnlyHint": False, "openWorldHint": False},
-                "_meta": {"jongo/function": fn.id},
-            })
+    def _resource_items(self, principal: Principal) -> list[dict]:
+        out = [dict(r) for r in _RESOURCES] if self._dev_tools_for(principal) else []
+        for resource in sorted(self.app.resources.values(), key=lambda r: r.uri):
+            if principal.missing(resource.scopes):
+                continue
+            if not resource.is_template:
+                out.append(resource.listing())
+            elif resource.lister is not None:
+                try:
+                    listed = list(resource.lister())[:1000]
+                except Exception as exc:  # a broken list= shouldn't take the whole list down
+                    from . import log as jlog
+
+                    jlog.get_logger("mcp").warning("list= of resource %s failed: %s", resource.uri, exc)
+                    listed = []
+                for item in listed:
+                    if isinstance(item, dict) and isinstance(item.get("uri"), str) and resource.match(item["uri"]):
+                        entry = {"uri": item["uri"], "name": str(item.get("name") or item["uri"])}
+                        for key in ("title", "description"):
+                            if isinstance(item.get(key), str):
+                                entry[key] = item[key]
+                        entry["mimeType"] = resource.mime_type or "application/json"
+                        out.append(entry)
         return out
+
+    def _template_items(self, principal: Principal) -> list[dict]:
+        return [r.listing() for r in sorted(self.app.resources.values(), key=lambda r: r.uri)
+                if r.is_template and not principal.missing(r.scopes)]
+
+    def _prompt_items(self, principal: Principal) -> list[dict]:
+        return [p.listing() for name, p in sorted(self.app.prompts.items()) if not principal.missing(p.scopes)]
+
+    def _capabilities(self, call: _Call) -> dict:
+        caps: dict[str, Any] = {}
+        if self._tool_table(call.principal) or self.app.tools:
+            caps["tools"] = {"listChanged": False}
+        if self._dev_tools_for(call.principal) or self.app.resources:
+            caps["resources"] = {"listChanged": False, "subscribe": False}
+        if self.app.prompts:
+            caps["prompts"] = {"listChanged": False}
+        if call.era == "modern" or call.transport == "stdio":
+            caps["logging"] = {}
+        return caps
+
+    def _server_info(self) -> dict:
+        from . import __version__
+
+        return {"name": self.name or f"jongo-{self.app.name}", "title": self.app.title, "version": __version__}
+
+    def _instructions(self, principal: Principal) -> str:
+        if self.instructions is not None:
+            return self.instructions
+        if self._dev_tools_for(principal):
+            return _INSTRUCTIONS
+        return (f"The tools, resources and prompts of {self.app.title}, a Jongo app. A failed call is a tool error "
+                "carrying a code such as J403 and a hint; tools marked destructive change data that can't be "
+                "restored.")
+
+    def _ttl(self) -> int:
+        return 0 if self.app._status_open() or self.app.dev else LIST_TTL_MS
 
     # -- calling ---------------------------------------------------------------------------
 
-    def _request(self, request=None, method="POST", path="/_jongo/mcp"):
-        """The request a tool runs with: the HTTP one, or a local stand-in over stdio."""
-        from .http import Request
+    def _request(self, request=None, method="POST", path="/_jongo/mcp", principal: Principal | None = None):
+        """The request a tool runs with: the HTTP one, or a local stand-in over stdio.
 
+        Identity comes from the principal's user, else ``act_as``, never from a cookie: this
+        endpoint is exempt from the CSRF check, so a browser session must not carry authority.
+        """
         if request is None:
-            request = Request(_local_environ(method, path), self.app)
-            self.app._load_session(request)
-        actor = self.act_as
-        if callable(actor):
-            actor = actor(request)
-        # Identity comes from act_as alone, never from a cookie: this endpoint is exempt from
-        # the CSRF check, so a browser session must not carry any authority here.
+            request = local_request(self.app, method, path)
+        principal = principal or self.principal
+        if principal.user is not None:
+            actor = resolve_user(principal.user)
+        else:
+            actor = self.act_as
+            if callable(actor):
+                actor = actor(request)
         request.user = actor
         return request
 
-    def call(self, name: str, arguments: dict | None = None, request=None) -> dict:
+    def call(self, name: str, arguments: dict | None = None, request=None, *, principal: Principal | None = None,
+             _call: _Call | None = None) -> dict:
         """Run one tool and return an MCP tool result.
 
         Parameters:
@@ -222,88 +376,105 @@ class McpServer:
             does not raise.
 
         Raises:
-            JongoError: code ``J421`` when no tool has that name.
+            JongoError: code ``J421`` when no tool has that name (or the caller's scopes don't
+            cover it: the two can't be told apart).
 
         Example::
 
             result = server.call("jongo_explain", {"code": "J302"})
             result["structuredContent"]["title"]     # "Database schema is behind the models"
         """
+        principal = principal or (_call.principal if _call is not None else self.principal)
         arguments = {} if arguments is None else arguments
         if not isinstance(arguments, dict):
             raise JongoError(f"the arguments of {name!r} must be an object", code="J422")
-        builtin = _BUILTINS.get(name)
-        function = None if builtin is not None else self._functions().get(name)
-        if builtin is None and function is None:
+        table = self._tool_table(principal)
+        if name not in table:
             raise JongoError(f"no tool named {name!r}", code="J421",
-                             hint="tools/list shows the tools; app functions appear only if the server "
-                                  "exposes them (app.mcp(tools=...))")
-        # Details only where the dev error page would show them: dev mode, and not a server
-        # that JONGO_ENV declares to be production.
+                             hint="tools/list shows the tools this caller may use")
+        tool = table[name]
         detail = self.app._status_open() if self.detail is None else self.detail
-        try:
-            if builtin is not None:
-                value = builtin(self, arguments, request)
-            else:
-                value = self._invoke(function, arguments, request)
-        except Exception as exc:
-            return self._failure(exc, detail)
-        return _result(value)
-
-    def _invoke(self, function, arguments: dict, request):
-        from .http import Response
-        from .vdom import to_json_data
-
-        result = function.invoke(self._request(request), [], arguments)
-        if isinstance(result, Response):
-            location = result.headers.get("Location")
-            if location:
-                return {"redirect": location}
-            raise HTTPError(500, "server functions can return data or redirect(), not other responses",
-                            code="J408")
-        return to_json_data(result, f"{function.fn.__name__}() result")
-
-    def _failure(self, exc: Exception, detail: bool) -> dict:
-        code, hint = classify(exc)
-        expected = isinstance(exc, HTTPError) or type(exc).__name__ == "ValidationError"
-        if code == "J000":
-            code, hint = "J407", hint_for("J407")
-        error: dict[str, Any] = {"code": code, "type": type(exc).__name__}
-        if expected or detail:
-            error["message"] = getattr(exc, "message", None) if isinstance(getattr(exc, "message", None), str) \
-                else str(exc)
-            error["hint"] = hint
-        else:  # production, and the app's own code raised: say no more than a browser would be told
-            error["message"] = "Server error"
-        errors = getattr(exc, "errors", None)
-        if isinstance(errors, dict):
-            error["errors"] = {str(k): str(v) for k, v in errors.items()}
-        if isinstance(exc, HTTPError):
-            error["status"] = exc.status
-        if getattr(exc, "retry_after", None):
-            error["retry_after"] = exc.retry_after
-        if detail and not expected:
-            file, line = app_location(exc, self.app.root)
-            if file:
-                error["file"], error["line"] = file, line
-            error["traceback"] = "".join(traceback.format_exception(exc))[-4000:]
-        error["explain"] = f"jongo explain {code}"
-        if not expected:
+        dry_run = _call is not None and _call.dry_run
+        if tool is None and dry_run:
+            return _result({"dry_run": True, "tool": name, "arguments": arguments, "destructive": False}, wrap=False)
+        if tool is None:
             try:
-                self.app.monitor.record_error(exc, rid=None, method="MCP", path="/_jongo/mcp", root=self.app.root,
-                                              code=code, hint=hint)
-            except Exception:
-                pass
-        text = f"[{code}] {error['message']}" + (f"\nhint: {error['hint']}" if error.get("hint") else "")
-        return {"content": [{"type": "text", "text": text}], "structuredContent": {"error": error}, "isError": True}
+                value = _BUILTINS[name](self, arguments, request)
+            except Exception as exc:
+                return _error_result(failure(self.app, exc, detail))
+            return _result(value)
+        request = self._request(request, principal=principal)
+        ctx = ToolContext(surface="mcp", request=request, principal=principal, dry_run=dry_run,
+                          emit=_call.emit if _call is not None else None,
+                          progress_token=_call.progress_token if _call is not None else None,
+                          log_level=_call.log_level if _call is not None else None,
+                          cancel=_call.cancel if _call is not None else None)
+        outcome = run_tool(self.app, tool, arguments, request=request, principal=principal, surface="mcp", ctx=ctx,
+                           dry_run=dry_run, detail=detail)
+        if not outcome.ok:
+            return _error_result(outcome.error)
+        if outcome.dry_run:
+            return _result({"dry_run": True, "tool": name, "arguments": outcome.value,
+                            "destructive": tool.is_destructive}, wrap=False)
+        wrap = tool.wraps()
+        return _result(outcome.value, wrap=(not isinstance(outcome.value, dict)) if wrap is None else wrap)
+
+    def _read(self, uri, call: _Call) -> dict:
+        """``resources/read``: a ``jongo://`` resource or one of the app's."""
+        unknown = (_INVALID_PARAMS if call.era == "modern" else _RESOURCE_NOT_FOUND, f"no resource {uri!r}", "J421")
+        if not isinstance(uri, str):
+            raise _RpcError(_INVALID_PARAMS, "resources/read needs the resource's uri", "J422")
+        if self._dev_tools_for(call.principal):
+            for resource in _RESOURCES:
+                if resource["uri"] == uri:
+                    text = _read_resource(self, uri)
+                    return {"contents": [{"uri": uri, "mimeType": resource["mimeType"], "text": text}]}
+        found = None
+        resources = sorted(self.app.resources.values(), key=lambda r: (r.is_template, r.uri))
+        for resource in resources:
+            raw = resource.match(uri)
+            if raw is not None:
+                found = (resource, raw)
+                break
+        if found is None or call.principal.missing(found[0].scopes):
+            raise _RpcError(*unknown)
+        resource, raw = found
+        request = self._request(call.request, principal=call.principal)
+        try:
+            return {"contents": resource.read(uri, raw, request)}
+        except HTTPError as exc:
+            if exc.status == 404:
+                raise _RpcError(*unknown) from None
+            raise _RpcError(_INVALID_PARAMS, exc.message, exc.code) from None
+        except JongoError as exc:
+            raise _RpcError(_INTERNAL if exc.code == "J430" else _INVALID_PARAMS, str(exc), exc.code) from None
+        except Exception as exc:
+            if "DoesNotExist" in {c.__name__ for c in type(exc).__mro__}:
+                raise _RpcError(*unknown) from None
+            detail = self.app._status_open() if self.detail is None else self.detail
+            error = failure(self.app, exc, detail)
+            raise _RpcError(_INTERNAL, error["message"], error["code"]) from None
+
+    def _prompt(self, params: dict, call: _Call) -> dict:
+        name = params.get("name")
+        prompt = self.app.prompts.get(name) if isinstance(name, str) else None
+        if prompt is None or call.principal.missing(prompt.scopes):
+            raise _RpcError(_INVALID_PARAMS, f"no prompt named {name!r}", "J421")
+        arguments = params.get("arguments") or {}
+        try:
+            return prompt.get(arguments)
+        except JongoError as exc:
+            raise _RpcError(_INVALID_PARAMS if exc.code == "J422" else _INTERNAL, str(exc), exc.code) from None
 
     # -- JSON-RPC --------------------------------------------------------------------------
 
-    def handle(self, message, request=None) -> dict | None:
+    def handle(self, message, request=None, *, principal: Principal | None = None, transport: str = "memory",
+               headers: dict | None = None, emit=None, cancel=None) -> dict | None:
         """Answer one JSON-RPC message; returns the response, or None for a notification.
 
-        Supports ``initialize``, ``ping``, ``tools/list``, ``tools/call``,
-        ``resources/list`` and ``resources/read``. Anything else is "method not found".
+        The message is answered in its own era: one carrying
+        ``params._meta["io.modelcontextprotocol/protocolVersion"]`` is a 2026-07-28 request;
+        anything else (``initialize`` first) is answered as 2025-11-25 and earlier.
 
         Example::
 
@@ -311,6 +482,15 @@ class McpServer:
                            "params": {"protocolVersion": "2025-06-18", "capabilities": {},
                                       "clientInfo": {"name": "test", "version": "0"}}})
         """
+        channel = _CHANNEL.get()
+        if channel is not None and transport == "memory" and request is None:
+            call = channel()
+        else:
+            call = _Call(transport=transport, principal=principal or self.principal, request=request, emit=emit,
+                         cancel=cancel, headers=headers)
+        return self._handle(message, call)
+
+    def _handle(self, message, call: _Call) -> dict | None:
         if not isinstance(message, dict) or message.get("jsonrpc") != "2.0" or not isinstance(
                 message.get("method"), str):
             if isinstance(message, dict) and "method" not in message and ("result" in message or "error" in message):
@@ -318,59 +498,172 @@ class McpServer:
             return _error(message.get("id") if isinstance(message, dict) else None, _INVALID_REQUEST,
                           "not a JSON-RPC 2.0 request", "J422")
         is_notification = "id" not in message
-        method, params = message["method"], message.get("params") or {}
+        method, params = message["method"], message.get("params")
+        params = {} if params is None else params
         try:
             if not isinstance(params, dict):
                 raise _RpcError(_INVALID_PARAMS, "params must be an object", "J422")
-            result = self._dispatch(method, params, request)
+            self._settle_era(method, params, call)
+            meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+            token = meta.get("progressToken")
+            if isinstance(token, (str, int)) and not isinstance(token, bool):
+                call.progress_token = token
+            if call.era == "modern" and isinstance(meta.get(LOG_META), str):
+                call.log_level = meta[LOG_META]
+            result = self._dispatch(method, params, call, message.get("id"))
         except _RpcError as exc:
-            return None if is_notification else _error(message.get("id"), exc.number, exc.message, exc.code)
+            return None if is_notification else _error(message.get("id"), exc.number, exc.message, exc.code, exc.data)
         except JongoError as exc:
+            if is_notification:
+                return None
+            if exc.code == "J421" and method == "tools/call":
+                return _error(message.get("id"), _INVALID_PARAMS, str(exc), "J421")
             number = _INVALID_PARAMS if exc.code in ("J421", "J422") else _INTERNAL
-            return None if is_notification else _error(message.get("id"), number, str(exc), exc.code)
-        except Exception as exc:  # a bug here must not take the connection down
-            return None if is_notification else _error(message.get("id"), _INTERNAL, f"{type(exc).__name__}: {exc}")
-        if is_notification:
+            return _error(message.get("id"), number, str(exc), exc.code)
+        except Exception as exc:  # a bug here must not take the connection down, nor leak its text
+            if is_notification:
+                return None
+            detail = self.app._status_open() if self.detail is None else self.detail
+            text = f"{type(exc).__name__}: {exc}" if detail else "Server error"
+            try:
+                from .monitor import redact
+
+                text = redact(text, 2000)
+                self.app.monitor.record_error(exc, rid=None, method="MCP", path="/_jongo/mcp", root=self.app.root,
+                                              code="J000", hint=None)
+            except Exception:
+                pass
+            return _error(message.get("id"), _INTERNAL, text)
+        if is_notification or result is None:
             return None
+        if call.era == "modern":
+            result = {"resultType": "complete", **result}
+            result["_meta"] = {**(result.get("_meta") or {}), SERVER_META: self._server_info()}
+            if method in _LISTS:
+                result["ttlMs"], result["cacheScope"] = self._ttl(), "private"
+            elif method == "resources/read":
+                result["ttlMs"], result["cacheScope"] = 0, "private"
         return {"jsonrpc": "2.0", "id": message["id"], "result": result}
 
-    def _dispatch(self, method: str, params: dict, request):
-        from . import __version__
+    def _settle_era(self, method: str, params: dict, call: _Call) -> None:
+        """Decide the message's era and, for a 2026-07-28 request, check its envelope (and headers)."""
+        meta = params.get("_meta")
+        header = (call.headers or {}).get("mcp-protocol-version")
+        modern = (isinstance(meta, dict) and PV_META in meta) or (
+            method != "initialize" and header is not None and header not in PROTOCOL_VERSIONS)
+        if not modern:
+            return
+        call.era = "modern"
+        if not isinstance(meta, dict) or PV_META not in meta or (CAPS_META not in meta and not method.startswith(
+                "notifications/")):
+            raise _RpcError(_INVALID_PARAMS, f"params._meta must carry {PV_META!r} and {CAPS_META!r}", "J422")
+        version = meta[PV_META]
+        if call.headers is not None:
+            if header is None or header != version:
+                raise _RpcError(_HEADER_MISMATCH, "MCP-Protocol-Version header does not match the request's "
+                                                  "_meta protocol version", "J432")
+            if not method.startswith("notifications/"):
+                if call.headers.get("mcp-method") != method:
+                    raise _RpcError(_HEADER_MISMATCH, "Mcp-Method header does not match the request's method", "J432")
+                key = _NAME_BEARING.get(method)
+                if key is not None and params.get(key) is not None:
+                    if _decode_header(call.headers.get("mcp-name")) != params.get(key):
+                        raise _RpcError(_HEADER_MISMATCH, f"Mcp-Name header does not match the request's {key!r}",
+                                        "J432")
+        if not isinstance(version, str):
+            raise _RpcError(_INVALID_PARAMS, "the protocol version in _meta must be a string", "J422")
+        if version not in MODERN_VERSIONS:
+            raise _RpcError(_UNSUPPORTED_VERSION, "Unsupported protocol version", "J432",
+                            data={"supported": list(MODERN_VERSIONS), "requested": version})
+        call.version = version
 
+    def _dispatch(self, method: str, params: dict, call: _Call, request_id=None):
+        modern = call.era == "modern"
+        if method == "server/discover":
+            return {"supportedVersions": list(MODERN_VERSIONS), "capabilities": self._capabilities(call),
+                    "instructions": self._instructions(call.principal), "ttlMs": self._ttl(),
+                    "cacheScope": "private", **({} if modern else {"serverInfo": self._server_info()})}
         if method == "initialize":
+            if modern:
+                raise _RpcError(_METHOD_NOT_FOUND, f"initialize isn't part of {call.version}; this server speaks "
+                                                   f"{', '.join(MODERN_VERSIONS + PROTOCOL_VERSIONS)}", "J432")
             wanted = params.get("protocolVersion")
-            return {
-                "protocolVersion": wanted if wanted in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0],
-                "capabilities": {"tools": {"listChanged": False}, "resources": {"listChanged": False,
-                                                                               "subscribe": False}},
-                "serverInfo": {"name": f"jongo-{self.app.name}", "title": self.app.title, "version": __version__},
-                "instructions": _INSTRUCTIONS,
-            }
+            call.version = wanted if wanted in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0]
+            return {"protocolVersion": call.version, "capabilities": self._capabilities(call),
+                    "serverInfo": self._server_info(), "instructions": self._instructions(call.principal)}
         if method == "ping":
+            if modern:
+                raise _RpcError(_METHOD_NOT_FOUND, f"ping isn't part of {call.version}", "J432")
             return {}
+        if method == "notifications/cancelled":
+            self._cancel(params, call)
+            return None
         if method.startswith("notifications/"):
-            return {}
+            return None
         if method == "tools/list":
-            return {"tools": self.tools()}
+            return self._page("tools", self.tools(call.principal), params, "name")
         if method == "tools/call":
             name = params.get("name")
             if not isinstance(name, str):
                 raise _RpcError(_INVALID_PARAMS, "tools/call needs the tool's name", "J422")
-            return self.call(name, params.get("arguments"), request)
+            meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+            if meta.get("jongo/dryRun") is True:
+                call.dry_run = True
+            return self._call_tool(name, params.get("arguments"), call, request_id)
         if method == "resources/list":
-            return {"resources": [dict(r) for r in _RESOURCES]}
+            return self._page("resources", self._resource_items(call.principal), params, "uri")
         if method == "resources/templates/list":
-            return {"resourceTemplates": []}
-        if method == "prompts/list":
-            return {"prompts": []}
+            return self._page("resourceTemplates", self._template_items(call.principal), params, "uriTemplate")
         if method == "resources/read":
-            uri = params.get("uri")
-            for resource in _RESOURCES:
-                if resource["uri"] == uri:
-                    text = _read_resource(self, uri)
-                    return {"contents": [{"uri": uri, "mimeType": resource["mimeType"], "text": text}]}
-            raise _RpcError(-32002, f"no resource {uri!r}", "J421")
+            return self._read(params.get("uri"), call)
+        if method == "prompts/list":
+            return self._page("prompts", self._prompt_items(call.principal), params, "name")
+        if method == "prompts/get":
+            return self._prompt(params, call)
+        if method == "logging/setLevel" and not modern and call.transport == "stdio":
+            level = params.get("level")
+            from .tools import LOG_LEVELS
+
+            if level not in LOG_LEVELS:
+                raise _RpcError(_INVALID_PARAMS, f"level must be one of {', '.join(LOG_LEVELS)}", "J422")
+            if call.set_level is not None:
+                call.set_level(level)
+            return {}
         raise _RpcError(_METHOD_NOT_FOUND, f"method {method!r} isn't supported")
+
+    def _call_tool(self, name: str, arguments, call: _Call, request_id) -> dict | None:
+        return self.call(name, arguments, call.request, _call=call)
+
+    def _cancel(self, params: dict, call: _Call) -> None:
+        """``notifications/cancelled``: flag the call, so its tool can stop and no reply is sent."""
+        request_id = params.get("requestId")
+        with self._inflight_lock:
+            event = self._inflight.get((call.principal.name, _id_key(request_id)))
+        if event is not None:
+            event.set()
+
+    def _page(self, key: str, items: list[dict], params: dict, field: str) -> dict:
+        """One page of a list, with ``nextCursor`` when there is more (a cursor carries a fingerprint)."""
+        names = [str(item.get(field, "")) for item in items]
+        fingerprint = _fingerprint(names)
+        offset = 0
+        cursor = params.get("cursor")
+        if cursor is not None:
+            try:
+                padded = cursor + "=" * (-len(cursor) % 4)
+                decoded = json.loads(base64.urlsafe_b64decode(padded.encode()))
+                offset = decoded["o"]
+                if decoded["f"] != fingerprint or isinstance(offset, bool) or not isinstance(offset, int) \
+                        or not 0 <= offset <= len(items):
+                    raise ValueError
+            except Exception:
+                raise _RpcError(_INVALID_PARAMS, "the cursor is invalid or the list has changed since it was issued; "
+                                                 "list again from the start", "J422") from None
+        page = items[offset:offset + self.page_size]
+        out: dict[str, Any] = {key: page}
+        if offset + self.page_size < len(items):
+            out["nextCursor"] = _encode_cursor(offset + self.page_size, fingerprint)
+        return out
 
     # -- HTTP ------------------------------------------------------------------------------
 
@@ -408,10 +701,19 @@ class McpServer:
         if isinstance(message, list):
             return json_response(_error(None, _INVALID_REQUEST, "send one JSON-RPC message per request "
                                                                  "(batches aren't supported)", "J422"), 400, headers)
-        response = self.handle(message, request)
+        lowered = {k.lower(): v for k, v in request.headers.items()}
+        call = _Call(transport="http", principal=self.principal, request=request, headers=lowered)
+        response = self._handle(message, call)
         if response is None:
             return Response(b"", 202, headers, content_type=None)
-        return json_response(response, 200, headers)
+        status = 200
+        if call.era == "modern" and "error" in response:
+            status = _MODERN_STATUS.get(response["error"]["code"], 200)
+        return json_response(response, status, headers)
+
+
+def _id_key(request_id):
+    return json.dumps(request_id, sort_keys=True, default=str)
 
 
 # ------------------------------------------------------------------------- built-in tools --
@@ -420,8 +722,8 @@ _INSTRUCTIONS = (
     "This is a Jongo app: full-stack Python, where pages, @server functions, @component UI and db.Model "
     "tables live together. Read jongo_context first (the framework's rules and this app's map). After "
     "changing code, call jongo_check; if something fails, the error carries a code: call jongo_explain "
-    "with it. jongo_get renders a page in-process. Any other tool is one of the app's own @server "
-    "functions; its arguments are validated against its type hints exactly as a call from the browser is."
+    "with it. jongo_get renders a page in-process. Any other tool is one of the app's own functions; its "
+    "arguments are validated against its type hints exactly as a call from the browser is."
 )
 
 
@@ -429,17 +731,29 @@ class _Text(str):
     """A result that is a document to read (the context pack), not data: no structured copy."""
 
 
-def _result(value) -> dict:
+def _result(value, *, wrap: bool | None = None, meta: dict | None = None) -> dict:
     if isinstance(value, _Text):
         return {"content": [{"type": "text", "text": str(value)}], "isError": False}
-    structured = value if isinstance(value, dict) else {"result": value}
-    return {"content": [{"type": "text", "text": json.dumps(value, indent=2, default=str)}],
-            "structuredContent": structured, "isError": False}
+    if wrap is None:
+        wrap = not isinstance(value, dict)
+    structured = {"result": value} if wrap else value
+    out = {"content": [{"type": "text", "text": json.dumps(value, indent=2, default=str, ensure_ascii=False)}],
+           "structuredContent": structured, "isError": False}
+    if meta:
+        out["_meta"] = meta
+    return out
 
 
-def _error(id_, number: int, message: str, code: str | None = None) -> dict:
+def _error_result(error: dict) -> dict:
+    text = f"[{error['code']}] {error['message']}" + (f"\nhint: {error['hint']}" if error.get("hint") else "")
+    return {"content": [{"type": "text", "text": text}], "structuredContent": {"error": error}, "isError": True}
+
+
+def _error(id_, number: int, message: str, code: str | None = None, data: dict | None = None) -> dict:
     error: dict[str, Any] = {"code": number, "message": message}
-    if code:
+    if data is not None:
+        error["data"] = data
+    elif code:
         error["data"] = {"code": code, "hint": hint_for(code), "explain": f"jongo explain {code}"}
     return {"jsonrpc": "2.0", "id": id_, "error": error}
 
@@ -506,13 +820,11 @@ def _t_openapi(server, args, request):
 
 
 def _t_get(server, args, request):
-    from .http import Request
-
     path = args.get("path")
     if not isinstance(path, str) or not path.startswith("/") or path.startswith("//"):
         raise HTTPError(400, "path must be a path on this app, starting with /", code="J422",
                         hint='pass a path such as "/" or "/todos/3?page=2": one leading slash, no scheme or host')
-    inner = Request(_local_environ("GET", path), server.app)
+    inner = local_request(server.app, "GET", path)
     inner.user = server._request(request).user
     response = server.app.handle(inner)
     streaming = _is_stream(response)
@@ -549,24 +861,26 @@ _BUILTINS = {
     "jongo_get": _t_get,
 }
 
-_READ_ONLY = {"readOnlyHint": True, "idempotentHint": True, "openWorldHint": False}
+_READ_ONLY = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
 
 _BUILTIN_TOOLS = [
     {"name": "jongo_context", "title": "App context pack",
      "description": "The framework's rules plus this app's live map (models, server functions with "
-                    "signatures, pages, components, channels) as Markdown. Read this before changing the app.",
+                    "signatures, pages, components, channels, agent tools) as Markdown. Read this before changing "
+                    "the app.",
      "inputSchema": _NO_ARGS, "annotations": _READ_ONLY},
     {"name": "jongo_describe", "title": "App map as JSON",
      "description": "The app as data: models with fields, server functions with parameters and input schemas, "
-                    "pages, routes, components, channels and form schemas. Pass `section` for one part.",
+                    "pages, routes, components, channels, form schemas and the agent tools, resources and prompts. "
+                    "Pass `section` for one part.",
      "inputSchema": {"type": "object", "additionalProperties": False, "properties": {"section": {
          "type": "string", "enum": ["app", "models", "server_functions", "pages", "routes", "components",
-                                    "channels", "schemas"]}}},
+                                    "channels", "schemas", "tools", "resources", "prompts", "cli"]}}},
      "annotations": _READ_ONLY},
     {"name": "jongo_check", "title": "Compile and check",
      "description": "Compile every component, resolve every server function's type hints, check channel guards "
-                    "and plan migrations. Returns {ok, problems: [{kind, code, message, file, line, hint}], "
-                    "counts, pending_migrations}. Call it after every change.",
+                    "and agent tools, and plan migrations. Returns {ok, problems: [{kind, code, message, file, line, "
+                    "hint}], warnings, counts, pending_migrations}. Call it after every change.",
      "inputSchema": _NO_ARGS, "annotations": _READ_ONLY},
     {"name": "jongo_doctor", "title": "Health report",
      "description": "One health report: Python, database reachable, pending migrations, compile errors, "
@@ -592,7 +906,7 @@ _BUILTIN_TOOLS = [
                     f"truncated to {MAX_BODY} characters.",
      "inputSchema": {"type": "object", "additionalProperties": False, "required": ["path"],
                      "properties": {"path": {"type": "string", "description": "e.g. /todos/3?tab=done"}}},
-     "annotations": {"readOnlyHint": True, "openWorldHint": False}},
+     "annotations": {**_READ_ONLY, "idempotentHint": False}},
 ]
 
 _RESOURCES = [
@@ -647,6 +961,15 @@ def serve_stdio(server: McpServer, stdin=None, stdout=None) -> None:
     redirect = stdout is None
     if redirect:
         sys.stdout = sys.stderr  # a stray print() in app code must not corrupt the protocol
+    level = {"value": None}
+
+    def channel():
+        call = _Call(transport="stdio", principal=server.principal)
+        call.log_level = level["value"]
+        call.set_level = lambda value: level.__setitem__("value", value)
+        return call
+
+    token = _CHANNEL.set(channel)
     try:
         for line in stdin:
             line = line.strip()
@@ -661,5 +984,6 @@ def serve_stdio(server: McpServer, stdin=None, stdout=None) -> None:
                 out.write(text + "\n")
                 out.flush()
     finally:
+        _CHANNEL.reset(token)
         if redirect:
             sys.stdout = out

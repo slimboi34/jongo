@@ -212,7 +212,7 @@ def _app_checks(app, production: bool) -> list[dict]:
 
     if getattr(app, "mcp_server", None) is not None:
         mcp_token = (os.environ.get("JONGO_MCP_TOKEN") or "").strip()
-        exposed = len(app.mcp_server._functions())
+        exposed = len(app.mcp_server._app_tools())
         what = f"{app.mcp_path} (MCP, {exposed} server function{'' if exposed == 1 else 's'} exposed)"
         if len(mcp_token) >= 16:
             checks.append(check_result("mcp_endpoint", "ok", f"{what} needs the JONGO_MCP_TOKEN bearer token"))
