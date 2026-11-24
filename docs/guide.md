@@ -1175,6 +1175,21 @@ code is never reused. `jongo explain CODE` has the explanation and an example fo
 | `J516` | Rust accelerator installed but not used | Reinstall it to match: pip install -U "jongo[fast]" (or pip uninstall jongo-speedups to stop the warning). |
 | `J517` | CLI usage error | Run the command with --help (or `<cli> schema COMMAND`) for its flags; pass every value as a flag off a terminal. |
 | `J518` | Can't reach the MCP endpoint | Check the URL (it ends in the mount path, e.g. https://example.com/_jongo/mcp) and that the app runs app.mcp(). |
+| `J520` | Shell command in a tool module | Declare the program and pass a list: git = app.program("git"); git.run("log", "-n", "5"). Put user values after "--" (jongo.guard.after_options). |
+| `J521` | Network call around the guard | Declare the API with app.upstream("acme", "https://api.acme.com", bearer=app.secret("ACME_TOKEN")) and call acme.get("/path/{id}", id=...); or allow the line with # guard: allow J521 <reason>. |
+| `J522` | Tool argument used as a file path | Declare the directory with app.files("data", "~/data") and use data.read_text(name), which refuses .., absolute paths and links. |
+| `J523` | SQL built from strings | Pass values as parameters: cursor.execute("SELECT * FROM t WHERE id = ?", (value,)); for read-only access use jongo.guard.sqlite_readonly(root, name). |
+| `J524` | Code evaluated or unpickled from data | Parse data instead: json.loads, yaml.safe_load, ast.literal_eval for Python literals. |
+| `J525` | Secret read around the secret loader | token = app.secret("ACME_API_TOKEN"), then token.reveal() where the value is needed (or pass the Secret to app.upstream(bearer=token)). |
+| `J526` | Write to stdout in a tool module | Use logging, or print(..., file=sys.stderr). |
+| `J527` | Instruction-like or hidden text in a definition | Describe what the tool does, in plain words; remove the hidden characters. |
+| `J528` | Read-only tool that writes | Drop read_only=True (and say destructive=), or allow the line with # guard: allow J528 <reason> when the call doesn't change anything. |
+| `J529` | Network use and open_world disagree | Say open_world=True on a tool that reaches outside the server; drop it on one that doesn't. |
+| `J530` | Definitions lock missing or stale | Review the change, then run `<prog> mcp pin --write` and commit tools.lock. |
+| `J531` | Framework dependency not pinned | Bound it: dependencies = ["jongo>=0.9.0,<0.10"] (or ~=0.9.0). |
+| `J532` | Caller's token read inside a tool | Use the server's own declared credential (app.secret) for the upstream; identify the caller by its principal, not its token. |
+| `J533` | Tools-only server with nothing declared | Declare what the tools use (app.upstream, app.files, app.program), or leave strict mode on (the ToolServer default). |
+| `J534` | Audit log or exposure check failed | chmod 600 the audit log (or let Jongo create it); give the MCP endpoint a token (JONGO_MCP_TOKEN or app.mcp(tokens=...)). |
 
 ---
 

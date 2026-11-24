@@ -715,10 +715,14 @@ def check(app) -> dict:
     Problem kinds: ``compile`` (a component can't be compiled), ``server_function`` (a
     type hint can't be resolved), ``channel`` (a guard that never returns a value, so it
     refuses everyone: ``J412``), ``tool``, ``resource`` and ``prompt`` (an agent surface
-    that is unclear or can't work: ``J426``, ``J427``, ``J430``, ``J405``, ``J423``) and
+    that is unclear or can't work: ``J426``, ``J427``, ``J430``, ``J405``, ``J423``),
+    ``security`` (the files that hold tools: a shell, SQL built from strings, eval/pickle,
+    stdout writes, token passthrough: ``J520``-``J533``, see :mod:`jongo.lint`) and
     ``migrations`` (the schema couldn't be planned). ``warnings`` lists what is allowed but
     probably not meant (a tool with no output schema, a destructive-sounding read-only
-    tool); ``ok`` depends on ``problems`` only.
+    tool, a network call around the guard, an upstream allowed plain http); ``allowed``
+    lists security findings a ``# guard: allow CODE reason`` comment accepted; ``ok``
+    depends on ``problems`` only.
     """
     from . import __version__
 
@@ -761,6 +765,12 @@ def check(app) -> dict:
     surface_problems, warnings = surface_report(app)
     problems += surface_problems
 
+    from .lint import lint_app
+
+    security = lint_app(app)  # the files that hold tools: shell, network, paths, SQL, secrets, stdout...
+    problems += security["problems"]
+    warnings = warnings + security["warnings"]
+
     pending: list[dict] = []
     if d["app"]["database"] is not None:
         from . import db
@@ -786,6 +796,7 @@ def check(app) -> dict:
         "ok": not problems,
         "problems": problems,
         "warnings": warnings,
+        "allowed": security["allowed"],
         "counts": {k: len(d[k]) for k in ("models", "server_functions", "pages", "routes", "components", "channels",
                                           "schemas", "tools", "resources", "prompts")},
         "pending_migrations": pending,

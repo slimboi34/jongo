@@ -25,7 +25,8 @@ from pathlib import Path
 
 from .errors import CompileError, hint_for
 
-__all__ = ["doctor", "check_result", "environment_checks", "format_report"]
+__all__ = ["doctor", "check_result", "environment_checks", "format_report", "tool_server_checks",
+           "audit_log_check"]
 
 MIN_SECRET_LENGTH = 32
 
@@ -135,6 +136,12 @@ def doctor(app=None, *, production: bool | None = None, port: int | None = None,
                                    line=load_error.get("line")))
     elif app is None:
         checks.append(check_result("app", "fail", "no app given", code="J503"))
+    elif getattr(app, "tool_server", False):
+        # A tool server has no pages, sessions, components or database: judge what it does have.
+        if production is None:
+            production = is_production_environment(app)
+        checks = [c for c in checks if c["id"] != "node"]
+        checks += tool_server_checks(app)
     else:
         if production is None:
             production = is_production_environment(app)
@@ -289,6 +296,11 @@ def _mcp_checks(app, production: bool) -> list[dict]:
                                    + ("shorter than 16 characters" if (os.environ.get("JONGO_MCP_TOKEN") or "").strip()
                                       else "not set") + (" and no tokens= variable is usable" if server.tokens else ""),
                                    code="J514"))
+    if production and not usable:
+        out.append(check_result("mcp_exposure", "warn", f"{app.mcp_path} is mounted in production with no usable "
+                                                        "token: it refuses every request (it fails closed), and a "
+                                                        "token set later opens it to whoever holds it",
+                                "set JONGO_MCP_TOKEN or a tokens= variable, or remove app.mcp()", code="J534"))
     if production and server._selection == "all":
         out.append(check_result("mcp_all_functions", "warn",
                                 f"app.mcp(tools=\"all\") offers every @server function to agents in production",
@@ -301,6 +313,181 @@ def _mcp_checks(app, production: bool) -> list[dict]:
                                     f"destructive tools run as an admin (act_as) and need no scope: "
                                     f"{', '.join(sorted(open_destructive)[:5])}",
                                     "give them scopes=[...] that only some tokens hold, or act as a lesser user"))
+    return out
+
+
+# ---------------------------------------------------------------------------- tool servers --
+
+_PLACEHOLDER_HINT = "set it to the real value where the server runs (never in the source)"
+
+
+def tool_server_checks(app) -> list[dict]:
+    """What a standalone tool server needs: its secrets, roots, programs and upstreams as declared,
+    strict mode, the audit log, the definitions lock and the framework pin. No value of a secret
+    is ever reported, only whether it is there and usable."""
+    tools, resources, prompts = len(app.tools), len(app.resources), len(app.prompts)
+    package = getattr(app, "package", None)
+    label = f"{package['name']} {package['version']}" if isinstance(package, dict) and package.get("name") else \
+        f"{app.name!r} (not installed from a distribution)"
+    checks = [check_result("app", "ok", f"tool server {label}: {tools} tool{'s' if tools != 1 else ''}, "
+                                        f"{resources} resource{'s' if resources != 1 else ''}, "
+                                        f"{prompts} prompt{'s' if prompts != 1 else ''}")]
+    policy = getattr(app, "policy", None)
+    for name, secret in sorted((getattr(policy, "secrets", None) or {}).items()):
+        checks.append(_secret_check(name, secret))
+    for name, root in sorted((getattr(app, "file_roots", None) or {}).items()):
+        checks.append(_root_check(name, root))
+    for name, program in sorted((getattr(app, "programs", None) or {}).items()):
+        checks.append(_program_check(name, program))
+    for name, upstream in sorted((getattr(app, "upstreams", None) or {}).items()):
+        checks.append(_upstream_check(name, upstream))
+    strict = getattr(policy, "enforce", "helpers") == "strict"
+    declared = bool(policy is not None and (policy.net or policy.roots or policy.programs))
+    if strict:
+        checks.append(check_result("strict_mode", "ok", "strict mode on: during a tool call, connections, programs "
+                                                        "and file writes nothing declares are refused (a tripwire, "
+                                                        "not a sandbox)"))
+    elif not declared:
+        checks.append(check_result("strict_mode", "warn", "strict mode is off and nothing is declared: nothing says or "
+                                                          "checks what the tools may reach", code="J533"))
+    else:
+        checks.append(check_result("strict_mode", "warn", "strict mode is off: only the guard helpers enforce the "
+                                                          "declarations; code around them is not watched",
+                                   "app.capabilities(strict=True)"))
+    checks.append(audit_log_check(getattr(app, "audit_path", None) or os.environ.get("JONGO_AUDIT_LOG")))
+    checks += _project_checks(app)
+    return checks
+
+
+def _secret_check(name: str, secret) -> dict:
+    problem = secret.problem() if hasattr(secret, "problem") else None
+    source = getattr(secret, "source", None)
+    required = getattr(secret, "required", True)
+    if problem is None:
+        return check_result(f"secret_{name.lower()}", "ok", f"{name} is set ({'from ' + name + '_FILE' if source == 'file' else 'environment'})")
+    if problem == "missing":
+        where = f"{name}_FILE names a file that can't be read" if source == "file_unreadable" else f"{name} is not set"
+        return check_result(f"secret_{name.lower()}", "fail" if required else "warn",
+                            f"{where}" + ("" if required else " (optional)"),
+                            f"set {name} (or {name}_FILE) where the server runs; for Claude Desktop use "
+                            "`mcp serve --env-file FILE` with a file only you can read", code="J453")
+    if problem == "too_short":
+        return check_result(f"secret_{name.lower()}", "fail", f"{name} is shorter than "
+                                                             f"{getattr(secret, 'min_length', 8)} characters",
+                            _PLACEHOLDER_HINT, code="J453")
+    return check_result(f"secret_{name.lower()}", "fail", f"{name} holds a placeholder value", _PLACEHOLDER_HINT,
+                        code="J453")
+
+
+def _root_check(name: str, root) -> dict:
+    path = Path(getattr(root, "path", ""))
+    shown = getattr(root, "display", str(path))
+    write = bool(getattr(root, "write", False))
+    if not path.is_dir():
+        return check_result(f"root_{name}", "fail", f"file root {name} ({shown}) doesn't exist or isn't a directory",
+                            "create it, or declare it with create=True", code="J460")
+    if write and not os.access(path, os.W_OK):
+        return check_result(f"root_{name}", "fail", f"file root {name} ({shown}) is declared write=True but isn't "
+                                                    "writable by this user", code="J450")
+    home = Path.home().resolve() if Path.home().exists() else None
+    if path == Path(path.anchor) or (home is not None and path == home):
+        return check_result(f"root_{name}", "warn", f"file root {name} is {path} itself: tools may read everything "
+                                                    "under it", "declare the one directory the tools need")
+    return check_result(f"root_{name}", "ok", f"file root {name}: {shown} ({'read-write' if write else 'read-only'}"
+                                              f"{', follows links inside' if getattr(root, 'symlinks', False) else ''})")
+
+
+def _program_check(name: str, program) -> dict:
+    path = getattr(program, "path", None)
+    problem = program.problem() if hasattr(program, "problem") else None
+    if problem or not path:
+        return check_result(f"program_{name}", "fail", f"program {name} isn't installed or executable here",
+                            f"install {name}, or declare it with its absolute path", code="J451")
+    if not os.path.isabs(path):
+        return check_result(f"program_{name}", "fail", f"program {name} resolves to a relative path ({path})",
+                            code="J451")
+    if os.name != "nt":
+        writable = [p for p in (path, os.path.dirname(path)) if _world_writable(p)]
+        if writable:
+            return check_result(f"program_{name}", "warn", f"program {name} ({path}): {writable[0]} is writable by "
+                                                           "every user, so anyone could replace what the tools run",
+                                "install it somewhere only an administrator can write", code="J451")
+    return check_result(f"program_{name}", "ok", f"program {name}: {path}")
+
+
+def _world_writable(path: str) -> bool:
+    try:
+        mode = os.stat(path).st_mode
+    except OSError:
+        return False
+    import stat
+
+    return bool(mode & stat.S_IWOTH) and not (os.path.isdir(path) and mode & stat.S_ISVTX)
+
+
+def _upstream_check(name: str, upstream) -> dict:
+    base = getattr(upstream, "base_url", "?")
+    flags = [f for f in ("allow_http", "allow_private") if getattr(upstream, f, False)]
+    secrets = [s.name for s in upstream.secrets()] if hasattr(upstream, "secrets") else []
+    creds = f", credentials {', '.join(secrets)}" if secrets else ""
+    if flags:
+        unencrypted = "allow_http" in flags and secrets
+        return check_result(f"upstream_{name}", "warn", f"upstream {name}: {base} with {' and '.join(flags)}{creds}"
+                            + (" (the credentials travel unencrypted)" if unencrypted else ""),
+                            "fine for a local service or a test; an API on the internet wants https and neither flag")
+    redirects = getattr(upstream, "redirects", 0)
+    return check_result(f"upstream_{name}", "ok", f"upstream {name}: {base}{creds}"
+                        + (f", follows up to {redirects} redirect{'s' if redirects != 1 else ''}" if redirects else ""))
+
+
+def audit_log_check(path) -> dict:
+    """The audit log (``mcp serve --audit-log``, ``JONGO_AUDIT_LOG``): off, stderr, or a file only its
+    owner can read and that this user can append to (``J534``)."""
+    if not path:
+        return check_result("audit_log", "ok", "audit log off (`mcp serve --audit-log PATH`, or JONGO_AUDIT_LOG, "
+                                               "records every call)")
+    if path == "-":
+        return check_result("audit_log", "ok", "audit log on stderr")
+    target = Path(path).expanduser()
+    if target.exists():
+        if not target.is_file():
+            return check_result("audit_log", "fail", f"audit log {target} isn't a regular file", code="J534")
+        if not os.access(target, os.W_OK):
+            return check_result("audit_log", "fail", f"audit log {target} isn't writable by this user", code="J534")
+        if os.name != "nt" and target.stat().st_mode & 0o077:
+            return check_result("audit_log", "warn", f"audit log {target} can be read by other users "
+                                                     f"(mode {oct(target.stat().st_mode & 0o777)})",
+                                f"chmod 600 {target}", code="J534")
+        return check_result("audit_log", "ok", f"audit log {target} (owner only)")
+    parent = target.parent
+    if not parent.is_dir() or not os.access(parent, os.W_OK):
+        return check_result("audit_log", "fail", f"audit log {target} can't be created: {parent} doesn't exist or "
+                                                 "isn't writable", code="J534")
+    return check_result("audit_log", "ok", f"audit log {target} (created owner-only on the first call)")
+
+
+def _project_checks(app) -> list[dict]:
+    """The definitions lock (J530) and the framework pin (J531), for a tool server in a project."""
+    from .lint import config_for
+
+    config = config_for(app)
+    out = []
+    lock = config.get("lock")
+    if lock:
+        from .guard._lint import lint
+
+        found = lint([], {"lock": lock, "rules": ["lock"]})
+        if found:
+            out.append(check_result("lock", "warn", found[0]["message"], code="J530"))
+        else:
+            out.append(check_result("lock", "ok", f"{Path(lock['path']).name} matches the definitions"))
+    pin = config.get("pin")
+    if pin:
+        from .guard._lint import pin_problem
+
+        problem = pin_problem(pin["pyproject"], pin["package"])
+        out.append(check_result("pin", "warn", problem, code="J531") if problem else
+                   check_result("pin", "ok", "the jongo dependency has an upper bound"))
     return out
 
 
