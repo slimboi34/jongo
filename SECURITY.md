@@ -19,7 +19,7 @@ published and you are credited unless you ask not to be.
 
 ## Trust model of the MCP endpoint and the agent CLI
 
-What Jongo promises about the agent surfaces (guide §26), so a report can say which promise
+What Jongo promises about the agent surfaces (guide §27), so a report can say which promise
 broke.
 
 **Nothing is exposed by default.** A function is an MCP tool or a CLI command only if it is
@@ -77,3 +77,33 @@ operator's own access (every scope); `--url` mode is a token holder like any oth
 **Known limits.** OAuth isn't supported (static bearer tokens, or your own `auth=`). Rate
 limits and the table that matches a separate cancel notification to a running call are kept
 per process.
+
+
+## Standalone tool servers (guide §26)
+
+A tool server holds credentials for another system and acts with them on behalf of a model
+that can be steered by anything it reads. The controls, by threat:
+
+| threat | control | where |
+|---|---|---|
+| indirect prompt injection in results | `untrusted` marking, invisible characters removed; capabilities bound what an obeying model reaches | `tools.run_tool`, `guard.clean` |
+| a tool wider than its purpose | declarations; helpers refuse the rest (`J441`-`J451`); strict-mode tripwire (`J459`); lints (`J520`-`J533`) | `jongo/guard/_core.py`, `jongo/lint.py` |
+| secrets reaching the model, logs, argv, configs | `app.secret` + the redactor (values, base64, URL-encoded); install entries name variables only | `_core.Secret`, `_core.Redactor`, `_install.py` |
+| SSRF, metadata, DNS rebinding, redirects | resolve once, classify every address, connect to the vetted address, no redirects unless declared, credentials dropped on origin change | `_core.HttpClient` |
+| path traversal, links, special files, TOCTOU | `O_NOFOLLOW` + `dir_fd` walk, regular files only, same device | `_core.Root` |
+| command injection | argument lists only, declared programs pinned to absolute paths, `--` | `_core.run_program` |
+| local HTTP: browser, rebinding, LAN | 127.0.0.1 by default, Host check (`J471`), Origin check, tokens (`J470` beyond loopback) | `jongo/toolserver.py` |
+| rug pull across versions | definitions digest, `tools.lock`, `--expect-digest` (`J472`) | `jongo/lockfile.py` |
+| exhaustion | per-tool timeout, output cap, concurrency cap, stdio line cap | `tools.run_limited` |
+| no record | the audit log (0600, O_APPEND, no values unless declared, never secrets) | `jongo/audit.py` |
+
+**Residual risks.** A malicious dependency runs with the server's rights. The tripwire is not
+a sandbox: `ctypes`, a C extension or a child process can step around it, and a thread started
+without the call's context isn't watched. A model can still obey injected text within what the
+server allows. On Windows the file checks are best effort. For untrusted servers, add a
+container or an OS sandbox.
+
+**Fixed before 0.9.0 shipped:** `--url` mode followed redirects with the bearer token; stdio
+let raw writes to fd 1 into the protocol; the CLI printed tracebacks (and an upstream token) in
+its JSON envelope; failing tools left nothing on stderr; `mcp install` wrote inside
+site-packages and double-quoted `${VAR}`; the manifest named a file inside site-packages.

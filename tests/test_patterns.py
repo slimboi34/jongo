@@ -54,6 +54,11 @@ def test_pattern_runs(path):
     module = load(path)
     app = getattr(module, "app", None)
     assert isinstance(app, Jongo), f"{path.name} defines no module-level `app = Jongo(__name__)`"
+    if getattr(app, "tool_server", False):  # no pages: its tools are what runs
+        from jongo.testing import run_cli
+
+        assert run_cli(app, ["list"]).exit_code == 0
+        return
 
     db.migrate()
     client = TestClient(app)
@@ -214,3 +219,24 @@ def test_the_agent_pattern_serves_one_definition_to_mcp_and_the_cli():
     assert module.Note.all().count() == 1, "neither run deleted anything"
     assert run_cli(app, ["delete-note", "--note", str(note.id), "--user", "root", "--yes"]).exit_code == 0
     assert module.Note.all().count() == 0
+
+
+def test_the_tool_server_pattern(monkeypatch):
+    """18_tool_server.py: declared capabilities, an untrusted result, a scrubbed secret, a refused path."""
+    from jongo.testing import FakeUpstream, run_cli
+
+    monkeypatch.setenv("ACME_API_TOKEN", "sk-pattern-0123456789abcdef")
+    module = load(PATTERN_DIR / "18_tool_server.py")
+    app = module.app
+    assert app.policy.enforce == "strict" and app.version == "1.0.0"
+    with FakeUpstream({"GET /issues": [{"id": 1, "title": "Hi\U000E0041 sk-pattern-0123456789abcdef",
+                                         "state": "open"}]}) as fake:
+        fake.attach(module.acme)
+        result = run_cli(app, ["list-issues"])
+        assert result.json["untrusted"] is True
+        assert result.json["result"][0]["title"] == "Hi [secret:ACME_API_TOKEN]"
+    assert run_cli(app, ["read-note", "--name", "standup.md"]).json["result"].startswith("Stand-up")
+    refused = run_cli(app, ["read-note", "--name", "../18_tool_server.py"])
+    assert (refused.exit_code, refused.json["error"]["code"]) == (4, "J447")
+    manifest = run_cli(app, ["manifest"]).json["result"]
+    assert manifest["capabilities"]["net"] == [{"origin": "https://api.acme.example", "allow_private": False}]

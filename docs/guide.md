@@ -7,7 +7,7 @@ it holds state like any single-page app. From the browser you call a server func
 plain `await`.
 
 This guide is the long version. The [README](../README.md) is the short one, and
-[examples/patterns](../examples/patterns/) has seventeen runnable apps.
+[examples/patterns](../examples/patterns/) has eighteen runnable apps.
 
 - [1. Install and first app](#1-install-and-first-app)
 - [2. The mental model](#2-the-mental-model)
@@ -34,8 +34,9 @@ This guide is the long version. The [README](../README.md) is the short one, and
 - [23. Form schemas: one set of rules for the browser and the server](#23-form-schemas-one-set-of-rules-for-the-browser-and-the-server)
 - [24. Rate limits and revocable sessions](#24-rate-limits-and-revocable-sessions)
 - [25. OpenAPI and JSON Schema](#25-openapi-and-json-schema)
-- [26. MCP servers and agent CLIs](#26-mcp-servers-and-agent-clis)
-- [27. Optional speed-ups](#27-optional-speed-ups)
+- [26. Tool servers: MCP servers and CLIs for other systems](#26-tool-servers-mcp-servers-and-clis-for-other-systems)
+- [27. Tools inside a web app](#27-tools-inside-a-web-app)
+- [28. Optional speed-ups](#28-optional-speed-ups)
 
 ---
 
@@ -731,7 +732,7 @@ See [12_testing.py](../examples/patterns/12_testing.py) for the whole set in one
 
 | Command | |
 |---|---|
-| `jongo new NAME [--template app\|mcp\|cli]` | create a project: `app.py`, `AGENTS.md`, and `tests/` with a fresh-database fixture. `--template mcp` starts an MCP server and `--template cli` an agent CLI with a console script — see [§26](#26-mcp-servers-and-agent-clis) |
+| `jongo new NAME [--template app\|mcp\|cli\|tool-server]` | create a project: `app.py`, `AGENTS.md`, and `tests/` with a fresh-database fixture. `--template mcp` starts an MCP server and `--template cli` an agent CLI with a console script — see [§27](#27-tools-inside-a-web-app); `--template tool-server` a standalone MCP server and CLI package — see [§26](#26-tool-servers-mcp-servers-and-clis-for-other-systems) |
 | `jongo dev [app.py] [--port]` | dev server: auto-reload, live browser reload, error overlay |
 | `jongo run [--host --port --migrate]` | production server (threaded) |
 | `jongo migrate [--plan] [--allow-destructive]` | sync the schema |
@@ -745,17 +746,17 @@ See [12_testing.py](../examples/patterns/12_testing.py) for the whole set in one
 | `jongo explain CODE` / `--list [--json]` | what an error code means and how to fix it — see [§22](#22-error-codes) |
 | `jongo status [--url URL] [--json]` | what a running server is doing: recent requests, errors, routes, channels, N+1 queries |
 | `jongo openapi [-o FILE] [--api-version V] [--server URL]` | the OpenAPI 3.1 document, generated from the type hints — see [§25](#25-openapi-and-json-schema) |
-| `jongo mcp [--list] [--read-only] [--user NAME]` | the developer's MCP server, for a coding agent, on stdin/stdout (also `jongo mcp dev`) — see [§26](#the-developer-server-jongo-mcp) |
-| `jongo mcp serve [app.py] [--user NAME] [--scopes a,b] [--dev-tools]` | the app's own MCP server over stdio: the `@app.tool`, `@app.resource` and `@app.prompt` definitions — see [§26](#serving-it-over-mcp) |
+| `jongo mcp [--list] [--read-only] [--user NAME]` | the developer's MCP server, for a coding agent, on stdin/stdout (also `jongo mcp dev`) — see [§27](#the-developer-server-jongo-mcp) |
+| `jongo mcp serve [app.py] [--http] [--read-only] [--tools a,b] [--audit-log PATH] [--env-file PATH] [--expect-digest sha256:HEX] [--user NAME] [--scopes a,b] [--dev-tools]` | the app's own MCP server over stdio: the `@app.tool`, `@app.resource` and `@app.prompt` definitions — see [§27](#serving-it-over-mcp) |
 | `jongo mcp list\|call\|read\|prompt ... [--url URL --token-env VAR]` | list the app's tools, resources and prompts, or call, read and get one, locally or on a deployed app |
 | `jongo mcp config\|install --client claude-code,claude-desktop,cursor,codex` | print a client's configuration, or (`install --write`) merge it into the project's file |
-| `jongo cli [--app app.py] COMMAND [flags]` | the app's agent CLI: every `@app.tool` as a command, JSON on a pipe, documented exit statuses — see [§26](#the-agent-cli) |
+| `jongo cli [--app app.py] COMMAND [flags]` | the app's agent CLI: every `@app.tool` as a command, JSON on a pipe, documented exit statuses — see [§27](#the-agent-cli) |
 | `jongo sessions [--user NAME] [--revoke ID] [--revoke-user NAME] [--json]` | list the active sign-ins, or revoke them — see [§24](#24-rate-limits-and-revocable-sessions) |
 
 A command given `--json` answers in JSON even when it fails: `{"ok": false, "error": {"code",
 "message", "hint", "file", "line"}}` on stdout, exit status 1 (`code` is `null` for a plain
 usage mistake). `jongo cli` and `jongo mcp call` follow the agent-CLI contract instead: JSON
-whenever stdout isn't a terminal, and the exit statuses of [§26](#the-agent-cli). `--port` must be a number from 0 to 65535. A failure is a message with its code,
+whenever stdout isn't a terminal, and the exit statuses of [§27](#the-agent-cli). `--port` must be a number from 0 to 65535. A failure is a message with its code,
 never a Python traceback, except that an app that fails to import prints its own traceback
 first (`JONGO_TRACEBACK=0` turns that off).
 
@@ -931,7 +932,7 @@ Markdown; both are what the commands print.
 
 **The app is a set of tools.** `jongo mcp` serves all of the above to an agent as MCP tools,
 together with one tool per `@server` function, so the agent can call the app it is working on
-instead of guessing at it ([§26](#the-developer-server-jongo-mcp)). The same type
+instead of guessing at it ([§27](#the-developer-server-jongo-mcp)). The same type
 hints produce an OpenAPI document for everything else that speaks HTTP
 ([§25](#25-openapi-and-json-schema)).
 
@@ -940,7 +941,7 @@ serve its own users' agents: mark functions with `@app.tool` and the app is an M
 (`jongo mcp serve`, `app.mcp(tokens=...)`) and a CLI (`jongo cli`, `app.cli()`) from that one
 definition, with scopes, annotations that say what is destructive, typed and checked
 arguments and results, and the exit statuses of a shared contract
-([§26](#26-mcp-servers-and-agent-clis)). `jongo new NAME --template mcp` and
+([§27](#27-tools-inside-a-web-app)). `jongo new NAME --template mcp` and
 `--template cli` start such a project, with tests that drive it the way an agent would, and
 `jongo context --update AGENTS.md` (or the CLI's `agents-md --write`) keeps the project's
 `AGENTS.md` telling agents how to use it.
@@ -961,7 +962,7 @@ arguments and results, and the exit statuses of a shared contract
   ! migrations       1 pending migration(s): Add column "todo"."due" [J302]
 ```
 
-It checks Python and Jongo, whether the optional Rust accelerator is in use (§27), that the app imports, that every component compiles and every
+It checks Python and Jongo, whether the optional Rust accelerator is in use (§28), that the app imports, that every component compiles and every
 server function's hints resolve, that the database is reachable (without creating it) and
 whether migrations are pending, the static directory, an admin user when the admin is mounted,
 optionally a port (`--port`), and — when judged as production — the secret key, dev mode,
@@ -1474,7 +1475,263 @@ you declared for results. Annotate what a function really returns.
 
 ---
 
-## 26. MCP servers and agent CLIs
+## 26. Tool servers: MCP servers and CLIs for other systems
+
+A tool server is a small package that wraps something else (an HTTP API, a folder, a local
+program) for AI agents. There is no web app: the package is its own command, an MCP server
+that any harness starts, and the same tools as a CLI for agents that run shell commands.
+Jongo supplies the dangerous parts (the HTTP client, the file access, the subprocess, the
+secrets, the limits, the audit log, the transport defaults), and they refuse by default.
+
+```python
+# src/acme_tools/server.py
+from typing import TypedDict
+
+from jongo import ToolServer
+
+app = ToolServer("acme", instructions="Acme tracker tools.")
+token = app.secret("ACME_API_TOKEN")
+acme = app.upstream("acme", "https://api.acme.com/v1", bearer=token)
+data = app.files("data", "~/acme-data")             # read-only
+
+
+class Issue(TypedDict):
+    id: int
+    title: str
+    state: str
+
+
+@app.tool(read_only=True, open_world=True)
+def get_issue(issue_id: int) -> Issue:
+    """One issue by id."""
+    return acme.get("/issues/{id}", id=issue_id).json()
+
+
+@app.tool(read_only=True)
+def read_note(name: str) -> str:
+    """Read a note from the data folder."""
+    return data.read_text(name)
+
+
+main = app.main                                      # [project.scripts] acme = "acme_tools.server:main"
+```
+
+```sh
+uvx acme-tools==1.2.0 mcp serve                      # stdio MCP server, what a harness starts
+acme get-issue --issue-id 7                          # the same tool from a shell
+acme mcp serve --http --port 8765 --token-env ACME_MCP_TOKEN
+acme mcp install --client claude-code,vscode,codex --write
+acme doctor
+```
+
+Nothing in that file can read outside `~/acme-data`, reach a host other than `api.acme.com`,
+run a program, print the token, hang for ever or return 100 MB, and `acme manifest` says so.
+`jongo new acme-tools --template tool-server` writes this package (tests against a fake API,
+a pinned dependency, a publishing workflow and the README included).
+
+### ToolServer
+
+`ToolServer(name, *, version=None, title=None, instructions=None, package=None, audit=None,
+prog=None, tool_timeout=60.0, tool_max_output=1_048_576, tool_max_concurrent=8)` is a
+`Jongo` app with no database, no sessions, no pages and no secret-key file (nothing is ever
+written next to its code, which may live in site-packages). `serverInfo` is its own name and
+the version of the distribution that owns the module (`"0+local"` when it isn't installed).
+`app.main` is the console-script entry. `@app.tool`, `@app.resource` and `@app.prompt` work
+as in [§27](#27-tools-inside-a-web-app).
+
+### Capabilities, and what strict mode is and isn't
+
+Declare, at module level, everything the tools may reach:
+
+| declaration | gives | refuses |
+|---|---|---|
+| `app.upstream(name, base_url, bearer=, headers=, basic=, timeout=30.0, max_response_bytes=1_048_576, redirects=0, allow_private=False, allow_http=False, ca_file=None)` | an HTTP client for that origin | any other scheme, host or port (`J441`); private, loopback and metadata addresses, also after DNS (`J442`); redirects (`J443`) |
+| `app.files(name, path, write=False, max_bytes=1_048_576, symlinks=False, create=False)` | a folder | `..`, absolute paths, drives and streams (`J447`); links and special files (`J448`); writes to a read-only root (`J450`) |
+| `app.program(name, path=None)` | one executable, pinned to its absolute path | any other program, and a command as one string (`J451`) |
+| `app.secret(name, required=True, min_length=8)` | a credential read from the environment (or `NAME_FILE`) | showing its value anywhere (`[secret:NAME]`) |
+
+The helpers refuse everything else, and `acme manifest` publishes the declarations, so a
+reviewer reads four lines instead of the code. A refusal says what to declare, in one line.
+
+**Strict mode** (the default on a `ToolServer`; `app.capabilities(strict=True)` on a web app)
+adds a tripwire: during each tool call an audit hook (PEP 578) refuses a connection to an
+address no upstream declares (checked after name resolution, so it also covers a vendor
+SDK), a program that isn't declared, and a file write outside the write roots and the temp
+directory (`J459`). It is a **tripwire, not a sandbox**: code that uses `ctypes`, a C
+extension or a child process can step around it, and a thread the tool starts is watched
+only if it is started with `ctx.run_in_thread(...)`. It costs about 70 ns per audit event
+outside a tool call (`benchmarks/tripwire.py`). For code you don't trust, run the server
+under a container or an OS sandbox as well.
+
+Environment variables and flags can only tighten what the code declares (`--read-only`,
+`--tools`, `--expect-digest`); loosening happens in code, where review sees it.
+
+### Upstreams
+
+```python
+acme.get("/issues/{id}", id=issue_id)                 # each variable is ONE encoded segment
+acme.post("/issues", json={"title": title})
+acme.get("/search", params={"q": text}, check=False)  # check=False: the Response, whatever its status
+```
+
+The name is resolved once, every address is checked, and the connection goes to the checked
+address (TLS is still verified by name), so DNS rebinding can't move it. Credentials are
+injected by name and sent only to the upstream's origin; with `redirects=N`, every hop is
+checked again, `https` to `http` is refused, and credentials are dropped when the origin
+changes. One deadline covers the exchange (a server that trickles bytes is cut), responses
+and gzip/deflate inflation are capped, proxy variables are ignored. A status outside 2xx is
+`J446`, with the upstream's status deciding the exit status. `allow_private=True` and
+`allow_http=True` exist for local services and tests; `jongo check` lists every upstream that
+sets them. Every call is in the audit record.
+
+### Files and programs
+
+`data.read_text(name)`, `read_bytes`, `write_text`/`write_bytes` (atomic, write roots only),
+`list(name="")`, `exists`, `open(name, mode)` and `resolve(name)` take names relative to the
+root. On POSIX each component is opened with `O_NOFOLLOW` relative to the one before, so a
+link swapped in mid-call can't redirect it; on Windows the checks are lexical plus a real-path
+check before and after the open, which is best effort. `resolve()` hands a path to a library,
+and its check is only valid at that moment: prefer the methods.
+`jongo.guard.sqlite_readonly(root, name)` opens a database read-only.
+
+`git = app.program("git")` then `git.run("log", "-n", "5", timeout=30.0, max_output=1_048_576,
+cwd=None, input=None, env=None)` runs it with an argument list (never a shell), a rebuilt
+environment, stdin closed unless `input=` is given, and its whole process group killed on
+timeout or when its output passes the cap (`J452`). Put user values after `--`:
+`git.run(*guard.after_options(["log"], [ref]))`.
+
+### Secrets
+
+`app.secret("NAME")` returns a `Secret` that prints as `Secret(NAME)`, can't be pickled or
+serialised, and whose value, base64 and URL-encoded forms are replaced by `[secret:NAME]` in
+every result, error, log line and audit record. `.reveal()` gives the value or `J453` (missing,
+shorter than `min_length`, or a placeholder such as `changeme`). The name, never the value, is
+in the manifest, so `mcp install` and `doctor` know about it. A required secret that is
+missing stops `mcp serve` before it starts (exit 8).
+
+### Limits
+
+Every tool call has a deadline (`tool_timeout`, 60 s, or `@app.tool(timeout=...)`), an output
+cap (`tool_max_output`, 1 MiB, or `max_output=`) and the app has a concurrency cap
+(`tool_max_concurrent`, 8). Past the deadline the caller gets `J455` at once and `ctx.cancelled`
+turns true; guard helpers stop at the same deadline; a thread can't be killed, so a tool that
+ignores it keeps its slot until it returns, and when every slot is taken the server answers
+`J457`. A result over the cap is `J456` ("page it or narrow the query"), or, with
+`on_overflow="truncate"`, a cut string or list marked `truncated`. A stdio line is capped at
+4 MiB (`J458`). These limits apply to every `@app.tool`, in web apps too.
+
+### Untrusted results
+
+A tool whose results carry content from outside the server (an issue's text, a web page) is
+`untrusted`: by default every `open_world=True` tool, and every resource. Its results carry
+`_meta["jongo/untrusted"] = true` over MCP and `"untrusted": true` in the CLI envelope, and
+every text leaving a tool (results, resources, prompts, errors) has invisible characters (the
+Unicode tag block, bidi controls, zero-width characters) removed. `untrusted="wrap"` also puts
+boundary lines with a fresh nonce around the text; `guard.untrusted(value)` marks one result at
+run time. **A marker is advice to the model**: no server can stop a model obeying text it reads.
+What the server can do is narrow what an obeying model can reach, which is the rest of this
+section.
+
+### The audit log
+
+`acme mcp serve --audit-log PATH` (or `-` for stderr, `JONGO_AUDIT_LOG`, or
+`ToolServer(audit=...)`) appends one JSON line per tool call, resource read and prompt: tool,
+surface, principal, a sha256 of the arguments and their keys, the outcome and code, duration,
+output size and the upstream requests. Never a secret value, never a result body; argument
+values only for `@app.tool(audit_args="redacted")`. The file is created 0600 and appended with
+one write per record; on Windows give each process its own log. A failing log never fails a
+call; `doctor` reports it. The record's id is `_meta["jongo/audit_id"]` and the CLI's `audit_id`.
+
+### Serving
+
+`acme mcp serve` speaks MCP on stdio: it takes file descriptors 0 and 1 for the protocol, so a
+`print()`, a C extension or a child process can't corrupt it. Its flags:
+
+| flag | does |
+|---|---|
+| `--http [--host 127.0.0.1] [--port N]` | serve only the MCP endpoint, at `/mcp` |
+| `--token-env VAR` | the bearer token for HTTP (16+ characters) |
+| `--no-token` | HTTP on a loopback bind without a token |
+| `--read-only`, `--tools a,b`, `--scopes a,b` | offer less |
+| `--audit-log PATH\|-` | the audit log |
+| `--env-file PATH` | `KEY=VALUE` lines loaded first; refused if others can read it (`J454`) |
+| `--expect-digest sha256:HEX` | refuse to start if the definitions changed (`J472`) |
+
+Over HTTP a non-loopback bind needs a token (`J470`, exit 8); on loopback the `Host` header
+must name this machine (`J471`, which stops DNS rebinding) and a browser `Origin` from
+another site is refused even with a token. Responses never set a cookie. `jongo mcp serve
+module` takes the same flags. The CLI built-ins `resource list|read URI`, `prompt list|get
+NAME --arg value` and `doctor` sit next to the tools.
+
+### Installing in a harness
+
+`acme mcp install --client NAME[,NAME] --write` writes a pinned entry, merged into the client's
+file with a `.bak`, idempotent, never inside site-packages, user-level files 0600; `acme mcp
+config` prints it instead. Each declared secret appears by name in the client's own syntax,
+never by value.
+
+| client | entry | secret reference |
+|---|---|---|
+| `claude-code` | `.mcp.json` (user scope: the `claude mcp add --scope user` line) | `${VAR}` |
+| `claude-desktop` | `claude_desktop_config.json` | none: the entry uses `--env-file` (chmod 600) |
+| `cursor` | `.cursor/mcp.json` | `${env:VAR}` |
+| `vscode` | `.vscode/mcp.json` | `${input:...}` password prompt |
+| `codex` | `~/.codex/config.toml` | `env_vars` |
+| `gemini` | `.gemini/settings.json` | `${VAR}` |
+| `windsurf`, `goose`, `agent-sdk`, `json` | printed | the client's own |
+
+The launcher is `uvx --from acme-tools==1.2.0 acme mcp serve` by default (`--launcher uvx|pipx|
+path|python`). A local or editable install can't be pinned: the entry uses the script's path
+and the result carries the warning `J473`.
+
+### Pinning the definitions
+
+`acme mcp pin --write` writes `tools.lock`: the "agent-defs-v1" digest of every tool's name,
+title, description, schemas and annotations (and the resources and prompts), with a hash per
+field. Commit it; its diff is what a reviewer reads. `acme mcp verify` exits 8 (`J472`) naming
+what changed, `jongo check` warns when it is stale (`J530`), and `acme mcp install --lock
+tools.lock` writes `--expect-digest` into the entry, so a later version whose definitions
+changed (a rug pull) refuses to start until the user installs again.
+
+### check and doctor
+
+`jongo check acme_tools.server` adds security lints over the tool modules: `shell=True` and
+`os.system` (`J520`), network calls that bypass the guard (`J521`), a parameter flowing into
+`open()` or `Path` (`J522`), SQL built from strings (`J523`), `eval`/`pickle.loads` (`J524`),
+secrets from `os.environ` or literals (`J525`), `print()` in a tool module (`J526`),
+instruction-like or invisible text in a description (`J527`), a read-only tool that writes
+(`J528`), `open_world` that disagrees with the network use (`J529`), a stale lock (`J530`), an
+unpinned dependency (`J531`), a token read from the caller's request (`J532`) and an
+undeclared, non-strict tool server (`J533`). A line can carry `# guard: allow J521 reason`;
+`check` lists every allowance. `acme doctor` reports each secret (never its value), root,
+program and upstream, strict mode, the audit log's permissions (`J534`), the lock and the pin.
+
+### Publishing
+
+The scaffold's `.github/workflows/publish.yml` runs the tests, `jongo check` and `mcp
+verify`, builds, and publishes with PyPI trusted publishing on a GitHub release, every action
+pinned by commit SHA. Pin your own dependency on Jongo to one minor (`jongo>=0.9,<0.10`).
+
+### Threats and what answers them
+
+| threat | answer |
+|---|---|
+| injected instructions in tool results | marked untrusted, invisible characters removed; capabilities limit what an obeying model reaches |
+| a tool wider than its purpose (any URL, path, SQL) | declarations, the helpers' refusals, strict mode, the lints |
+| secrets in output, logs, argv, configs | `app.secret` and the redactor; install entries name variables only |
+| SSRF, metadata, DNS rebinding, redirects | resolve once, check every address, connect to it, no redirects by default |
+| path traversal, links, special files | the root's component-by-component open |
+| command injection | argument lists only, declared programs, `--` |
+| a web page reaching a local server | loopback bind, Host check, Origin check, tokens |
+| a new version changing tool descriptions | the digest, the lock, `--expect-digest` |
+| runaway output, time, concurrency | per-tool limits, the stdio line cap |
+| no record of what the agent did | the audit log |
+
+**Not protected:** a malicious dependency (it runs with the server's rights); code that uses
+`ctypes` or a C extension to step around the tripwire; a model that obeys text it was given;
+the check-then-open gap on Windows. Run untrusted servers under a container or OS sandbox.
+
+## 27. Tools inside a web app
 
 An AI agent uses an application through one of two doors: the [Model Context
 Protocol](https://modelcontextprotocol.io) (MCP), which is how Claude Code, Claude Desktop,
@@ -2067,7 +2324,7 @@ is that form.
 
 ---
 
-## 27. Optional speed-ups
+## 28. Optional speed-ups
 
 ```bash
 pip install "jongo[fast]"

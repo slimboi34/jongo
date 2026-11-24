@@ -344,7 +344,7 @@ def test_the_readme_and_guide_agree_on_the_css_api():
         assert not re.search(r"(?<!global_)css\(\s*\"\"\"", text), f"{path.name} shows css() taking a string"
 
 
-# -- agent surfaces (§26) -------------------------------------------------------------------
+# -- agent surfaces (§27) -------------------------------------------------------------------
 
 
 def _section(title: str) -> str:
@@ -372,19 +372,19 @@ def test_the_agent_surface_names_the_guide_uses_exist():
 def test_the_guide_exit_status_table_is_the_cli_s():
     from jongo.agentcli import EXIT_CODES
 
-    rows = dict(re.findall(r"^\| (\d+) \| (.+?) \|$", _section("## 26. MCP servers and agent CLIs"), re.M))
+    rows = dict(re.findall(r"^\| (\d+) \| (.+?) \|$", _section("## 27. Tools inside a web app"), re.M))
     assert {int(k): v for k, v in rows.items()} == EXIT_CODES
 
 
 def test_the_guide_notes_app_runs_as_written():
-    """The first code block of §26, executed as a module: four tools, the CLI refuses an unconfirmed delete."""
+    """The first code block of §27, executed as a module: four tools, the CLI refuses an unconfirmed delete."""
     import sys
     import types
 
     from jongo import auth, rpc
     from jongo.testing import McpClient, run_cli
 
-    section = _section("## 26. MCP servers and agent CLIs")
+    section = _section("## 27. Tools inside a web app")
     source = re.search(r"```python\n(.*?)```", section, re.S).group(1)
     module = types.ModuleType("guide_notes_app")
     module.__file__ = str(GUIDE)
@@ -411,3 +411,35 @@ def test_the_guide_notes_app_runs_as_written():
         sys.modules.pop(module.__name__, None)
         rpc.SERVER_FUNCTIONS.clear()
         rpc.SERVER_FUNCTIONS.update(saved)
+
+
+
+def test_the_guide_tool_server_runs_as_written(monkeypatch, tmp_path):
+    """The first code block of §26, as a module: a ToolServer whose tools reach only what it declares."""
+    import sys
+    import types
+
+    from jongo.testing import FakeUpstream, run_cli
+
+    monkeypatch.setenv("ACME_API_TOKEN", "sk-guide-0123456789abcdef")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / "acme-data").mkdir()
+    (tmp_path / "acme-data" / "n.md").write_text("note", encoding="utf-8")
+    section = _section("## 26. Tool servers: MCP servers and CLIs for other systems")
+    source = re.search(r"```python\n(.*?)```", section, re.S).group(1)
+    module = types.ModuleType("guide_tool_server")
+    module.__file__ = str(GUIDE)
+    sys.modules[module.__name__] = module
+    try:
+        exec(compile(source, "guide_tool_server", "exec"), module.__dict__)
+        app = module.app
+        assert app.tool_server and sorted(app.tools) == ["get_issue", "read_note"] and callable(module.main)
+        with FakeUpstream({"GET /issues/7": {"id": 7, "title": "x", "state": "open"}}) as fake:
+            fake.attach(module.acme)
+            assert run_cli(app, ["get-issue", "--issue-id", "7"]).json["result"]["id"] == 7
+        assert run_cli(app, ["read-note", "--name", "n.md"]).json["result"] == "note"
+        assert run_cli(app, ["read-note", "--name", "../x"]).exit_code == 4
+        capabilities = run_cli(app, ["manifest"]).json["result"]["capabilities"]
+        assert capabilities["net"] == [{"origin": "https://api.acme.com", "allow_private": False}]
+    finally:
+        sys.modules.pop(module.__name__, None)

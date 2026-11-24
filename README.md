@@ -54,6 +54,37 @@ def home():
 jongo dev    # → http://localhost:8000, reloads when you save
 ```
 
+**And a framework for tool servers.** The same tools you give your app's users, as a package of
+their own: an MCP server and an agent CLI for another system, where Jongo does the dangerous
+parts (the HTTP client, files, programs, secrets, limits, the audit log) and refuses by default.
+
+```python
+from jongo import ToolServer
+
+app = ToolServer("acme", instructions="Acme tracker tools.")
+token = app.secret("ACME_API_TOKEN")                                  # never printed, scrubbed everywhere
+acme = app.upstream("acme", "https://api.acme.com/v1", bearer=token)  # the only host the tools reach
+data = app.files("data", "~/acme-data")                               # read-only, no .., no links
+
+
+@app.tool(read_only=True, open_world=True)                            # results marked untrusted
+def get_issue(issue_id: int) -> dict:
+    """One issue by id."""
+    return acme.get("/issues/{id}", id=issue_id).json()
+
+
+main = app.main                                     # [project.scripts] acme = "acme_tools.server:main"
+```
+
+```bash
+uvx acme-tools==1.2.0 mcp serve                     # what an agent harness starts
+acme get-issue --issue-id 7                         # the same tool from a shell
+acme mcp install --client claude-code --write       # a pinned entry with no secret in it
+jongo new acme-tools --template tool-server         # the whole package, tests and CI included
+```
+
+See [guide §26](docs/guide.md#26-tool-servers-mcp-servers-and-clis-for-other-systems).
+
 ## Documentation
 
 - **[The guide](docs/guide.md)** — the long version: the request model, routing, components,
@@ -469,7 +500,7 @@ required … 8 the app didn't load), refuses a destructive command without `--ye
 call without running it under `--dry-run`. Nothing is exposed unless it is marked, every
 surface runs the same checks (scopes, guards, rate limit, typed arguments, the declared
 output), and `jongo check` flags a tool that doesn't say whether it is destructive. See
-[guide §26](docs/guide.md#26-mcp-servers-and-agent-clis) and
+[guide §27](docs/guide.md#27-tools-inside-a-web-app) and
 [pattern 17](examples/patterns/17_mcp_and_cli.py).
 
 `jongo new` writes an `AGENTS.md` for the project (the convention Codex, Cursor and most
@@ -530,7 +561,7 @@ start-up self-test agrees, and `jongo doctor` says whether it's active (`JONGO_P
 it off). Measured in-process with [benchmarks/accel.py](benchmarks/accel.py): a 100-row list
 page 1.31x faster, a 1,400-node page 1.54x, a server call returning 100 rows 1.37x; small
 requests barely change, and the HTTP server in front isn't touched. See the
-[guide](docs/guide.md#27-optional-speed-ups).
+[guide](docs/guide.md#28-optional-speed-ups).
 
 ## How it works
 

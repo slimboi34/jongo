@@ -13,10 +13,63 @@ MCP server speaks the stateless 2026-07-28 revision and, for clients that still 
 `initialize`, 2025-11-25 back to 2024-11-05, and it passes the official `mcp` SDK client in
 both eras over stdio and Streamable HTTP. The CLI follows a contract shared with WebCortex: one
 line of JSON on a pipe, fixed exit statuses, `--yes` for destructive commands, `--dry-run`,
-and `--url` to run the same command on a deployed app. See guide §26 and
+and `--url` to run the same command on a deployed app. See guide §27 and
 `examples/patterns/17_mcp_and_cli.py`.
 
+**Standalone tool servers, secure by default.** `ToolServer("acme")` is an MCP server and an
+agent CLI for another system (an API, a folder, a program), packaged as its own command:
+`uvx acme-tools==1.2.0 mcp serve` for any harness, `acme get-issue --issue-id 7` from a shell,
+`acme mcp install --client claude-code --write` for a pinned, secret-free entry. The framework,
+not the developer, does the dangerous parts, and they refuse by default: an HTTP client that
+reaches declared origins only (resolved once, every address checked, no redirects, credentials
+injected by name), file roots opened component by component without following links, declared
+programs run without a shell, secrets that never print and are scrubbed from every output,
+per-tool time, output and concurrency limits, untrusted-content marking, an audit log, a
+strict mode that watches each tool call (a tripwire, not a sandbox), security lints in
+`jongo check`, a definitions digest that stops a changed server from starting under a pinned
+entry, and `jongo new --template tool-server`. The guard core is shared byte for byte with
+WebCortex. See guide §26 and `examples/patterns/18_tool_server.py`.
+
 ### Added
+
+- **`jongo.ToolServer`** (a standalone MCP server and agent CLI: no database, pages or key file;
+  serverInfo is its package's name and version; `app.main` is the console-script entry) and the
+  generated CLI's built-ins **`mcp serve|config|install|pin|verify`**, **`doctor`**,
+  **`resource list|read`** and **`prompt list|get`**. `mcp serve` takes `--stdio|--http`,
+  `--host` (127.0.0.1), `--port`, `--token-env`, `--no-token` (loopback only), `--read-only`,
+  `--tools`, `--scopes`, `--audit-log`, `--env-file` (refused if others can read it) and
+  `--expect-digest`; `--http` serves only the MCP endpoint, checks `Host` on loopback (`J471`)
+  and refuses a non-loopback bind without a token (`J470`). `jongo mcp serve` takes the same.
+- **`jongo.guard`**: `app.capabilities(strict=)`, `app.secret()`, `app.upstream()`,
+  `app.files()`, `app.program()`, and the helpers they return (`Upstream`, `Root`, `Program`,
+  `Secret`), `strip_invisible`, `redact`, `sqlite_readonly`, `untrusted`, `after_options`.
+  Refusals are `J440`-`J460`, each with a hint naming the declaration to add, and carry
+  `capability` and `retryable` in the error.
+- **Limits** on every tool call: `Jongo(tool_timeout=60.0, tool_max_output=1_048_576,
+  tool_max_concurrent=8)`, `@app.tool(timeout=, max_output=, on_overflow=)`,
+  `@app.resource(timeout=, max_output=)`; `ctx.deadline`, `ctx.remaining()`,
+  `ctx.run_in_thread()`; a 4 MiB stdio line cap.
+- **Untrusted results**: `@app.tool(untrusted=True|False|"wrap")` (default: `open_world`),
+  resources untrusted by default, `_meta["jongo/untrusted"]` and the CLI's `"untrusted": true`;
+  ESC and other controls shown as `\xNN` on a terminal.
+- **The audit log** (`jongo.audit`): `mcp serve --audit-log`, `JONGO_AUDIT_LOG`,
+  `ToolServer(audit=)`, `app.set_audit_log()`; `@app.tool(audit_args="digest"|"redacted")`.
+- **The manifest** gains `package`, `capabilities`, `limits`, `definitions`, `mcp.launchers`
+  and per command `untrusted`, `timeout`, `max_output`; help and agents-md say the same.
+- **Install** for ten clients (`claude-code`, `claude-desktop`, `cursor`, `codex`, `vscode`,
+  `gemini`, `windsurf`, `goose`, `agent-sdk`, `json`) with pinned `uvx`/`pipx` launchers,
+  secrets by name in each client's syntax, `--lock`, `--force`, `--dry-run` (`J473`-`J475`).
+- **The definitions lock**: `mcp pin [--write]`, `mcp verify` (names the changed field),
+  serverInfo `_meta["jongo/definitions"]`, `jongo.lockfile`, `jongo.mcp.definitions()`.
+- **Security lints in `jongo check`** (`J520`-`J533`, `# guard: allow CODE reason`) and a
+  tool-server `doctor` (secrets, roots, programs, upstreams, strict mode, audit log, lock, pin;
+  `J534`).
+- **`jongo new NAME --template tool-server`** and **`jongo.testing.FakeUpstream`**;
+  `examples/patterns/18_tool_server.py`; guide §26; `benchmarks/tripwire.py`.
+- **`tests/agent_security_vectors.json`**: conformance vectors shared with WebCortex, with the
+  sha256 of the three shared guard files.
+
+### Added (agent surfaces)
 
 - **`@app.tool`** with `read_only`, `destructive`, `idempotent`, `open_world` (all four MCP
   annotations are always sent; a tool that isn't read-only and doesn't state `destructive=` is
@@ -67,6 +120,22 @@ and `--url` to run the same command on a deployed app. See guide §26 and
 
 ### Changed
 
+- **New refusals for every app with tools.** Each `@app.tool` call now has a 60 s timeout
+  (`J455`), a 1 MiB cap on its encoded result (`J456`) and the app runs at most 8 at once
+  (`J457`); set `tool_timeout=`, `tool_max_output=`, `tool_max_concurrent=` on the app (None
+  for no limit) or `timeout=`/`max_output=` on the tool. Every text leaving a tool, resource or
+  prompt loses invisible characters (Unicode tag block, bidi controls, zero-width characters)
+  and has credential-shaped text (`Authorization` values, bearer tokens, `api_key=`/`token=`
+  parameters, registered secrets) masked.
+- **The CLI no longer prints tracebacks**: an unexpected exception is `"<Type>: <message>"`,
+  redacted and cut to 500 characters, in the envelope; `--debug` on a terminal sends the
+  redacted traceback to stderr. A failing tool is logged on stderr (stdio and HTTP).
+- **stdio claims file descriptors 0 and 1**: a C extension or child process that writes to
+  fd 1 can't corrupt the protocol, and a tool that reads stdin sees end of file.
+- **The MCP endpoint never sets a cookie** (the 401 used to set `jongo_csrf`).
+- `RESERVED_COMMANDS` and the CLI's built-ins gain `mcp`, `doctor`, `resource` and `prompt`
+  (a tool with one of those names is reachable as `call NAME`).
+- `monitor.redact` uses the guard's redactor (registered secrets and the credential patterns).
 - **A missing or wrong token on the MCP endpoint is now 401** with `WWW-Authenticate: Bearer
   realm="jongo-mcp"` (it was 403), as the MCP specification requires. A browser `Origin` from
   another site is still 403. Any `Authorization` header that matches no token is refused, also
@@ -93,8 +162,23 @@ and `--url` to run the same command on a deployed app. See guide §26 and
 - `J420`, `J421`, `J422` and `J514` are reworded to cover tokens, scopes, resources, prompts
   and cursors. `jongo mcp --read-only` now also keeps tools marked `read_only=True`.
 
+### Fixed (before release)
+
+- `--url` remote mode followed a redirect with the bearer token to another host; it now
+  refuses any redirect (`J518`, exit 7).
+- `jongo mcp install` wrote client files inside an installed app's site-packages directory,
+  and importing such an app created `.jongo/secret` there; the printed `claude mcp add
+  --header` double-quoted `${VAR}`, so the shell put the token in argv. Files now go in the
+  current directory (never site-packages, `J474`), the key stays in memory, the header is
+  single-quoted.
+- The manifest and agents-md named a file inside site-packages; they now name the module.
+
 ### Known limits
 
+- Strict mode is a tripwire, not a sandbox (ctypes, C extensions and child processes can step
+  around it; threads are watched only through `ctx.run_in_thread`). File roots on Windows are
+  checked lexically and by real path, best effort. A marker on untrusted text is advice to the
+  model. Run untrusted servers under a container or OS sandbox.
 - No OAuth: the endpoint is not an OAuth resource server. Static bearer tokens with scopes, or
   `auth=` (which receives the raw token for your own check, e.g. RFC 7662 introspection).
 - No `subscriptions/listen` or `listChanged`, elicitation, sampling, roots, tasks or
@@ -133,7 +217,7 @@ the 100-row server call 371 → 308 µs).
 - **`jongo-speedups`** (`speedups/`, built with maturin; `jongo[fast]` pins it to Jongo's exact
   version, CPython only): `render_to_string` and JSON encoding in Rust, for `json_response` (so
   every server-call result), a page's embedded tree and navigation responses. Abi3 wheels for
-  Linux, macOS and Windows; free-threaded Python runs pure Python. See guide §27.
+  Linux, macOS and Windows; free-threaded Python runs pure Python. See guide §28.
 - **`jongo._accel`** picks the implementation once, at import: not when `JONGO_PURE=1`, not on
   a free-threaded interpreter (the extension isn't even loaded), and only when the extension's
   version and interface number match and its start-up self-test agrees with Python.

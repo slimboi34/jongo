@@ -1,6 +1,6 @@
 # Jongo patterns
 
-Seventeen complete, runnable apps — one per problem people actually hit. Each file is
+Eighteen complete, runnable apps — one per problem people actually hit. Each file is
 self-contained: copy it, run it, change it. Every one is exercised by the test suite
 (`tests/test_patterns.py`): each app is loaded, migrated, rendered and compiled, the
 behaviour a pattern teaches is checked (the safe redirect after sign-in, the newest chat
@@ -30,6 +30,7 @@ jongo dev examples/patterns/01_crud.py --port 8770
 | 15 | [Agent tools](15_agent_tools.py) | `app.mcp(tools=[...])`: server functions as MCP tools for a coding agent (the 0.6.0 form), and the OpenAPI document |
 | 16 | [Sessions and limits](16_sessions_and_limits.py) | "Where you're signed in", revoking a browser, the login throttle, `rate_limit=` |
 | 17 | [MCP server and agent CLI](17_mcp_and_cli.py) | `@app.tool`, `@app.resource`, `@app.prompt`: one definition served to agents over MCP (stdio and HTTP, scoped tokens) and as a CLI (`jongo cli`, `app.cli()`); annotations, `--dry-run`, `--yes` |
+| 18 | [Tool server](18_tool_server.py) | `ToolServer`: a standalone MCP server and CLI for another system; declared capabilities (`app.secret`, `app.upstream`, `app.files`), untrusted results, scrubbed secrets |
 
 ## The three rules these examples keep repeating
 
