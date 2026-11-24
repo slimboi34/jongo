@@ -1,0 +1,16 @@
+[project]
+name = "{{name}}"
+version = "0.1.0"
+description = "A Jongo app with tools for AI agents"
+requires-python = ">=3.10"
+dependencies = ["jongo>={{jongo_version}}"]
+
+[project.scripts]
+{{name}} = "app:cli"
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+py-modules = ["app"]

@@ -1,0 +1,35 @@
+# {{name}}: notes for coding agents
+
+A [Jongo](https://github.com/slimboi34/jongo) app whose functions are **tools for AI agents**: each
+`@app.tool` in `app.py` is an MCP tool and a command of the app's CLI, checked and run by one pipeline
+(scopes, guards, rate limits, argument checks, output checks). Nothing is exposed unless it is marked.
+Agents reach it through `{{name}} <command>` once installed (`pip install -e .`), or `jongo cli <command>` without installing.
+
+## Commands
+
+| | |
+|---|---|
+| `jongo check --json` | compile, resolve hints, check every tool (destructive stated? described? output schema?); problems come back as data. **Run it after every change.** |
+| `jongo migrate` | create the tables (run it once before using the CLI or the MCP server) |
+| `jongo mcp list` | what an agent sees: tools with annotations and scopes, resources, prompts |
+| `jongo mcp call TOOL '{"arg": 1}'` | call one tool over MCP |
+| `jongo cli list` / `jongo cli schema COMMAND` | the commands, and one command's arguments as JSON Schema |
+| `jongo mcp config --client claude-code` | the exact line to register the server with a client (`install --write` writes it) |
+| `jongo context --update AGENTS.md` | add or refresh the generated block below with the current tools |
+| `pytest` | the tests in `tests/` (`jongo.testing.McpClient` and `run_cli` drive the real surfaces) |
+
+## Rules for tools
+
+- Say whether a tool is destructive: `read_only=True`, `destructive=False` or `destructive=True`. Unstated
+  counts as destructive (agents are warned and the CLI needs `--yes`), and `jongo check` reports `J426`.
+- The docstring is what the agent reads to choose the tool: write it for that reader. Descriptions are
+  source code: never build one from data.
+- Annotate the return type (a `TypedDict`, a dataclass, `list[...]`): it becomes the tool's output schema,
+  and results are checked against it (`J425`).
+- Give each tool the `scopes=` a token must hold; `app.mcp(tokens=...)` names the environment variables
+  that hold the tokens, never the tokens themselves.
+- Raise `db.ValidationError({"field": "message"})`, `NotFound` or `Forbidden` for errors the agent may
+  read; anything else is "Server error" in production.
+- CLI output is one line of JSON off a terminal: `{"ok": true, "result": ...}` or `{"ok": false, "error":
+  {"code", "message", "hint"}}`. Exit status: 0 ok, 1 failed, 2 invalid, 3 not found, 4 not permitted,
+  5 needs `--yes`, 6 rate limited, 7 unavailable, 8 the app didn't load. `jongo explain CODE` explains a code.

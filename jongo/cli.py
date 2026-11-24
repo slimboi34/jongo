@@ -13,6 +13,8 @@ from pathlib import Path
 from .errors import CompileError, JongoError, app_location, classify, hint_for
 
 SCAFFOLD_DIR = Path(__file__).parent / "scaffold"
+#: ``jongo new --template mcp|cli``: the other starting points (``app`` is SCAFFOLD_DIR).
+SCAFFOLDS_DIR = Path(__file__).parent / "scaffolds"
 
 
 def _c(text, code):
@@ -206,18 +208,27 @@ def cmd_new(args):
             die(f"{target} already exists and isn't empty", hint="pick another name, or empty the directory")
         target.mkdir(parents=True, exist_ok=True)
         name = target.name
-        for source in sorted(SCAFFOLD_DIR.rglob("*")):
+        from . import __version__
+
+        template = getattr(args, "template", "app") or "app"
+        origin = SCAFFOLD_DIR if template == "app" else SCAFFOLDS_DIR / template
+        for source in sorted(origin.rglob("*")):
             if source.is_dir() or "__pycache__" in source.parts:
                 continue
-            relative = source.relative_to(SCAFFOLD_DIR)
+            relative = source.relative_to(origin)
             dest = target / str(relative).replace("dot-", ".").replace(".tmpl", "")
             dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_text(source.read_text().replace("{{name}}", name))
+            dest.write_text(source.read_text().replace("{{name}}", name).replace("{{jongo_version}}", __version__))
     except OSError as exc:
         die(f"can't create the project at {args.name}: {exc.strerror or exc}", error="J515")
-    print(f"\n  {_c('Created', '32;1')} {name}/\n")
+    print(f"\n  {_c('Created', '32;1')} {name}/" + (f" (template {template})" if template != "app" else "") + "\n")
     print(f"    cd {args.name}")
-    print("    jongo dev\n")
+    if template == "app":
+        print("    jongo dev\n")
+    else:
+        print("    jongo migrate")
+        print("    jongo mcp list" if template == "mcp" else f"    pip install -e . && {name} list")
+        print()
 
 
 def cmd_dev(args):
@@ -976,6 +987,9 @@ def main(argv=None):
 
     p = add("new", cmd_new, "create a new project", app_arg=False)
     p.add_argument("name")
+    p.add_argument("--template", choices=("app", "mcp", "cli"), default="app",
+                   help="app: a web app (default); mcp: tools for AI agents over MCP; cli: the same as a "
+                        "command-line program")
 
     p = add("dev", cmd_dev, "run the dev server with auto-reload")
     p.add_argument("--host", default="127.0.0.1")

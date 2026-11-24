@@ -1,0 +1,85 @@
+"""{{name}}: a Jongo app whose tools AI agents use, over MCP and from the command line.
+
+    jongo dev                       # the app in a browser, at http://localhost:8000
+    jongo mcp serve                 # its MCP server over stdio (what .mcp.json starts)
+    jongo cli list                  # its commands, for an agent or a script
+"""
+from typing import TypedDict
+
+from jongo import Jongo, db, server
+from jongo.html import a, div, h1, li, p, ul
+
+app = Jongo(__name__, title="{{name}}", database="db.sqlite3")
+
+
+class Bookmark(db.Model):
+    url = db.Text(max_length=500)
+    title = db.Text(max_length=200)
+    tag = db.Text(max_length=40, default="", blank=True)
+
+
+class BookmarkOut(TypedDict):
+    id: int
+    url: str
+    title: str
+    tag: str
+
+
+@app.tool(read_only=True, scopes=["bookmarks:read"], examples=[{"tag": "python"}])
+@server
+def list_bookmarks(tag: str = "", limit: int = 50) -> list[BookmarkOut]:
+    """List saved bookmarks, newest first; pass a tag to see only those."""
+    found = Bookmark.filter(tag=tag) if tag else Bookmark.all()
+    return [b.to_dict() for b in reversed(list(found))][:limit]
+
+
+@app.tool(destructive=False, scopes=["bookmarks:write"],
+          examples=[{"link": "https://example.com", "title": "Example", "tag": "reading"}])
+def add_bookmark(link: str, title: str, tag: str = "") -> BookmarkOut:
+    """Save a bookmark and return it."""
+    if not link.startswith(("http://", "https://")):
+        raise db.ValidationError({"link": "Use a full http:// or https:// address."})
+    return Bookmark.create(url=link, title=title, tag=tag).to_dict()
+
+
+@app.tool(destructive=True, idempotent=True, scopes=["bookmarks:delete"],
+          confirm="Delete bookmark {bookmark}? This can't be undone.")
+def delete_bookmark(bookmark: Bookmark) -> bool:
+    """Delete a bookmark permanently."""
+    bookmark.delete()
+    return True
+
+
+@app.resource("bookmarks://all", scopes=["bookmarks:read"])
+def all_bookmarks() -> list:
+    """Every saved bookmark, as JSON."""
+    return [b.to_dict() for b in Bookmark.all()]
+
+
+@app.resource("bookmarks://bookmark/{bookmark_id}", scopes=["bookmarks:read"])
+def one_bookmark(bookmark_id: int) -> dict:
+    """One bookmark by id."""
+    return Bookmark.get(id=bookmark_id).to_dict()
+
+
+@app.prompt
+def reading_list(topic: str) -> str:
+    """Pick what to read next about a topic, from the saved bookmarks."""
+    return (f"Read bookmarks://all, then pick the three bookmarks most worth reading about {topic}, "
+            "with one sentence each on why.")
+
+
+@app.page("/")
+def home():
+    rows = [li(a(b.title, href=b.url), f" {b.tag}" if b.tag else "") for b in Bookmark.all()]
+    return div(h1("{{name}}"), p("Agents save and read these with the app's tools: `jongo cli list`."),
+               ul(*rows) if rows else p("No bookmarks yet."))
+
+
+# The same tools over HTTP, on the running app (POST /_jongo/mcp). Each key is the NAME of an
+# environment variable holding a token (16+ characters); the value never goes in the source.
+app.mcp(tokens={"BOOKMARKS_AGENT_TOKEN": {"scopes": ["bookmarks:read", "bookmarks:write"]},
+                "BOOKMARKS_ADMIN_TOKEN": {"scopes": ["bookmarks:read", "bookmarks:write", "bookmarks:delete"]}})
+
+# The command-line program: `pip install -e .`, then `{{name}} list` (see pyproject.toml).
+cli = app.cli(name="{{name}}", version="0.1.0")
