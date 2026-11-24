@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-core = pytest.importorskip("jongo.guard._core")  # the vectors land first (S1); the core that meets them in S2
+from jongo.guard import _core as core
 
 VECTORS = json.loads((Path(__file__).parent / "agent_security_vectors.json").read_text(encoding="utf-8"))
 
