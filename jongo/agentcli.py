@@ -65,6 +65,7 @@ _BY_CODE = {
     "J458": 2,                            # input too large
     "J453": 8, "J454": 8,                 # the server's own setup: a secret
     "J460": 3,                            # file not found
+    "J474": 8, "J475": 2,                 # install: target refused; unknown client
 }
 #: J446 (the upstream answered an error status): the exit status follows the upstream's status.
 _UPSTREAM_EXIT = {401: 4, 403: 4, 404: 3, 429: 6, 400: 2, 422: 2}

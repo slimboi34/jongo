@@ -685,6 +685,21 @@ CATALOGUE: dict[str, dict] = {
         "The name is valid but nothing is there (or a directory on the way is missing), or the root itself doesn't exist.",
         'Check the name (list the root to see what is there); create the root, or declare it with create=True.',
     ),
+    "J473": _e(
+        "Install entry can't be pinned",
+        "A warning, not an error: mcp config/install wanted to start the server with a pinned launcher (uvx --from dist==version, pipx run --spec), but the command doesn't come from a published distribution with a version: the package is installed editable or from a local folder, or the app isn't a package at all. The entry uses the console script's absolute path (or the Python interpreter) instead, which runs whatever is installed there now.",
+        'Publish the package and install it from the index (pip install acme-tools==1.2.0), or accept the path launcher for local development.',
+    ),
+    "J474": _e(
+        'Install target refused',
+        "mcp install would have written somewhere it mustn't: inside site-packages (an installed package's directory, shared by everyone and replaced on upgrade), over a symbolic link, into a file that isn't plain JSON or TOML, or over a different server entry of the same name (which --force replaces, keeping a .bak).",
+        "Run mcp install from your project directory (or with --scope user); pass --force to replace an entry you mean to replace; fix or move aside a file it can't read.",
+    ),
+    "J475": _e(
+        'Unknown MCP client',
+        "mcp config/install was given a --client it doesn't know. The error message and `mcp config --help` list the clients it supports.",
+        'Pass one or more of the clients the message lists, comma-separated (e.g. --client claude-code,cursor).',
+    ),
     # -- J5xx configuration, CLI and deployment -----------------------------------------------
     "J501": _e(
         "Secret key not set (or too weak) for production",

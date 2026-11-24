@@ -1146,6 +1146,9 @@ code is never reused. `jongo explain CODE` has the explanation and an example fo
 | `J458` | Input too large | Send less: page the input, or pass a reference (a name, an id) instead of the content. |
 | `J459` | Strict mode tripwire | Do it through the guard helper (upstream, files, program), or declare the capability it needs. |
 | `J460` | File not found | Check the name (list the root to see what is there); create the root, or declare it with create=True. |
+| `J473` | Install entry can't be pinned | Publish the package and install it from the index (pip install acme-tools==1.2.0), or accept the path launcher for local development. |
+| `J474` | Install target refused | Run mcp install from your project directory (or with --scope user); pass --force to replace an entry you mean to replace; fix or move aside a file it can't read. |
+| `J475` | Unknown MCP client | Pass one or more of the clients the message lists, comma-separated (e.g. --client claude-code,cursor). |
 
 **Configuration, CLI and deployment**
 
