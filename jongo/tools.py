@@ -171,6 +171,8 @@ class ToolContext:
         self._lock = threading.Lock()
         #: When the call must be over (a ``time.monotonic()`` instant), or None when unlimited.
         self.deadline: float | None = None
+        #: How the call arrived, for the audit log: "stdio", "http" or None (in-process).
+        self.transport: str | None = None
 
     def remaining(self) -> float | None:
         """Seconds left before the call's deadline (None when it has none). Long work checks it."""
@@ -329,8 +331,11 @@ class Tool:
     def __init__(self, app, function, *, name: str, title: str | None, description: str, read_only: bool,
                  destructive: bool | None, idempotent: bool, open_world: bool, scopes, surfaces, confirm: str | None,
                  examples, output, implicit: bool = False, timeout: float | None = None,
-                 max_output: int | None = None, on_overflow: str = "error", untrusted=None):
+                 max_output: int | None = None, on_overflow: str = "error", untrusted=None,
+                 audit_args: str = "digest"):
         self.app = app
+        #: What the audit log keeps of the arguments: "digest" (a sha256 and the keys) or "redacted".
+        self.audit_args = audit_args
         #: Whether results carry content from outside the server's control: True, False or "wrap"
         #: (also mark the text with boundary lines). Unstated: True for an open_world tool.
         self.untrusted = bool(open_world) if untrusted is None else untrusted
@@ -435,7 +440,7 @@ class Tool:
 def define_tool(app, fn, *, name=None, title=None, description=None, read_only=False, destructive=None,
                 idempotent=False, open_world=False, scopes=(), login_required=False, admin_required=False,
                 rate_limit=None, surfaces=SURFACES, confirm=None, examples=(), output=True, timeout=None,
-                max_output=None, on_overflow="error", untrusted=None):
+                max_output=None, on_overflow="error", untrusted=None, audit_args="digest"):
     """What ``@app.tool`` does; see :meth:`jongo.Jongo.tool`."""
     from .rpc import ServerFunction
 
@@ -493,10 +498,12 @@ def define_tool(app, fn, *, name=None, title=None, description=None, read_only=F
         raise _invalid(target, f'{name}: on_overflow= is "error" or "truncate"')
     if untrusted not in (None, True, False, "wrap"):
         raise _invalid(target, f'{name}: untrusted= is True, False or "wrap"')
+    if audit_args not in ("digest", "redacted"):
+        raise _invalid(target, f'{name}: audit_args= is "digest" or "redacted"')
     tool = Tool(app, function, name=name, title=title, description=text, read_only=read_only,
                 destructive=destructive, idempotent=idempotent, open_world=open_world, scopes=scopes,
                 surfaces=surfaces, confirm=confirm, examples=examples, output=output, timeout=timeout,
-                max_output=max_output, on_overflow=on_overflow, untrusted=untrusted)
+                max_output=max_output, on_overflow=on_overflow, untrusted=untrusted, audit_args=audit_args)
     function.tool = tool
     app.tools[name] = tool
     return function
@@ -540,13 +547,14 @@ class Outcome:
     exit status.
     """
 
-    __slots__ = ("ok", "value", "error", "dry_run", "truncated", "output_bytes", "untrusted")
+    __slots__ = ("ok", "value", "error", "dry_run", "truncated", "output_bytes", "untrusted", "audit_id")
 
     def __init__(self, ok: bool, value=None, error: dict | None = None, dry_run: bool = False):
         self.ok, self.value, self.error, self.dry_run = ok, value, error, dry_run
         self.truncated = False
         self.output_bytes = 0
         self.untrusted = False
+        self.audit_id = None
 
     def __repr__(self):
         return f"<Outcome ok {self.value!r}>" if self.ok else f"<Outcome error {self.error.get('code')}>"
@@ -698,6 +706,52 @@ def _shown_arguments(function, bound) -> dict:
 
 def run_tool(app, tool: Tool, arguments: dict, *, request, principal: Principal, surface: str,
              ctx: ToolContext | None = None, dry_run: bool = False, detail: bool | None = None) -> Outcome:
+    """Run one tool call through every check, in order, and return its :class:`Outcome`.
+
+    See :func:`_run_tool` for the steps. Every call, whatever its outcome (a result, an error,
+    a refusal, a cancel, a timeout), leaves one audit record when the app's audit log is on.
+    """
+    from .audit import audit_log_for, outcome_of
+    from .guard import audit_record, upstream_log
+
+    log = audit_log_for(app)
+    started = time.perf_counter()
+    with upstream_log() as calls:
+        outcome = _run_tool(app, tool, arguments, request=request, principal=principal, surface=surface, ctx=ctx,
+                            dry_run=dry_run, detail=detail)
+    if log is not None:
+        error = outcome.error or {}
+        record = audit_record(server=server_identity(app), surface=audit_surface(surface, ctx),
+                              principal=principal.name, target=("tool", tool.name),
+                              arguments=arguments if isinstance(arguments, dict) else {},
+                              destructive=tool.is_destructive, dry_run=dry_run, outcome=outcome_of(outcome.error),
+                              duration_ms=(time.perf_counter() - started) * 1000, output_bytes=outcome.output_bytes,
+                              code=error.get("code"), capability=error.get("capability"), upstream=calls,
+                              record_values=tool.audit_args == "redacted")
+        if log.record(record):
+            outcome.audit_id = record["id"]
+    return outcome
+
+
+def server_identity(app) -> dict:
+    """``{"name", "version"}`` of the server, for audit records."""
+    version = getattr(app, "version", None)
+    if not version:
+        entry = getattr(app, "cli_entry", None)
+        version = getattr(entry, "version", None) or "0+local"
+    return {"name": str(getattr(app, "server_name", None) or app.name), "version": str(version)}
+
+
+def audit_surface(surface: str, ctx=None) -> str:
+    if surface == "cli":
+        return "cli"
+    if surface == "rpc":
+        return "http"
+    return "mcp-http" if getattr(ctx, "transport", None) == "http" else "mcp-stdio"
+
+
+def _run_tool(app, tool: Tool, arguments: dict, *, request, principal: Principal, surface: str,
+              ctx: ToolContext | None = None, dry_run: bool = False, detail: bool | None = None) -> Outcome:
     """Run one tool call through every check, in order, and return its :class:`Outcome`.
 
     The order (each step can refuse; none is skipped on any surface):

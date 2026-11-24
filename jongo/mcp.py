@@ -430,10 +430,14 @@ class McpServer:
                           progress_token=_call.progress_token if _call is not None else None,
                           log_level=_call.log_level if _call is not None else None,
                           cancel=_call.cancel if _call is not None else None)
+        ctx.transport = _call.transport if _call is not None else None
         outcome = run_tool(self.app, tool, arguments, request=request, principal=principal, surface="mcp", ctx=ctx,
                            dry_run=dry_run, detail=detail)
         if not outcome.ok:
-            return _error_result(outcome.error)
+            result = _error_result(outcome.error)
+            if outcome.audit_id:
+                result["_meta"] = {"jongo/audit_id": outcome.audit_id}
+            return result
         if outcome.dry_run:
             return _result({"dry_run": True, "tool": name, "arguments": outcome.value,
                             "destructive": tool.is_destructive}, wrap=False)
@@ -443,6 +447,8 @@ class McpServer:
             meta["jongo/truncated"] = True
         if outcome.untrusted:
             meta["jongo/untrusted"] = True
+        if outcome.audit_id:
+            meta["jongo/audit_id"] = outcome.audit_id
         result = _result(outcome.value, wrap=(not isinstance(outcome.value, dict)) if wrap is None else wrap,
                          meta=meta or None)
         if tool.untrusted == "wrap":
@@ -657,11 +663,12 @@ class McpServer:
         if method == "resources/templates/list":
             return self._page("resourceTemplates", self._template_items(call.principal), params, "uriTemplate")
         if method == "resources/read":
-            return self._read(params.get("uri"), call)
+            return self._audited("resource", params.get("uri"), call, lambda: self._read(params.get("uri"), call))
         if method == "prompts/list":
             return self._page("prompts", self._prompt_items(call.principal), params, "name")
         if method == "prompts/get":
-            return self._prompt(params, call)
+            return self._audited("prompt", params.get("name"), call, lambda: self._prompt(params, call),
+                                 params.get("arguments"))
         if method == "logging/setLevel" and not modern and call.transport == "stdio":
             level = params.get("level")
             from .tools import LOG_LEVELS
@@ -672,6 +679,37 @@ class McpServer:
                 call.set_level(level)
             return {}
         raise _RpcError(_METHOD_NOT_FOUND, f"method {method!r} isn't supported")
+
+    def _audited(self, kind: str, name, call: _Call, read, arguments=None):
+        """A resource read or prompt get, with its audit record when auditing is on."""
+        import time as _time
+
+        from .audit import audit_log_for, outcome_of
+        from .guard import audit_record
+        from .tools import audit_surface, server_identity
+
+        log = audit_log_for(self.app)
+        if log is None or (kind == "resource" and isinstance(name, str) and name.startswith("jongo://")):
+            return read()
+        started = _time.perf_counter()
+        error = None
+        try:
+            result = read()
+            return result
+        except _RpcError as exc:
+            error = {"code": exc.code or "J421"}
+            raise
+        except JongoError as exc:
+            error = {"code": exc.code}
+            raise
+        finally:
+            ctx = type("Ctx", (), {"transport": call.transport})()
+            log.record(audit_record(server=server_identity(self.app), surface=audit_surface("mcp", ctx),
+                                    principal=call.principal.name, target=(kind, str(name)),
+                                    arguments=arguments if isinstance(arguments, dict) else {}, destructive=False,
+                                    dry_run=False, outcome=outcome_of(error), duration_ms=(_time.perf_counter()
+                                                                                           - started) * 1000,
+                                    output_bytes=0, code=(error or {}).get("code")))
 
     def _call_tool(self, name: str, arguments, call: _Call, request_id) -> dict | None:
         return self.call(name, arguments, call.request, _call=call)

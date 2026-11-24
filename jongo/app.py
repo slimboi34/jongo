@@ -984,7 +984,7 @@ class Jongo:
     def tool(self, fn=None, *, name=None, title=None, description=None, read_only=False, destructive=None,
              idempotent=False, open_world=False, scopes=(), login_required=False, admin_required=False,
              rate_limit=None, surfaces=("mcp", "cli"), confirm=None, examples=(), output=True, timeout=None,
-             max_output=None, on_overflow="error", untrusted=None):
+             max_output=None, on_overflow="error", untrusted=None, audit_args="digest"):
         """Mark a function as a tool for AI agents: an MCP tool and a command of the app's CLI.
 
         Nothing is a tool unless it is marked. On a ``@server`` function (put ``@app.tool``
@@ -1020,6 +1020,9 @@ class Jongo:
                 instructions. Default: True for ``open_world=True`` tools. ``"wrap"`` also puts
                 boundary lines around the text. ``jongo.guard.untrusted(value)`` marks one
                 result at run time. A marker is advice to the model, not a guarantee.
+            audit_args: what the audit log keeps of the arguments: ``"digest"`` (a sha256 and the
+                keys, the default) or ``"redacted"`` (the values too, redacted and cut to 500
+                characters each).
 
         A parameter named ``ctx`` receives a :class:`jongo.tools.ToolContext` (progress,
         logging, cancellation, ``dry_run``); one named ``request`` receives the request.
@@ -1040,7 +1043,8 @@ class Jongo:
                                destructive=destructive, idempotent=idempotent, open_world=open_world, scopes=scopes,
                                login_required=login_required, admin_required=admin_required, rate_limit=rate_limit,
                                surfaces=surfaces, confirm=confirm, examples=examples, output=output, timeout=timeout,
-                               max_output=max_output, on_overflow=on_overflow, untrusted=untrusted)
+                               max_output=max_output, on_overflow=on_overflow, untrusted=untrusted,
+                               audit_args=audit_args)
 
         return decorator(fn) if fn is not None else decorator
 
@@ -1247,6 +1251,30 @@ class Jongo:
             raise to_error(exc) from None
         self.programs[name] = program
         return program
+
+    # -- the audit log -----------------------------------------------------------------------------
+
+    @property
+    def audit_log(self):
+        """The :class:`jongo.audit.AuditLog` tool calls are recorded in, or None when auditing is off."""
+        from .audit import audit_log_for
+
+        return audit_log_for(self)
+
+    @property
+    def audit_path(self) -> str | None:
+        """Where audit records go (a path, ``"-"`` for stderr), or None."""
+        log = self.audit_log
+        return log.path if log is not None else None
+
+    def set_audit_log(self, path) -> None:
+        """Record every tool call, resource read and prompt in ``path`` (``"-"``: stderr; None: off)."""
+        from .audit import AuditLog
+
+        previous = getattr(self, "_audit_log", None)
+        if previous is not None:
+            previous.close()
+        self._audit_log = AuditLog(path)
 
     def cli(self, name: str | None = None, *, tools=None, version: str | None = None):
         """The app's agent CLI: every tool marked with ``@app.tool`` as a command.

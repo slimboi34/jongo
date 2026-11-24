@@ -565,12 +565,16 @@ def _run_local(source: _Source, command: Command, arguments: dict, *, user_name,
     ctx = ToolContext(surface="cli", request=request, principal=principal, dry_run=dry_run, on_progress=show_progress)
     outcome = run_tool(app, command.local, arguments, request=request, principal=principal, surface="cli", ctx=ctx,
                        dry_run=dry_run, detail=True)
+    if not outcome.ok and outcome.audit_id and extras is not None:
+        extras["audit_id"] = outcome.audit_id
     if outcome.ok:
         if extras is not None:
             if outcome.truncated:
                 extras["truncated"] = True
             if outcome.untrusted:
                 extras["untrusted"] = True
+            if outcome.audit_id:
+                extras["audit_id"] = outcome.audit_id
         return True, outcome.value
     return False, _envelope_error(outcome.error, debug=bool(debug and io_.tty_err), io_=io_)
 
