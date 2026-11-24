@@ -51,7 +51,7 @@ from .errors import HTTPError, JongoError, hint_for
 from .http import _LOCAL_NAMES, _hostname
 from .tools import LOCAL, Principal, ToolContext, failure, implicit_tool, local_request, resolve_user, run_tool
 
-__all__ = ["McpServer", "serve_stdio", "PROTOCOL_VERSIONS", "MODERN_VERSIONS"]
+__all__ = ["McpServer", "serve_stdio", "definitions", "PROTOCOL_VERSIONS", "MODERN_VERSIONS"]
 
 #: Revisions reached through the ``initialize`` handshake, newest first. A client asking for
 #: one of them gets it; any other request is answered with the newest.
@@ -438,8 +438,16 @@ class McpServer:
             return _result({"dry_run": True, "tool": name, "arguments": outcome.value,
                             "destructive": tool.is_destructive}, wrap=False)
         wrap = tool.wraps()
-        meta = {"jongo/truncated": True} if outcome.truncated else None
-        return _result(outcome.value, wrap=(not isinstance(outcome.value, dict)) if wrap is None else wrap, meta=meta)
+        meta = {}
+        if outcome.truncated:
+            meta["jongo/truncated"] = True
+        if outcome.untrusted:
+            meta["jongo/untrusted"] = True
+        result = _result(outcome.value, wrap=(not isinstance(outcome.value, dict)) if wrap is None else wrap,
+                         meta=meta or None)
+        if tool.untrusted == "wrap":
+            result["content"][0]["text"] = _wrap_untrusted(name, result["content"][0]["text"])
+        return result
 
     def _read(self, uri, call: _Call) -> dict:
         """``resources/read``: a ``jongo://`` resource or one of the app's."""
@@ -463,7 +471,8 @@ class McpServer:
         resource, raw = found
         request = self._request(call.request, principal=call.principal)
         try:
-            return {"contents": resource.read(uri, raw, request)}
+            contents = resource.read(uri, raw, request)
+            return {"contents": contents, **({"_meta": {"jongo/untrusted": True}} if resource.untrusted else {})}
         except HTTPError as exc:
             if exc.status == 404:
                 raise _RpcError(*unknown) from None
@@ -981,6 +990,39 @@ def _result(value, *, wrap: bool | None = None, meta: dict | None = None) -> dic
     if meta:
         out["_meta"] = meta
     return out
+
+
+def _wrap_untrusted(name: str, text: str) -> str:
+    """``text`` between boundary lines naming the tool, with a nonce fresh per call (removed from
+    the text itself, so the content can't fake the end marker)."""
+    import secrets
+
+    nonce = secrets.token_hex(8)
+    text = text.replace(nonce, "")
+    return f"[untrusted content from {name}: begin {nonce}]\n{text}\n[end {nonce}]"
+
+
+def definitions(app) -> dict:
+    """What an unscoped local caller is offered, in MCP's 2025-06-18 shape: ``{"tools", "resources",
+    "prompts", "instructions"}``, the input of the "agent-defs-v1" digest. The framework's own
+    jongo_* tools and resources are left out, as is anything only an HTTP token's scopes decide.
+
+    Example::
+
+        from jongo.guard import definitions_digest
+        definitions_digest(definitions(app))["sha256"]     # what `mcp pin` writes and installs check
+    """
+    server = McpServer(app, tools=None, dev_tools=False, instructions=getattr(app, "instructions", None))
+    tools = []
+    for listed in server.tools():
+        tools.append({k: listed[k] for k in ("name", "title", "description", "inputSchema", "outputSchema",
+                                              "annotations") if k in listed})
+    principal = server.principal
+    resources = [dict(r) for r in server._resource_items(principal) if not r["uri"].startswith("jongo://")]
+    resources += [dict(r) for r in server._template_items(principal)]
+    prompts = [dict(p) for p in server._prompt_items(principal)]
+    instructions = getattr(app, "instructions", None)
+    return {"tools": tools, "resources": resources, "prompts": prompts, "instructions": instructions}
 
 
 def _error_result(error: dict) -> dict:

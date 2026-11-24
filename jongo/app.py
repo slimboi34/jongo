@@ -984,7 +984,7 @@ class Jongo:
     def tool(self, fn=None, *, name=None, title=None, description=None, read_only=False, destructive=None,
              idempotent=False, open_world=False, scopes=(), login_required=False, admin_required=False,
              rate_limit=None, surfaces=("mcp", "cli"), confirm=None, examples=(), output=True, timeout=None,
-             max_output=None, on_overflow="error"):
+             max_output=None, on_overflow="error", untrusted=None):
         """Mark a function as a tool for AI agents: an MCP tool and a command of the app's CLI.
 
         Nothing is a tool unless it is marked. On a ``@server`` function (put ``@app.tool``
@@ -1014,6 +1014,12 @@ class Jongo:
             max_output: bytes the encoded result may take (default: the app's
                 ``tool_max_output``, 1 MiB); more is ``J456``, or with ``on_overflow="truncate"``
                 a str is cut (a list loses its last items) and the result is marked truncated.
+            untrusted: whether results carry content from outside the server's control (an
+                issue's text, a web page): marked ``_meta["jongo/untrusted"]`` over MCP and
+                ``"untrusted": true`` in the CLI envelope, so a client can treat it as data, not
+                instructions. Default: True for ``open_world=True`` tools. ``"wrap"`` also puts
+                boundary lines around the text. ``jongo.guard.untrusted(value)`` marks one
+                result at run time. A marker is advice to the model, not a guarantee.
 
         A parameter named ``ctx`` receives a :class:`jongo.tools.ToolContext` (progress,
         logging, cancellation, ``dry_run``); one named ``request`` receives the request.
@@ -1034,13 +1040,13 @@ class Jongo:
                                destructive=destructive, idempotent=idempotent, open_world=open_world, scopes=scopes,
                                login_required=login_required, admin_required=admin_required, rate_limit=rate_limit,
                                surfaces=surfaces, confirm=confirm, examples=examples, output=output, timeout=timeout,
-                               max_output=max_output, on_overflow=on_overflow)
+                               max_output=max_output, on_overflow=on_overflow, untrusted=untrusted)
 
         return decorator(fn) if fn is not None else decorator
 
     def resource(self, uri: str, *, name=None, title=None, description=None, mime_type=None, scopes=(),
                  login_required=False, admin_required=False, list=None, timeout=None,  # noqa: A002
-                 max_output=None):
+                 max_output=None, untrusted=True):
         """Declare an MCP resource: app data an agent can read by URI.
 
         A URI without braces is a fixed resource (``resources/list``); ``{name}`` variables
@@ -1056,6 +1062,8 @@ class Jongo:
             list: for a template, a function returning the concrete resources (dicts with
                 ``uri``, ``name`` and optionally ``title``/``description``) to list.
             timeout, max_output: as on ``@app.tool`` (default: the app's tool limits).
+            untrusted: resource contents are marked untrusted (``_meta["jongo/untrusted"]``)
+                unless this is False.
 
         Example::
 
@@ -1069,7 +1077,8 @@ class Jongo:
         def decorator(f):
             return define_resource(self, f, uri, name=name, title=title, description=description,
                                    mime_type=mime_type, scopes=scopes, login_required=login_required,
-                                   admin_required=admin_required, list=list, timeout=timeout, max_output=max_output)
+                                   admin_required=admin_required, list=list, timeout=timeout, max_output=max_output,
+                                   untrusted=untrusted)
 
         return decorator
 
@@ -1098,6 +1107,8 @@ class Jongo:
 
     #: Strict mode by default: False on an ordinary app (its tools are not watched); True on a ToolServer.
     default_strict = False
+    #: True on a :class:`jongo.ToolServer` (a standalone MCP server and CLI, no web app).
+    tool_server = False
 
     @property
     def policy(self):

@@ -664,14 +664,18 @@ class _Output:
     def success(self, envelope: dict, text: str | None = None) -> None:
         if self.raw:
             value = envelope.get("result", envelope)
-            self.io.out(value if isinstance(value, str) else self.dump(value))
+            self.io.out(self._safe(value if isinstance(value, str) else self.dump(value)))
         elif self.json:
             self.io.out(self.dump(envelope))
         else:
             value = envelope.get("result", envelope)
-            self.io.out(text if text is not None else (value if isinstance(value, str)
-                                                       else json.dumps(value, indent=2, ensure_ascii=False,
-                                                                       default=str)))
+            self.io.out(self._safe(text if text is not None else (value if isinstance(value, str)
+                                                                  else json.dumps(value, indent=2, ensure_ascii=False,
+                                                                                  default=str))))
+
+    def _safe(self, text: str) -> str:
+        """On a terminal, tool data can't drive it: ESC and the other C0/C1 controls show as \\xNN."""
+        return _tty_safe(text) if self.io.tty_out else text
 
     def failure(self, error: dict) -> None:
         error = {k: v for k, v in error.items() if k != "traceback"}  # stdout is the agent's context: never one
@@ -680,15 +684,24 @@ class _Output:
             return
         red = "\033[31;1m" if self.color else ""
         reset = "\033[0m" if self.color else ""
-        self.io.err(f"{red}error:{reset} [{error.get('code')}] {error.get('message')}")
+        safe = _tty_safe if self.io.tty_err else str
+        self.io.err(f"{red}error:{reset} [{error.get('code')}] {safe(str(error.get('message')))}")
         for field, message in (error.get("errors") or {}).items():
-            self.io.err(f"  {field}: {message}")
+            self.io.err(f"  {safe(str(field))}: {safe(str(message))}")
         if error.get("hint"):
-            self.io.err(f"  hint: {error['hint']}")
+            self.io.err(f"  hint: {safe(str(error['hint']))}")
         if error.get("retry_after"):
             self.io.err(f"  retry after: {error['retry_after']}s")
         if error.get("code"):
             self.io.err(f"  more: jongo explain {error['code']}")
+
+
+_TTY_CONTROL = __import__("re").compile("[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def _tty_safe(text: str) -> str:
+    """``text`` with every C0/C1 control except newline and tab shown as ``\\xNN``."""
+    return _TTY_CONTROL.sub(lambda m: f"\\x{ord(m.group(0)):02x}", text)
 
 
 # ------------------------------------------------------------------------------------- main --

@@ -329,8 +329,11 @@ class Tool:
     def __init__(self, app, function, *, name: str, title: str | None, description: str, read_only: bool,
                  destructive: bool | None, idempotent: bool, open_world: bool, scopes, surfaces, confirm: str | None,
                  examples, output, implicit: bool = False, timeout: float | None = None,
-                 max_output: int | None = None, on_overflow: str = "error"):
+                 max_output: int | None = None, on_overflow: str = "error", untrusted=None):
         self.app = app
+        #: Whether results carry content from outside the server's control: True, False or "wrap"
+        #: (also mark the text with boundary lines). Unstated: True for an open_world tool.
+        self.untrusted = bool(open_world) if untrusted is None else untrusted
         #: Seconds the call may take (None: the app's tool_timeout), bytes its encoded result may
         #: take (None: the app's tool_max_output), and what happens past that ("error" or "truncate").
         self.timeout = timeout
@@ -421,6 +424,8 @@ class Tool:
             "rate_limit": str(self.function.rate_limit) if self.function.rate_limit is not None else None,
             "confirm": self.confirm, "examples": self.examples,
             "input_schema": self.input_schema(), "output_schema": self.output_schema(),
+            "untrusted": bool(self.untrusted), "timeout": tool_timeout(self.app, self),
+            "max_output": tool_max_output(self.app, self),
         }
 
     def __repr__(self):
@@ -430,7 +435,7 @@ class Tool:
 def define_tool(app, fn, *, name=None, title=None, description=None, read_only=False, destructive=None,
                 idempotent=False, open_world=False, scopes=(), login_required=False, admin_required=False,
                 rate_limit=None, surfaces=SURFACES, confirm=None, examples=(), output=True, timeout=None,
-                max_output=None, on_overflow="error"):
+                max_output=None, on_overflow="error", untrusted=None):
     """What ``@app.tool`` does; see :meth:`jongo.Jongo.tool`."""
     from .rpc import ServerFunction
 
@@ -486,10 +491,12 @@ def define_tool(app, fn, *, name=None, title=None, description=None, read_only=F
     timeout, max_output = _limits(target, name, timeout, max_output)
     if on_overflow not in ("error", "truncate"):
         raise _invalid(target, f'{name}: on_overflow= is "error" or "truncate"')
+    if untrusted not in (None, True, False, "wrap"):
+        raise _invalid(target, f'{name}: untrusted= is True, False or "wrap"')
     tool = Tool(app, function, name=name, title=title, description=text, read_only=read_only,
                 destructive=destructive, idempotent=idempotent, open_world=open_world, scopes=scopes,
                 surfaces=surfaces, confirm=confirm, examples=examples, output=output, timeout=timeout,
-                max_output=max_output, on_overflow=on_overflow)
+                max_output=max_output, on_overflow=on_overflow, untrusted=untrusted)
     function.tool = tool
     app.tools[name] = tool
     return function
@@ -746,7 +753,14 @@ def run_tool(app, tool: Tool, arguments: dict, *, request, principal: Principal,
         bound = function.bind(request, [], arguments, ctx)
         if dry_run:
             return Outcome(True, _shown_arguments(function, bound), dry_run=True)
-        result = run_limited(app, tool.name, lambda: function.call_raw(bound), tool_timeout(app, tool), ctx)
+        from .guard import _UNTRUSTED
+
+        marked = {"untrusted": False}
+        token = _UNTRUSTED.set(marked)  # guard.untrusted(value) inside the call sets it
+        try:
+            result = run_limited(app, tool.name, lambda: function.call_raw(bound), tool_timeout(app, tool), ctx)
+        finally:
+            _UNTRUSTED.reset(token)
         ctx.flush()
         if isinstance(result, Response):
             location = result.headers.get("Location")
@@ -775,6 +789,7 @@ def run_tool(app, tool: Tool, arguments: dict, *, request, principal: Principal,
                 raise JongoError(message, code="J425", hint=hint_for("J425") if detail else None)
         outcome = Outcome(True, value)
         outcome.truncated, outcome.output_bytes = truncated, size
+        outcome.untrusted = bool(tool.untrusted) or marked["untrusted"]
         return outcome
     except Exception as exc:  # noqa: BLE001 - every failure becomes data
         return Outcome(False, error=failure(app, exc, detail, surface=surface, tool=tool.name))
@@ -928,8 +943,10 @@ class Resource:
 
     def __init__(self, app, fn, uri: str, *, name: str, title, description: str, mime_type, scopes, login_required,
                  admin_required, lister, variables: list[str], timeout: float | None = None,
-                 max_output: int | None = None):
+                 max_output: int | None = None, untrusted=True):
         self.app = app
+        #: Resource contents are marked untrusted unless declared untrusted=False.
+        self.untrusted = untrusted
         self.timeout = timeout
         self.max_output = max_output
         self.fn = fn
@@ -1075,7 +1092,7 @@ def _template_overlap(a: str, b: str) -> bool:
 
 def define_resource(app, fn, uri, *, name=None, title=None, description=None, mime_type=None, scopes=(),
                     login_required=False, admin_required=False, list=None, timeout=None,  # noqa: A002
-                    max_output=None):
+                    max_output=None, untrusted=True):
     """What ``@app.resource`` does; see :meth:`jongo.Jongo.resource`."""
     def bad(message, hint=None):
         return _invalid(fn, message, hint, code="J428")
@@ -1127,10 +1144,12 @@ def define_resource(app, fn, uri, *, name=None, title=None, description=None, mi
                 raise bad(f"the templates {uri!r} and {other.uri!r} can match the same URI",
                           "make the fixed text differ, e.g. notes://note/{id} and notes://tag/{name}")
     timeout, max_output = _limits(fn, uri, timeout, max_output, "J428")
+    if untrusted not in (True, False):
+        raise bad("untrusted= is True or False on a resource")
     resource = Resource(app, fn, uri, name=_clean(name), title=_text_option(fn, title, "title=", "J428"),
                         description=_description_for(fn, description, "J428"), mime_type=mime_type, scopes=scopes,
                         login_required=login_required, admin_required=admin_required, lister=list,
-                        variables=variables, timeout=timeout, max_output=max_output)
+                        variables=variables, timeout=timeout, max_output=max_output, untrusted=untrusted)
     try:
         hints = typing.get_type_hints(fn)
     except Exception:
