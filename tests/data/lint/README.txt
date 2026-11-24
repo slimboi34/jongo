@@ -5,3 +5,5 @@ look-alikes are the negative cases). acme_server.py is the gap-analysis server (
 written the way a hurried developer writes one; Jongo's test expects J520 J521 J522 J523 J525 J526.
 review_evasions.py and review_programs.py (review round 1) use the same markers for several rules
 at once (# expect: shell, program_args); tests/test_review_lint.py checks every marked rule.
+review2_evasions.py (review round 2) adds partial/star-import/vars()/methodcaller shells, computed lookups,
+io.FileIO, helpers that pass a tool argument on, q % name and model SQL; tests/test_review2_lint.py checks it.

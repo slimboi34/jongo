@@ -1574,9 +1574,16 @@ hook (PEP 578), with a few wrapped functions, refuses (`J459`):
   loading a native library.
 
 Threads the tool starts (`threading.Thread`, executors, asyncio's `run_in_executor`) carry the
-call's scope; a raw `_thread.start_new_thread` is refused on Python 3.12+. It is a **tripwire,
-not a sandbox**: it doesn't limit reading, and code that uses `ctypes`, a C extension, a function
-it captured before the tripwire was installed, or a permitted child process can step around it.
+call's scope; a raw `_thread.start_new_thread` is refused on Python 3.12+, and so is importing
+afresh a module whose functions the tripwire wraps. `ATTACH` of an expression is refused (sqlite
+can't say which file). A bytecode cache written through importlib's `set_data` must hold what
+its source compiles to.
+
+It is a **tripwire, not a sandbox**. What it does not cover: reading; `ctypes` and C extensions;
+functions captured before the tripwire was installed (`os.open` or `posix.open` kept in a
+variable and used with `dir_fd`, `posix.mkfifo`); work handed to a thread or pool started before
+the call; a connection's own `set_authorizer` replacing the `ATTACH` check; listening on
+loopback; and whatever a permitted child process does.
 It costs about 70 ns per audit event outside a tool call (`benchmarks/tripwire.py`). For code you
 don't trust, run the server under a container or an OS sandbox as well.
 

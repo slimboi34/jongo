@@ -306,6 +306,42 @@ Jongo:
   line, and every logging record (message, traceback, extra fields) is scrubbed when it is made.
   A C extension or child process writing to descriptor 2 directly isn't covered.
 
+### Security review, round 2 (shared guard core)
+
+The reviewers re-ran every repro against round 1; these closed what remained (each with a
+regression test that failed before):
+
+- **The tripwire's `ATTACH` check refused a literal file outside the write roots but let
+  `ATTACH '/outside/' || 'app.sqlite3'` through** (sqlite hands the authorizer no filename for an
+  expression). An expression is now refused, for `VACUUM INTO` too, and `_sqlite3.connect` is
+  guarded like `sqlite3.connect`.
+- **Every Unicode default-ignorable character is invisible** (from DerivedCoreProperties.txt:
+  the tag plane up to U+E0FFF, U+180B-180F, U+17B4/17B5, U+FFF0-FFF8 and the rest; 3,743 of them
+  still carried hidden payloads), in the redactor (a secret interleaved with any of them is
+  masked), in results and in the lint. U+2028/2029 and U+2800 stay.
+- **A redirect to another origin keeps only Accept, Accept-Language, Content-Type and
+  User-Agent** of the caller's headers: a runtime token in `X-Session` or an unregistered
+  `X-Api-Key` crossed origins, since a header's name doesn't say what it carries.
+- **Dot segments after trimming:** `.. `, `...`, `..%20`, `..\xad`, `. .` and `%u002e%u002e` are
+  refused (a server that trims trailing dots and spaces reads them as `..`).
+- **Root streams:** `seek()` past `max_bytes` then `write()` (a 10 GB sparse file) and
+  `truncate(100 GB)` are refused, and append mode is measured at the end of the file;
+  `exists()` is False for a FIFO, as the reads refuse it.
+- **Programs:** `argv[0]` is the path the program was found at (the declared basename, and no
+  PATH self-lookup by an interpreter); the process group is killed after a normal exit too, so
+  a background child doesn't outlive the program.
+- **Redaction** also finds a registered secret in line-wrapped base64 (MIME, PEM), in HTML
+  character references (decimal, hex, named) and double percent-encoded.
+- **Lint:** `q % name` into execute, a tool argument passed straight to `.execute()` (except on
+  `sqlite_readonly`), `from subprocess import *`, `functools.partial(..., shell=True)`,
+  `vars(os)[...]`, `os.__dict__[...]`, `operator.methodcaller`, folded `getattr` names,
+  `io.FileIO`, a same-file helper that passes a tool argument to a sink, and `print()` in the
+  same-package modules a tool imports (`J526`).
+- **Tripwire bypasses by developer code:** `posix.open`/`posix.mkfifo` are wrapped like their
+  `os` names; a fresh import of a wrapped module and a raw thread start are refused; a `.pyc`
+  written through `SourceFileLoader.set_data` must hold its source's own bytecode. The rest
+  (functions captured before install, threads started before the call) is listed in the docs.
+
 ### Known limits
 
 - Strict mode is a tripwire, not a sandbox: it doesn't limit reads, and ctypes, C extensions,
