@@ -219,13 +219,9 @@ def lint_app(app) -> dict:
 
 
 def write_lock(app, path=None) -> dict:
-    """Write the definitions lock for ``app`` (used by tests and ``mcp pin``): the agent-defs-v1 digest."""
-    from .guard import definitions_digest
-    from .mcp import definitions
+    """Write the definitions lock for ``app`` where ``check`` looks for it (the same document as
+    ``<prog> mcp pin --write``, from :mod:`jongo.lockfile`)."""
+    from .lockfile import pin
 
-    digest = definitions_digest(definitions(app))
     target = Path(path) if path is not None else lock_path(app)
-    package = getattr(app, "package", None)
-    data = {**digest, **({"package": package} if package else {})}
-    target.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    return data
+    return pin(app, target, write=True)["lock"]
