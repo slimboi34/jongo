@@ -495,7 +495,8 @@ def cmd_mcp(args):
         if args.list:
             out.write(json.dumps({"server": f"jongo-{app.name}", "tools": server.tools()}, indent=2) + "\n")
             return
-        serve_stdio(server, sys.stdin.buffer, out.buffer)
+        sys.stdout = out
+        serve_stdio(server)  # takes descriptors 0 and 1 for the protocol
     finally:
         sys.stdout = out
 
@@ -683,7 +684,8 @@ def _mcp_serve(args, out) -> int:
         note("this app marks nothing with @app.tool, @app.resource or @app.prompt, so the server offers nothing; "
              "`jongo mcp` serves the developer tools instead", error=None)
     del CliError
-    serve_stdio(server, sys.stdin.buffer, out.buffer)
+    sys.stdout = out
+    serve_stdio(server)  # takes descriptors 0 and 1 for the protocol
     return 0
 
 

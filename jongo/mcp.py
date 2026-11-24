@@ -1203,7 +1203,10 @@ def serve_stdio(server: McpServer, stdin=None, stdout=None, *, workers: int = 4)
 
     This is what ``jongo mcp`` and ``jongo mcp serve`` run. stdin and stdout are read and
     written as UTF-8 bytes with ``\\n`` line ends on every platform. Anything the app prints goes
-    to stderr, because stdout carries only protocol messages.
+    to stderr, because stdout carries only protocol messages. Called without streams, it takes
+    file descriptors 0 and 1 for itself (0.9.0): descriptor 1 then points at stderr, so a C
+    extension or a child process that writes to it can't corrupt the protocol either, and
+    descriptor 0 at the null device, so a tool that reads stdin can't eat a request.
 
     Tool calls, resource reads and prompt gets run on a pool of ``workers`` threads, so the
     reader keeps reading: a ``notifications/cancelled`` reaches a running tool (which stops
@@ -1224,10 +1227,14 @@ def serve_stdio(server: McpServer, stdin=None, stdout=None, *, workers: int = 4)
 
     from .tools import worker_scope
 
-    reader = stdin if stdin is not None else sys.stdin.buffer
-    out = stdout if stdout is not None else sys.stdout.buffer
+    claimed = _claim_stdio() if stdin is None and stdout is None else None
+    if claimed is not None:
+        reader, out = claimed[0], claimed[1]
+    else:
+        reader = stdin if stdin is not None else sys.stdin.buffer
+        out = stdout if stdout is not None else sys.stdout.buffer
     text_out = isinstance(out, io.TextIOBase)
-    redirect = stdout is None
+    redirect = stdout is None and claimed is None
     if redirect:
         sys.stdout = sys.stderr  # a stray print() in app code must not corrupt the protocol
     lock = threading.Lock()
@@ -1291,3 +1298,59 @@ def serve_stdio(server: McpServer, stdin=None, stdout=None, *, workers: int = 4)
             pool.shutdown(wait=True)
         if redirect:
             sys.stdout = sys.__stdout__ if out is getattr(sys.__stdout__, "buffer", None) else sys.stdout
+        if claimed is not None:
+            claimed[2]()
+
+
+def _claim_stdio():
+    """Take file descriptors 0 and 1 for the protocol: ``(reader, writer, restore)``, or None.
+
+    ``sys.stdout = sys.stderr`` only catches ``print()``. A C extension, ``os.write(1, ...)`` or
+    a child process writes to descriptor 1 itself, and a tool that reads stdin would eat the
+    next request. So the protocol gets private duplicates of 0 and 1; descriptor 1 then points
+    at stderr and descriptor 0 at the null device (a tool reading stdin sees end of file).
+    """
+    try:
+        for stream in (sys.stdout, sys.__stdout__):
+            try:
+                stream.flush()
+            except (AttributeError, OSError, ValueError):
+                pass
+        proto_in, proto_out = os.dup(0), os.dup(1)
+    except (OSError, ValueError, AttributeError):
+        return None
+    saved_stdout, saved_stdin = sys.stdout, sys.stdin
+    try:
+        os.dup2(2, 1)
+        null = os.open(os.devnull, os.O_RDONLY)
+        try:
+            os.dup2(null, 0)
+        finally:
+            os.close(null)
+    except OSError:
+        os.close(proto_in)
+        os.close(proto_out)
+        return None
+    sys.stdout = sys.stderr  # print() too, without waiting for a buffer to reach descriptor 1
+    reader = os.fdopen(proto_in, "rb")
+    writer = os.fdopen(proto_out, "wb")
+
+    def restore():
+        for stream in (reader, writer):
+            try:
+                stream.flush() if stream is writer else None
+            except (OSError, ValueError):
+                pass
+        try:
+            os.dup2(writer.fileno(), 1)
+            os.dup2(reader.fileno(), 0)
+        except (OSError, ValueError):
+            pass
+        for stream in (reader, writer):
+            try:
+                stream.close()
+            except (OSError, ValueError):
+                pass
+        sys.stdout, sys.stdin = saved_stdout, saved_stdin
+
+    return reader, writer, restore

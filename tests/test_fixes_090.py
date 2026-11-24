@@ -98,3 +98,70 @@ def test_cli_url_mode_refuses_a_redirect_with_exit_7(redirect_pair, monkeypatch)
     assert json.loads(out.getvalue())["error"]["code"] == "J518"
     assert seen == []
     assert "remote-bearer-SECRET" not in out.getvalue() + err.getvalue()
+
+
+# ------------------------------------------------------------------------------- S0.2 fd 1 --
+
+_NOISY_APP = '''
+import os, subprocess, sys
+from jongo import Jongo
+app = Jongo(__name__, title="fd1")
+
+@app.tool(read_only=True)
+def noisy() -> dict:
+    """Writes to fd 1, prints, and runs a child that writes to its stdout."""
+    print("print to stdout")
+    sys.stdout.write("sys.stdout.write\\n")
+    os.write(1, b"RAW FD1 WRITE\\n")
+    subprocess.run([sys.executable, "-c", "print('child echo')"])
+    return {"ok": True}
+
+@app.tool(read_only=True)
+def reads_stdin() -> dict:
+    """Reads stdin: it must see end of file, not the next request."""
+    return {"read": len(os.read(0, 100))}
+'''
+
+
+def _stdio_lines(tmp_path, app_source, messages, env=None, timeout=30):
+    (tmp_path / "app.py").write_text(app_source, encoding="utf-8")
+    process = subprocess.run([sys.executable, "-m", "jongo", "mcp", "serve", "app.py"], cwd=tmp_path,
+                             input="".join(json.dumps(m) + "\n" for m in messages).encode(), capture_output=True,
+                             timeout=timeout, env={**os.environ, **(env or {})})
+    return process.stdout.splitlines(), process.stderr.decode("utf-8", "replace")
+
+
+def _init(pid=0):
+    return {"jsonrpc": "2.0", "id": pid, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}}
+
+
+def _call(pid, name, arguments=None):
+    return {"jsonrpc": "2.0", "id": pid, "method": "tools/call", "params": {"name": name, "arguments": arguments or {}}}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the child writes through a POSIX descriptor here; CI covers Windows")
+def test_stdio_owns_descriptor_one_and_stdin(tmp_path):
+    lines, stderr = _stdio_lines(tmp_path, _NOISY_APP, [_init(), _call(1, "noisy"), _call(2, "reads_stdin"),
+                                                       {"jsonrpc": "2.0", "id": 3, "method": "tools/list"}])
+    parsed = [json.loads(line) for line in lines]  # every stdout line is JSON-RPC
+    assert {m.get("id") for m in parsed} == {0, 1, 2, 3}
+    by_id = {m["id"]: m for m in parsed}
+    assert by_id[2]["result"]["structuredContent"] == {"read": 0}
+    for text in ("RAW FD1 WRITE", "child echo", "print to stdout", "sys.stdout.write"):
+        assert text in stderr
+
+
+def test_claim_stdio_restores_the_descriptors(tmp_path):
+    script = tmp_path / "claim.py"
+    script.write_text(
+        "import os, sys\n"
+        "from jongo.mcp import _claim_stdio\n"
+        "reader, writer, restore = _claim_stdio()\n"
+        "os.write(1, b'to-stderr\\n')\n"
+        "writer.write(b'to-protocol\\n'); writer.flush()\n"
+        "restore()\n"
+        "os.write(1, b'back-on-stdout\\n')\n", encoding="utf-8")
+    done = subprocess.run([sys.executable, str(script)], cwd=tmp_path, capture_output=True, input=b"", timeout=30)
+    assert done.stdout.splitlines() == [b"to-protocol", b"back-on-stdout"]
+    assert b"to-stderr" in done.stderr
