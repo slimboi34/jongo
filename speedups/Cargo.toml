@@ -9,7 +9,7 @@ resolver = "3"
 [workspace.package]
 # Always jongo's version: jongo uses the extension only when the two are equal, and
 # publish.yml refuses a release where they differ.
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
 rust-version = "1.85"

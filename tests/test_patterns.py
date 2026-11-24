@@ -185,3 +185,32 @@ def test_the_chat_pattern_shows_the_newest_messages():
     assert "msg59" in html and "msg10" in html, "the newest 50 messages must be on the page"
     assert "msg09" not in html, "only 50 messages are rendered"
     assert html.index("msg10") < html.index("msg59"), "oldest first, newest at the bottom"
+
+
+def test_the_agent_pattern_serves_one_definition_to_mcp_and_the_cli():
+    """17_mcp_and_cli.py: marked tools only, scoped lists, a destructive command needs --yes."""
+    module = load(PATTERN_DIR / "17_mcp_and_cli.py")
+    migrate_with_auth()
+    from jongo import auth
+    from jongo.testing import McpClient, run_cli
+    from jongo.tools import surface_report
+
+    app = module.app
+    assert sorted(app.tools) == ["add_note", "delete_note", "export_notes", "list_notes"]
+    assert surface_report(app) == ([], []), "the pattern people copy must be clean under jongo check"
+    page = TestClient(app).get("/").text
+    assert "delete_note" in page and "destructive: needs --yes" in page
+
+    reader = McpClient(app, scopes=["notes:read"])
+    assert reader.tool_names() == ["export_notes", "list_notes"], "a token sees only its scopes"
+    assert module.delete_note.id not in rpc.SERVER_FUNCTIONS, "a plain tool has no browser route"
+
+    note = module.Note.create(title="Keep")
+    auth.User.create_user("root", "root-password-1", is_admin=True)
+    refused = run_cli(app, ["delete-note", "--note", str(note.id), "--user", "root"])
+    assert refused.exit_code == 5 and refused.json["error"]["code"] == "J429"
+    dry = run_cli(app, ["delete-note", "--note", str(note.id), "--user", "root", "--dry-run"])
+    assert dry.exit_code == 0 and dry.json["would_run"] is True
+    assert module.Note.all().count() == 1, "neither run deleted anything"
+    assert run_cli(app, ["delete-note", "--note", str(note.id), "--user", "root", "--yes"]).exit_code == 0
+    assert module.Note.all().count() == 0

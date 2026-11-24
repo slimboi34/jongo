@@ -16,7 +16,7 @@ Pages, server code and reactive UI in one language. Components are plain Python
 that renders on the server and compiles to JavaScript for the browser.
 """
 # Set before the imports below: jongo._accel compares it with the accelerator's version.
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 
 from .app import Jongo, Page
 from .diagnostics import doctor

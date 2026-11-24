@@ -59,11 +59,11 @@ jongo dev    # → http://localhost:8000, reloads when you save
 - **[The guide](docs/guide.md)** — the long version: the request model, routing, components,
   every hook, server functions, the ORM, migrations, PostgreSQL, channels, auth, security,
   testing, deployment, exactly what compiles to the browser, a troubleshooting table, form
-  schemas, rate limits and sessions, OpenAPI and the MCP server.
-- **[Patterns](examples/patterns/)** — sixteen complete, runnable apps: CRUD, auth, search
+  schemas, rate limits and sessions, OpenAPI, and MCP servers and agent CLIs.
+- **[Patterns](examples/patterns/)** — seventeen complete, runnable apps: CRUD, auth, search
   as you type, pagination, optimistic UI, live chat, a live dashboard, modals with server
   validation, master-detail, uploads, background work, testing, deployment, shared
-  validation, agent tools, sessions and rate limits.
+  validation, agent tools, sessions and rate limits, and an MCP server with an agent CLI.
 - **[Benchmarks](benchmarks/)** — against Django and FastAPI, with the harness and the
   caveats.
 - The docs site is itself a Jongo app: `jongo dev docs/docs_site.py --port 8790`.
@@ -457,7 +457,20 @@ app.mcp(tools=[add_todo, list_todos])   # or serve it from the running app, at P
 ```
 
 The HTTP endpoint exists only if you mount it, answers this machine only under `jongo dev`,
-and needs `Authorization: Bearer $JONGO_MCP_TOKEN` in production.
+and needs a bearer token in production.
+
+**Your app, for your users' agents.** Mark a function with `@app.tool` (and data with
+`@app.resource`, templates with `@app.prompt`) and the app becomes an MCP server and a
+command-line tool from that one definition: `jongo mcp serve` over stdio, `app.mcp(tokens=...)`
+over HTTP (2026-07-28 and the older handshake revisions, scoped bearer tokens, progress and
+cancellation), and `jongo cli` or `cli = app.cli(name="notes")` as a console script that
+prints one line of JSON on a pipe, exits with a documented status (0 success … 5 confirmation
+required … 8 the app didn't load), refuses a destructive command without `--yes` and checks a
+call without running it under `--dry-run`. Nothing is exposed unless it is marked, every
+surface runs the same checks (scopes, guards, rate limit, typed arguments, the declared
+output), and `jongo check` flags a tool that doesn't say whether it is destructive. See
+[guide §26](docs/guide.md#26-mcp-servers-and-agent-clis) and
+[pattern 17](examples/patterns/17_mcp_and_cli.py).
 
 `jongo new` writes an `AGENTS.md` for the project (the convention Codex, Cursor and most
 agents read) and a `CLAUDE.md` that imports it, so Claude Code knows the rules the moment it
@@ -471,7 +484,7 @@ surprises in a browser. From Python: `jongo.describe(app)`, `jongo.context(app)`
 
 | Command | |
 |---|---|
-| `jongo new NAME` | create a project |
+| `jongo new NAME [--template app\|mcp\|cli]` | create a project (a web app, an MCP server, or an agent CLI) |
 | `jongo dev [app.py] [--port]` | dev server: auto-reload, live browser reload, error overlay, debug pages |
 | `jongo run [--host --port --migrate]` | production server (threaded) |
 | `jongo migrate [--plan] [--allow-destructive]` | sync the schema |
@@ -486,6 +499,8 @@ surprises in a browser. From Python: `jongo.describe(app)`, `jongo.context(app)`
 | `jongo status [--url URL] [--json]` | what a running server is doing: requests, errors, routes, channels |
 | `jongo openapi [-o FILE]` | the OpenAPI 3.1 document, generated from the type hints |
 | `jongo mcp [--list] [--read-only] [--user NAME]` | serve the app to a coding agent over MCP (stdio) |
+| `jongo mcp serve\|list\|call\|read\|prompt\|config\|install` | the app's own MCP server, and testing or registering it |
+| `jongo cli [--app app.py] COMMAND` | the app's agent CLI: every `@app.tool` as a command |
 | `jongo sessions [--user NAME] [--revoke ID] [--revoke-user NAME]` | list or revoke sign-ins |
 
 With `--json`, a command prints JSON even when it fails: `{"ok": false, "error": {"code", "message", "hint", "file", "line"}}`, exit 1.
@@ -552,10 +567,10 @@ cargo clippy --manifest-path speedups/Cargo.toml --workspace --all-targets -- -D
 
 ## Status
 
-Version 0.8 (see `CHANGELOG.md`). Known limits:
+Version 0.9 (see `CHANGELOG.md`). Known limits:
 - Rate limits and the login throttle count in each process's memory: exact with one worker, per worker with several, cleared by a restart.
 - Form schemas validate flat fields (no nested objects or lists).
-- The MCP server offers tools and resources over stdio and plain JSON-over-HTTP; it doesn't push (no server-sent stream, no prompts, no sampling).
+- The MCP server offers tools, resources and prompts with progress and cancellation; no OAuth (static bearer tokens with scopes, or your own `auth=`), no resource subscriptions or `listChanged`, no sampling, elicitation or tasks. Cancelling over HTTP with a separate message reaches only the process that runs the call.
 - No WebSockets: real-time channels run over server-sent events, and the hub is per process.
 - No classes in browser code.
 - Components re-render their subtree without memoisation.

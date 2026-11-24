@@ -7,7 +7,7 @@ it holds state like any single-page app. From the browser you call a server func
 plain `await`.
 
 This guide is the long version. The [README](../README.md) is the short one, and
-[examples/patterns](../examples/patterns/) has sixteen runnable apps.
+[examples/patterns](../examples/patterns/) has seventeen runnable apps.
 
 - [1. Install and first app](#1-install-and-first-app)
 - [2. The mental model](#2-the-mental-model)
@@ -34,7 +34,7 @@ This guide is the long version. The [README](../README.md) is the short one, and
 - [23. Form schemas: one set of rules for the browser and the server](#23-form-schemas-one-set-of-rules-for-the-browser-and-the-server)
 - [24. Rate limits and revocable sessions](#24-rate-limits-and-revocable-sessions)
 - [25. OpenAPI and JSON Schema](#25-openapi-and-json-schema)
-- [26. MCP: the app as tools for a coding agent](#26-mcp-the-app-as-tools-for-a-coding-agent)
+- [26. MCP servers and agent CLIs](#26-mcp-servers-and-agent-clis)
 - [27. Optional speed-ups](#27-optional-speed-ups)
 
 ---
@@ -731,26 +731,31 @@ See [12_testing.py](../examples/patterns/12_testing.py) for the whole set in one
 
 | Command | |
 |---|---|
-| `jongo new NAME` | create a project: `app.py`, `AGENTS.md`, and `tests/` with a fresh-database fixture |
+| `jongo new NAME [--template app\|mcp\|cli]` | create a project: `app.py`, `AGENTS.md`, and `tests/` with a fresh-database fixture. `--template mcp` starts an MCP server and `--template cli` an agent CLI with a console script — see [§26](#26-mcp-servers-and-agent-clis) |
 | `jongo dev [app.py] [--port]` | dev server: auto-reload, live browser reload, error overlay |
 | `jongo run [--host --port --migrate]` | production server (threaded) |
 | `jongo migrate [--plan] [--allow-destructive]` | sync the schema |
-| `jongo createadmin` | create an admin user |
+| `jongo createadmin [--username U --password P]` | create an admin user; off a terminal it refuses to prompt (`J517`) |
 | `jongo routes [--json]` | list routes |
 | `jongo shell` | a Python shell with your models loaded |
 | `jongo build` | compile components and write the bundle |
 | `jongo check [--json]` | compile, resolve server-function hints, plan migrations; problems as data, exit 1 (use this in CI) |
-| `jongo context [--json] [-o FILE]` | describe the app for an AI coding tool — see [§20](#20-working-with-ai-coding-agents) |
+| `jongo context [--json] [-o FILE] [--update AGENTS.md]` | describe the app for an AI coding tool; `--update` rewrites only the agent-surfaces block of `AGENTS.md` — see [§20](#20-working-with-ai-coding-agents) |
 | `jongo doctor [--json] [--production] [--port N]` | one health report on the app, the database and the settings; exit 1 on a failure — see [§21](#21-diagnostics-doctor-explain-status) |
 | `jongo explain CODE` / `--list [--json]` | what an error code means and how to fix it — see [§22](#22-error-codes) |
 | `jongo status [--url URL] [--json]` | what a running server is doing: recent requests, errors, routes, channels, N+1 queries |
 | `jongo openapi [-o FILE] [--api-version V] [--server URL]` | the OpenAPI 3.1 document, generated from the type hints — see [§25](#25-openapi-and-json-schema) |
-| `jongo mcp [--list] [--read-only] [--user NAME]` | serve the app to a coding agent over MCP on stdin/stdout — see [§26](#26-mcp-the-app-as-tools-for-a-coding-agent) |
+| `jongo mcp [--list] [--read-only] [--user NAME]` | the developer's MCP server, for a coding agent, on stdin/stdout (also `jongo mcp dev`) — see [§26](#the-developer-server-jongo-mcp) |
+| `jongo mcp serve [app.py] [--user NAME] [--scopes a,b] [--dev-tools]` | the app's own MCP server over stdio: the `@app.tool`, `@app.resource` and `@app.prompt` definitions — see [§26](#serving-it-over-mcp) |
+| `jongo mcp list\|call\|read\|prompt ... [--url URL --token-env VAR]` | list the app's tools, resources and prompts, or call, read and get one, locally or on a deployed app |
+| `jongo mcp config\|install --client claude-code,claude-desktop,cursor,codex` | print a client's configuration, or (`install --write`) merge it into the project's file |
+| `jongo cli [--app app.py] COMMAND [flags]` | the app's agent CLI: every `@app.tool` as a command, JSON on a pipe, documented exit statuses — see [§26](#the-agent-cli) |
 | `jongo sessions [--user NAME] [--revoke ID] [--revoke-user NAME] [--json]` | list the active sign-ins, or revoke them — see [§24](#24-rate-limits-and-revocable-sessions) |
 
 A command given `--json` answers in JSON even when it fails: `{"ok": false, "error": {"code",
 "message", "hint", "file", "line"}}` on stdout, exit status 1 (`code` is `null` for a plain
-usage mistake). `--port` must be a number from 0 to 65535. A failure is a message with its code,
+usage mistake). `jongo cli` and `jongo mcp call` follow the agent-CLI contract instead: JSON
+whenever stdout isn't a terminal, and the exit statuses of [§26](#the-agent-cli). `--port` must be a number from 0 to 65535. A failure is a message with its code,
 never a Python traceback, except that an app that fails to import prints its own traceback
 first (`JONGO_TRACEBACK=0` turns that off).
 
@@ -926,9 +931,19 @@ Markdown; both are what the commands print.
 
 **The app is a set of tools.** `jongo mcp` serves all of the above to an agent as MCP tools,
 together with one tool per `@server` function, so the agent can call the app it is working on
-instead of guessing at it ([§26](#26-mcp-the-app-as-tools-for-a-coding-agent)). The same type
+instead of guessing at it ([§26](#the-developer-server-jongo-mcp)). The same type
 hints produce an OpenAPI document for everything else that speaks HTTP
 ([§25](#25-openapi-and-json-schema)).
+
+**The app, for its users' agents.** The commands above serve the developer. An app can also
+serve its own users' agents: mark functions with `@app.tool` and the app is an MCP server
+(`jongo mcp serve`, `app.mcp(tokens=...)`) and a CLI (`jongo cli`, `app.cli()`) from that one
+definition, with scopes, annotations that say what is destructive, typed and checked
+arguments and results, and the exit statuses of a shared contract
+([§26](#26-mcp-servers-and-agent-clis)). `jongo new NAME --template mcp` and
+`--template cli` start such a project, with tests that drive it the way an agent would, and
+`jongo context --update AGENTS.md` (or the CLI's `agents-md --write`) keeps the project's
+`AGENTS.md` telling agents how to use it.
 
 ---
 
@@ -1417,41 +1432,571 @@ you declared for results. Annotate what a function really returns.
 
 ---
 
-## 26. MCP: the app as tools for a coding agent
+## 26. MCP servers and agent CLIs
 
-The [Model Context Protocol](https://modelcontextprotocol.io) is how agents such as Claude
-Code discover tools and call them. A Jongo app already has what a tool list needs: named
-functions with docstrings and type hints, and reports that answer in JSON.
+An AI agent uses an application through one of two doors: the [Model Context
+Protocol](https://modelcontextprotocol.io) (MCP), which is how Claude Code, Claude Desktop,
+Cursor and Codex discover tools and call them, or the shell, where it runs a command and reads
+what it prints. A Jongo app opens both from one definition: mark a function with `@app.tool`
+and it is an MCP tool (over stdio and over HTTP) and a command of a generated CLI; put
+`@server` under it too and the browser can call it as well. `@app.resource` and `@app.prompt`
+complete the MCP side.
 
-**In the project, over stdio.** Nothing to add to the app:
+This is the app's own surface, for its users' agents. The developer's coding agent has its own
+server, `jongo mcp`, described at the end of this section.
+
+### The notes app
+
+```python
+from typing import Literal, TypedDict
+from jongo import Jongo, db, forms, server
+
+app = Jongo(__name__, title="Notes")
+
+class Note(db.Model):
+    title = db.Text(max_length=120)
+    body = db.Text(default="", blank=True)
+    archived = db.Bool(default=False)
+
+class NoteOut(TypedDict):
+    id: int
+    title: str
+    body: str
+    archived: bool
+
+NoteIn = forms.Schema("NoteIn", title=forms.Text(min_length=1, max_length=120),
+                      body=forms.Text(required=False, max_length=10_000))
+
+@app.tool(read_only=True, scopes=["notes:read"])
+@server                                    # also callable from the browser
+def list_notes(status: Literal["active", "archived", "all"] = "active", limit: int = 50) -> list[NoteOut]:
+    """List notes, newest first."""
+    found = Note.all() if status == "all" else Note.filter(archived=(status == "archived"))
+    return [n.to_dict() for n in found][:limit]
+
+@app.tool(destructive=False, scopes=["notes:write"], examples=[{"data": {"title": "Buy milk"}}])
+@server(login_required=True, rate_limit="30/minute")   # guards are said once, on @server
+def add_note(request, data: NoteIn) -> NoteOut:
+    """Create a note and return it."""
+    return Note.create(**data).to_dict()
+
+@app.tool(destructive=True, idempotent=True, scopes=["notes:delete"], admin_required=True,
+          confirm="Delete note {note}? This can't be undone.")
+def delete_note(note: Note) -> bool:       # no @server: agents and the CLI only, never the browser
+    """Delete a note permanently."""
+    note.delete()
+    return True
+
+@app.tool(read_only=True, scopes=["notes:read"])
+def export_notes(ctx, fmt: Literal["json", "markdown"] = "json") -> dict:
+    """Export every note. Reports progress and stops when cancelled."""
+    notes, out = list(Note.all()), []
+    for i, note in enumerate(notes):
+        ctx.check_cancelled()
+        out.append(note.to_dict())
+        ctx.progress(i + 1, len(notes), f"exported {note.title}")
+    return {"format": fmt, "notes": out}
+
+@app.resource("notes://recent", mime_type="application/json", scopes=["notes:read"])
+def recent_notes() -> list:
+    """The ten newest notes."""
+    return [n.to_dict() for n in Note.all()][:10]
+
+@app.resource("notes://note/{note_id}", mime_type="application/json", scopes=["notes:read"])
+def note_resource(note_id: int) -> dict:
+    """One note by id."""
+    return Note.get(id=note_id).to_dict()
+
+@app.prompt
+def summarise_notes(topic: str, tone: str = "neutral") -> str:
+    """Summarise the notes about a topic."""
+    return f"Read notes://recent, then summarise what they say about {topic} in a {tone} tone."
+
+mcp = app.mcp(tokens={"NOTES_AGENT_TOKEN": {"scopes": ["notes:read", "notes:write"], "user": "agent"}},
+              rate_limit="120/minute")
+cli = app.cli(name="notes")               # pyproject.toml: [project.scripts] notes = "app:cli"
+```
+
+[17_mcp_and_cli.py](../examples/patterns/17_mcp_and_cli.py) is this app, runnable, with a page
+that lists the tools.
+
+### Three surfaces, one pipeline
+
+| Surface | How it is reached | Who is calling |
+|---|---|---|
+| Browser | `await list_notes()` in a component; only `@server` functions | the signed-in user |
+| MCP | `jongo mcp serve app.py` (stdio) or `app.mcp(...)` (HTTP, `POST /_jongo/mcp`) | the token's principal, or this machine under `jongo dev` |
+| CLI | `jongo cli --app app.py list-notes`, or the console script `app.cli()` returns | the operator (`--user NAME`), or a token with `--url` |
+
+**Default deny.** Nothing is a tool unless it is marked with `@app.tool`. A plain function
+marked that way has no `/_jongo/rpc/` route, no browser stub and no OpenAPI entry.
+
+Every call, on every surface, goes through `jongo.tools.run_tool`, in this order, and any step
+can refuse:
+
+1. the tool is offered on this surface (`surfaces=`);
+2. the caller holds every scope in `scopes=` (`J424`);
+3. `login_required` / `admin_required` (`J208` / `J209`);
+4. the rate limit, on the counter the browser call uses, so one caller has one budget across
+   surfaces (a dry run only checks it);
+5. the arguments: an unknown name is `J404`, each value is coerced to its type hint (`J403`), a
+   `forms.Schema` argument is cleaned (`J304` with per-field `errors`), a model argument loads
+   the row (`J411`);
+6. under a dry run, stop here;
+7. the call, with `ctx` if the function takes it (an `async def` is awaited);
+8. the result is made JSON (`J430` if it can't be) and checked against the tool's output
+   schema (`J425`).
+
+A refusal at steps 1 to 3 isn't charged to the rate limit.
+
+### `@app.tool`
+
+```python
+app.tool(fn=None, *, name=None, title=None, description=None,
+         read_only=False, destructive=None, idempotent=False, open_world=False,
+         scopes=(), login_required=False, admin_required=False, rate_limit=None,
+         surfaces=("mcp", "cli"), confirm=None, examples=(), output=True)
+```
+
+| Option | |
+|---|---|
+| `name` | default the function's name; lowercase letters, digits and `_`, at most 64 characters, not starting with `jongo_`, unique in the app (`J423`) |
+| `title`, `description` | default description: the docstring. Both must be `str` written in the source (`J423` otherwise); control characters are removed |
+| `read_only`, `destructive`, `idempotent`, `open_world` | the four MCP annotations, always sent explicitly. `read_only=True` means not destructive; `read_only=True, destructive=True` is `J423` |
+| `scopes` | what an MCP token must hold, all of them, to see and call the tool |
+| `login_required`, `admin_required`, `rate_limit` | for a plain function. On a `@server` function say them once, on `@server`: both is `J423` |
+| `surfaces` | `"mcp"` and/or `"cli"` |
+| `confirm` | the CLI's question before a destructive call; `{param}` is filled in from the arguments |
+| `examples` | argument dicts: shown in `--help`, `schema` and the manifest, and checked by `jongo check` (`J423` if one wouldn't validate) |
+| `output` | `True` derives `outputSchema` from the return annotation, `False` leaves it out, a dict is used as given |
+
+`@app.tool` goes on top: `@server` above `@app.tool` is `J423` with that hint. On a `@server`
+function it returns the same server function (`fn.tool` is the tool), so components, the
+bundle and `app.mcp(tools=[fn])` keep working.
+
+**Unstated means destructive.** A tool that isn't `read_only=True` and doesn't say
+`destructive=` is treated as destructive everywhere, which is MCP's own default: clients ask
+before calling it, and the CLI refuses it without `--yes`. `jongo check` reports it (`J426`), so
+say `destructive=False` for a tool that only adds or changes data reversibly.
+
+**Output.** A specific return annotation (a `TypedDict`, dataclass, `db.Model`,
+`forms.Schema`, scalar, `Literal`, `Enum`, or a `list`/`dict`/union of those) becomes the
+tool's `outputSchema`, and every result is checked against it before it is sent; a mismatch
+is `J425` (in dev the message names the path, such as `$[1].title`; in production it says
+`Server error` and the detail goes to the log). A bare `dict`, `list`, `Any` or no annotation
+gives no `outputSchema`, and `jongo check` warns. MCP's structured content is an object, so a
+value that isn't one (a list, a bool) is sent as `{"result": value}` with the schema wrapped
+the same way; the CLI and `McpClient.call` unwrap it.
+
+**The context.** A parameter named `ctx` (or annotated `jongo.tools.ToolContext`) receives
+the call's context and is left out of the input schema. A parameter named `ctx` is special
+only on a function passed through `@app.tool`, so an existing `@server` function with a `ctx`
+argument is unaffected.
+
+| `ctx.` | |
+|---|---|
+| `progress(done, total=None, message=None)` | a progress notification to an MCP client that asked for it; values that don't increase are dropped, and at most ten a second are sent (the last before the result always is). On a terminal the CLI prints it to stderr |
+| `log(level, message, **data)` | always written to Jongo's log (redacted); also sent to an MCP client that asked for that level |
+| `cancelled`, `check_cancelled()` | whether the caller cancelled; `check_cancelled()` raises `Cancelled` (`J431`). Python can't stop a thread, so a long tool checks as it goes |
+| `dry_run`, `principal`, `surface`, `request` | `surface` is `"mcp"`, `"cli"` or `"rpc"` (the browser) |
+
+### Resources and prompts
+
+`@app.resource(uri, *, name=None, title=None, description=None, mime_type=None, scopes=(),
+login_required=False, admin_required=False, list=None)` declares app data an agent can read.
+A URI without braces is a fixed resource, listed by `resources/list`. `{name}` variables make
+a template, listed by `resources/templates/list`: each variable matches one path segment, is
+percent-decoded once and coerced to the parameter's type hint, so `notes://note/abc` against
+`note_id: int` is refused (`J403`). Every variable must be a parameter and every parameter a
+variable. Only simple `{name}` expansion is supported, the schemes `jongo`, `file`, `http` and
+`https` are reserved, and two templates that could match the same URI are refused; all of
+these are `J428` at definition. The function returns text (`str`), bytes (sent base64) or
+JSON-able data (`application/json` by default). A row that doesn't exist (`DoesNotExist`,
+`NotFound`) reads as an unknown resource. `list=` takes a function returning the concrete
+resources of a template (dicts with `uri`, `name`, optional `title` and `description`, at most
+1,000) to include in `resources/list`.
+
+`@app.prompt(fn=None, *, name=None, title=None, description=None, scopes=())` declares a
+message template. Its parameters are `str` (MCP prompt arguments are text), optionally with a
+default; anything else is `J428`. It returns a `str` (one user message) or a list of
+`{"role": "user" | "assistant", "content": str}`. A missing required argument or an unknown
+prompt is a protocol error (`-32602`).
+
+### Serving it over MCP
+
+**Over stdio**, for an agent on the same machine:
+
+```bash
+jongo mcp serve app.py                         # the app's tools, resources and prompts
+jongo mcp serve app.py --user agent            # calls run as this user
+jongo mcp serve app.py --scopes notes:read     # as a caller holding only these scopes
+jongo mcp serve app.py --dev-tools             # plus the jongo_* tools
+```
+
+**Over HTTP**, from the running app: `app.mcp()` mounts `POST /_jongo/mcp` (MCP's Streamable
+HTTP).
+
+```python
+app.mcp(path="/_jongo/mcp", *, tools=None, act_as=None, tokens=None, auth=None, dev_tools=None,
+        rate_limit=None, page_size=100, instructions=None, name=None)
+```
+
+| Parameter | |
+|---|---|
+| `tools` | unmarked `@server` functions to offer as well, as in 0.6.0: a list of them, or `"all"`. `None` (the default) offers the marked tools only |
+| `act_as` | who a call runs as when the token names no user: a user, or `act_as(request) -> User \| None` |
+| `tokens` | `{ENV_VAR_NAME: {"scopes": [...], "user": username}}`: each key is the name of an environment variable that holds the token, never the token |
+| `auth` | `auth(request, token) -> jongo.tools.Principal \| None`, for tokens kept elsewhere (your own table, or OAuth token introspection with `urllib`); called only when no configured token matches |
+| `dev_tools` | the `jongo_*` tools and `jongo://` resources: `None` offers them to a token holding the scope `jongo:dev`, `True` to everyone, `False` to nobody |
+| `rate_limit` | a cap on the endpoint per caller and per address, on top of each tool's own (429, `Retry-After`) |
+| `page_size` | list page size, 1 to 1,000 |
+| `instructions` | the server instructions sent to clients |
+
+**Registering it with a client.** `jongo mcp config` prints the configuration and the one-line
+command for each client, and never a token's value:
+
+```bash
+jongo mcp config --client claude-code,claude-desktop,cursor,codex app.py
+jongo mcp config --client claude-code --transport http --url https://notes.example.com/_jongo/mcp \
+                 --token-env NOTES_AGENT_TOKEN
+# claude mcp add --transport http notes https://notes.example.com/_jongo/mcp \
+#     --header "Authorization: Bearer ${NOTES_AGENT_TOKEN}"
+jongo mcp install --client claude-code app.py           # shows what it would write
+jongo mcp install --client claude-code app.py --write   # merges into .mcp.json, keeps a .bak
+```
+
+Over stdio the command is `<python> -m jongo mcp serve <absolute path to app.py>`, so the
+client runs the right virtualenv. `install --write` writes project files (`.mcp.json`,
+`.cursor/mcp.json`) and merges into an existing file with other servers; it is idempotent and
+never runs another program. `--user-scope` writes Claude Desktop's
+`claude_desktop_config.json`. Codex is print-only: the table to add to its configuration and
+the `codex mcp add` command.
+
+**Trying it from the command line**, locally or against a deployed app:
+
+```bash
+jongo mcp list app.py                                    # tools, resources, templates, prompts
+jongo mcp call list_notes '{"status": "all"}' app.py
+jongo mcp call add_note --input @note.json --user ann app.py
+jongo mcp read notes://note/3 app.py
+jongo mcp prompt summarise_notes topic=milk app.py
+jongo mcp call list_notes --url https://notes.example.com/_jongo/mcp --token-env NOTES_AGENT_TOKEN
+```
+
+`jongo mcp call` exits with the statuses of [the agent CLI](#the-agent-cli).
+
+### Who may connect, and as whom
+
+There is no HTTP endpoint until `app.mcp()` is called. Then, on every request, in order:
+
+1. A bearer token that matches `JONGO_MCP_TOKEN` (every scope), a `tokens=` entry (its
+   scopes) or `auth=` is that principal, wherever the request comes from. Every configured
+   token is compared, every time, in constant time; a token shorter than 16 characters is never
+   accepted, and `jongo doctor` says so (`J514`).
+2. A browser `Origin` from another site (or `null`) is refused: **403** (`J420`).
+3. A token, or any `Authorization` header, that matches nothing is refused: **401**.
+4. With no token, under `jongo dev`, a request from this machine (the peer is loopback and the
+   `Host` is `localhost` or `127.0.0.1`) is the local principal, with every scope.
+5. Anything else is **401** with `WWW-Authenticate: Bearer realm="jongo-mcp"` (`J420`).
+
+Together, 2 and 4 stop a web page you visit from reaching a local server, directly or by DNS
+rebinding. A token is never read from the query string, and a browser session cookie carries
+no authority here: the endpoint is exempt from the CSRF check.
+
+A call runs as the token's `user`, else `act_as`, else anonymously (so `login_required` tools
+answer `J208`). Lists are filtered by the caller's scopes, and a call to a tool outside them
+gets the same answer as a call to a tool that doesn't exist, so a token can't probe for what it
+may not use. The `jongo_*` tools need the scope `jongo:dev`. A token with no user is
+rate-limited as `token:<name>` and by address.
+
+In production, a tool error from your own code says `Server error` and its code, as a browser
+would be told; the traceback goes to the log and to `jongo status`.
+
+### The protocol
+
+The server speaks MCP **2026-07-28**, which is stateless: no `initialize` handshake and no
+session; every request carries its protocol version (and the client's capabilities) in
+`params._meta`, and `server/discover` tells a client which versions the server speaks. It also
+answers clients that still open with `initialize`, in **2025-11-25**, **2025-06-18**,
+**2025-03-26** and **2024-11-05**. Each message is answered in its own era: one whose `_meta`
+carries the version (or, over HTTP, whose `MCP-Protocol-Version` header names 2026-07-28) is a
+2026-07-28 request; anything else is answered as before.
+
+In a 2026-07-28 exchange:
+
+- `server/discover` returns `supportedVersions: ["2026-07-28"]`, the capabilities and the
+  instructions; every result carries `resultType: "complete"` and the server's name and
+  version in `_meta`.
+- Lists and `resources/read` carry `ttlMs` and `cacheScope: "private"` (lists depend on the
+  token). `ttlMs` is 0 in dev, where a reload changes the lists, and for `resources/read`; 5
+  minutes for lists in production.
+- Over HTTP, the `MCP-Protocol-Version`, `Mcp-Method` and `Mcp-Name` headers (the last one in
+  its `=?base64?...?=` form when needed) must agree with the body: otherwise HTTP 400 and
+  `-32020` (`J432`). A version the server doesn't serve is HTTP 400 and `-32022` with the
+  supported list. `initialize`, `ping` and `subscriptions/listen` are `-32601` (HTTP 404). An
+  unknown resource is `-32602` (in the older revisions it stays `-32002`).
+
+Lists come in a fixed order (`jongo_*` tools first, then the app's by name) and are paged with
+`nextCursor`; a cursor that doesn't decode, or that was issued for a list that has since
+changed, is refused (`J422`): list again from the start.
+
+**Progress, log messages and cancellation.** Progress is sent only when the request carried
+`_meta.progressToken`. Log messages are sent when a 2026-07-28 request names a level in
+`_meta["io.modelcontextprotocol/logLevel"]`, or, in the older revisions over stdio, after
+`logging/setLevel`; there is no `logging` capability over HTTP in the older revisions, which
+have no session to remember a level. Cancellation is cooperative: the tool stops where it reads
+`ctx.cancelled` or calls `ctx.check_cancelled()`, and no response is sent for a cancelled
+request.
+
+- **stdio** reads and writes UTF-8 bytes, one JSON message per line, `\n` on every platform;
+  whatever the app prints goes to stderr. Tool calls, resource reads and prompt gets run on a
+  pool of four worker threads while the reader keeps reading, so a `notifications/cancelled`
+  reaches a running tool, and replies may arrive in a different order from the requests.
+- **HTTP** answers `application/json`, except for a `tools/call` that asked for progress (or,
+  in 2026-07-28, log messages) and whose `Accept` lists `text/event-stream`: the tool then runs
+  on a worker thread and the reply is an event stream of the notifications followed by the
+  response, with a `: ping` comment every 5 seconds. Closing the stream cancels the call. At
+  most 32 calls stream at once per process; beyond that a call gets a plain JSON reply,
+  without progress. A client of the older revisions that cancels by sending
+  `notifications/cancelled` in a separate request is matched in a table kept by the process
+  that runs the call: behind several server processes that request can reach another one, and
+  then only closing the stream cancels. A notification gets 202 with no body; GET and DELETE
+  get 405; batches are refused; no session id is ever issued.
+
+### The agent CLI
+
+```bash
+jongo cli --app app.py list-notes --status all    # any app, nothing to install
+notes list-notes --status all                     # cli = app.cli(name="notes") + [project.scripts]
+```
+
+`app.cli(name=None, *, tools=None, version=None)` returns the console-script entry point;
+`tools=` narrows which marked tools become commands. Every tool with the `cli` surface is a
+command, its name with `_` shown as `-` (both spellings work). These conventions are a
+contract shared with WebCortex's agent CLIs, so an agent can drive either the same way.
+
+**Output.** stdout carries the result and nothing else: one line of JSON, UTF-8, when stdout
+isn't a terminal or with `--json`; text on a terminal or with `--text`. Anything the app
+prints goes to stderr. No colour off a terminal or when `NO_COLOR` is set; a closed pipe exits
+quietly.
+
+```json
+{"ok": true, "tool": "add_note", "result": {"id": 4, "title": "Buy milk", "body": "", "archived": false}}
+{"ok": false, "error": {"code": "J429", "message": "delete-note is destructive: pass --yes to run it",
+                        "hint": "run it with --dry-run first to see what it would do", "explain": "jongo explain J429"}}
+```
+
+An error carries `code`, `message` and, where they apply, `hint`, `type`, `status`, `errors`
+(per field), `retry_after` and `explain`. `--raw` prints the result value alone (a string as
+plain text); a failure still prints the envelope. In text mode an error goes to stderr as
+`error: [J403] ...` with its hint.
+
+**Exit status.** These numbers never change once released:
+
+| Status | Meaning |
+|---|---|
+| 0 | success |
+| 1 | the tool ran and failed (an exception in the app, a tool error, a 5xx) |
+| 2 | usage or invalid arguments (unknown command or flag, bad JSON input, field or validation errors, 400, 422) |
+| 3 | not found (404, a missing record or resource) |
+| 4 | not authenticated or not permitted (401, 403, a scope the caller lacks) |
+| 5 | confirmation required (a destructive command without --yes, off a terminal) |
+| 6 | rate limited (429; retry_after in the error) |
+| 7 | unavailable (an unreachable --url, a timeout, the database down or behind) |
+| 8 | the app could not be loaded (import or boot errors) |
+| 9 | human approval required (reserved: Jongo has no approval gates yet) |
+| 10 | halted, or actuator not available here (reserved: WebCortex only) |
+| 130 | interrupted (Ctrl-C) |
+
+**Arguments.** Flags are generated from the tool's input schema:
+
+| Argument type | Flag |
+|---|---|
+| `str` | `--title TEXT` |
+| `int`, `float` | `--limit 5`, checked before anything runs |
+| `bool` | `--pinned` / `--no-pinned` |
+| `Literal`, `Enum` | one of the choices |
+| `list[...]` of scalars | the flag repeated (`--tag a --tag b`) or one JSON array |
+| an object, a dict, a `forms.Schema`, a dataclass | JSON text, `@file.json`, or `-` for stdin |
+| a model | the row's id |
+| `Optional[...]` | also `null` |
+
+`--input '{...}'`, `--input @args.json` or `--input -` gives the whole argument object, and
+flags override its keys. **stdin is read only for an explicit `-`**: a CLI that reads stdin on
+its own hangs under an agent harness that leaves the pipe open. An argument whose name is also
+one of the CLI's own flags (`json`, `text`, `raw`, `yes`, `dry_run`, `help`, `write`,
+`version`, `progress`, `user`, `url`, `token_env`, `input`, `app`, `output`) gets the flag
+`--arg-NAME` instead; `--help`, `schema` and the manifest show it.
+
+**Destructive commands.** With `--yes` (`-y`) they run. Without it, when stdin and stdout are
+both a terminal, the CLI asks the `confirm=` question, default No; otherwise it refuses with
+`J429` and exit status 5. The arguments are checked first, so a call that would fail anyway
+reports that failure rather than asking for `--yes`. There is no environment variable that
+implies `--yes`. No prompt of any kind is shown unless stdin and stdout are both a terminal.
+
+**`--dry-run`** works on every command: it validates the arguments and checks the scopes,
+guards and rate limit, and never calls the tool (a tool that takes `ctx` can read
+`ctx.dry_run`). It implies `--yes` for the confirmation check only.
+
+```json
+{"ok": true, "dry_run": true, "command": "delete-note", "arguments": {"note": 4}, "destructive": true, "would_run": true}
+{"ok": true, "dry_run": true, "command": "delete-note", "arguments": {"note": 99}, "destructive": true, "would_run": false,
+ "refusal": {"code": "J411", "message": "Note #99 doesn't exist", "hint": "..."}}
+```
+
+The exit status is 0 when the call would run, otherwise the status the real call would give
+(3 for the second line).
+
+**Identity.** `--user NAME` (or `JONGO_CLI_USER`) runs the command as that user; the default
+is anonymous, so a `login_required` command fails with `J208`, exit status 4. The local CLI is
+the operator on their own machine and holds every scope. It is one process per command, so a
+tool's rate limit can't count across runs; `--url` mode is limited by the server.
+
+**Remote.** `--url https://notes.example.com/_jongo/mcp --token-env NOTES_AGENT_TOKEN` runs the
+same command on a deployed app, over MCP, as that token: the commands and their schemas come
+from the server's `tools/list`, and the output and exit statuses are the same as in-process (a
+test runs one script both ways). `--dry-run` is checked by a Jongo server; against another MCP
+server only the arguments are checked, against the input schema.
+
+**Built-in commands.** A tool with one of these names stays reachable as `call NAME`, and
+`jongo check` says so.
+
+| Command | |
+|---|---|
+| `list` | the commands: name, summary, read-only, destructive, needs `--yes`, scopes |
+| `describe [COMMAND]` | one command's description, schemas, annotations, flags and examples; bare, the manifest |
+| `schema COMMAND` | the same as `describe COMMAND` |
+| `manifest [-o FILE]` | everything as JSON (below) |
+| `call TOOL ['{json}']` | call a tool by its own name, with its arguments as one JSON object |
+| `agents-md [--write [FILE]]` | the AGENTS.md block for this app's MCP server and CLI |
+| `help [COMMAND]`, `--help` | text help: description, each argument with its type, default and whether it is required, the effect in words, the examples as command lines, the exit statuses |
+| `version` | the program's name and version and Jongo's |
+
+Run with no command, the CLI prints the command list.
+
+The manifest is `{"manifest": 1, "name", "version", "framework": {"name", "version"},
+"commands": [{name, tool, title, summary, description, input_schema, output_schema,
+annotations, destructive, needs_yes, scopes, flags, examples}], "builtins", "exit_codes",
+"conventions", "mcp": {"stdio": [argv], "http": path or URL}}`. Agents ignore keys they don't
+know. It contains no secret.
+
+`agents-md` prints a block between `<!-- jongo:agent-surfaces:start -->` and
+`<!-- jongo:agent-surfaces:end -->`: how to run the MCP server and the CLI, one example per
+command, the envelope and the exit statuses, and which commands need `--yes`. `--write`
+replaces only that block in `AGENTS.md` (appending it if it isn't there) and leaves the rest of
+the file alone; running it twice changes nothing. `jongo context --update AGENTS.md` writes the
+same block.
+
+The CLI doesn't migrate the database: run `jongo migrate` first (a missing table is `J302`,
+exit status 7). `jongo createadmin` refuses with `J517` when it would have to ask for the
+username or password and stdin isn't a terminal.
+
+### Testing
+
+```python
+from jongo.testing import McpClient, run_cli
+
+def test_agents_can_add_a_note(app):
+    mcp = McpClient(app, user=ann, scopes=["notes:read", "notes:write"])     # in-process
+    assert "add_note" in mcp.tool_names() and "delete_note" not in mcp.tool_names()
+    note = mcp.call("add_note", data={"title": "Pick up the parcel"})          # the unwrapped value
+    with pytest.raises(McpClient.ToolError) as failed:
+        mcp.call("add_note", data={"title": ""})
+    assert failed.value.code == "J304" and "title" in failed.value.errors
+    assert mcp.read(f"notes://note/{note['id']}")["title"] == "Pick up the parcel"
+
+def test_the_cli(app):
+    result = run_cli(app, ["delete-note", "--note", "1"])                    # stdout is a pipe
+    assert result.exit_code == 5 and result.json["error"]["code"] == "J429"
+```
+
+`McpClient(app, *, transport="memory" | "http", era="modern" | "legacy", user=None,
+scopes=("*",), token=None)`: `"memory"` calls the server in-process as a caller holding
+`scopes`; `"http"` posts to the endpoint `app.mcp()` mounted, through `TestClient`, so the real
+headers, authentication and event streams run (pass `token=` outside dev mode). `era="legacy"`
+opens with `initialize`. `.call(name, **arguments)` returns the value or raises
+`McpClient.ToolError`; `.call(..., progress=True)` asks for progress, which lands in
+`.notifications`; `.list_tools()`, `.list_resources()`, `.list_templates()`,
+`.list_prompts()`, `.read(uri)` and `.get_prompt(name, **arguments)` do what they say, and a
+protocol error raises `McpError`. `jongo.mcp_client.McpClient.http(url, token=...)` and
+`.stdio([...])` are the same client against a real server.
+
+`run_cli(app, argv, *, input=None, tty=False, env=None)` runs the CLI in-process and returns
+`exit_code`, `stdout`, `stderr` and `json` (stdout parsed). `input` is what stdin holds;
+`tty=True` makes stdin and stdout terminals.
+
+### Security notes
+
+- **Descriptions are source code, not data.** Tool, resource and prompt lists, `--help` and
+  the manifest contain only the strings in the decorators, docstrings, schema text from type
+  hints and `forms` rules, and fixed framework sentences. A `description=` or `title=` that
+  isn't a `str` at decoration is `J423`, control characters are removed, and `jongo check`
+  warns above 2,000 characters. Never build a description from database rows: an agent reads
+  it as instructions. Tool **results** carry data, which is their job; an agent should treat
+  them as data. The `list=` entries of a resource template are data too, published in
+  `resources/list` because you chose to: keep their names to ids.
+- **Default deny**: only marked functions are offered, and `tools="all"` on a production mount
+  is a `jongo doctor` warning.
+- **Least privilege**: scopes per tool, resource and prompt; lists filtered by scope; calls
+  outside them indistinguishable from unknown names.
+- **Destructive tools**: the annotations are always sent in full, and MCP clients use them to
+  ask their user; the CLI needs `--yes`. `jongo doctor --production` warns when destructive
+  tools without scopes run as an admin through `act_as`.
+- **No secrets in errors or logs**: production tool errors say `Server error` and the code;
+  tracebacks and log messages are redacted; the `Authorization` header is never logged, kept
+  in `jongo status` or echoed; `tokens=`, `jongo mcp config`, `describe`, the manifest and
+  AGENTS.md name the variable, never its value.
+- **Input**: every argument is coerced before the function runs, unknown arguments are refused,
+  and a resource variable is one typed path segment.
+
+See also [SECURITY.md](../SECURITY.md).
+
+**`jongo check`** reports, for agent surfaces: a tool that doesn't say whether it is
+destructive (`J426`); a tool, resource or prompt with no description (`J427`); a return
+annotation that can't be sent as JSON, such as a `Response` or a generator (`J430`); an
+argument hint that can't be checked (`J405`); an `examples=` entry that wouldn't validate
+(`J423`). These are problems: `ok` is false and the exit status 1. It also warns (the report's
+`warnings`, which don't change `ok`): no specific return annotation, so no `outputSchema`; a
+name that starts with delete, remove, drop, destroy, purge, wipe, reset or revoke on a tool
+declared `read_only` or `destructive=False`; a description over 2,000 characters; more than
+five arguments without descriptions; a tool named like a CLI built-in; arguments renamed
+`--arg-NAME`; scopes that no `tokens=` entry holds. `jongo doctor` checks each token variable
+is set and 16 characters or more (`J514`).
+
+### Not supported yet
+
+- OAuth: Jongo is not an OAuth resource server (no RFC 9728 protected-resource metadata, no
+  audience validation). Static bearer tokens with scopes work with every client, and `auth=`
+  receives the raw token, so an app can check it with RFC 7662 introspection over `urllib` or
+  with a JWT library it depends on itself.
+- `subscriptions/listen` and `listChanged` (Jongo declares neither), elicitation, sampling,
+  roots, tasks and multi-round-trip requests (so there is no confirmation step over MCP;
+  clients ask, using the annotations), `completion/complete`.
+- Image, audio and resource-link content in tool results (text and structured content only).
+- `x-mcp-header` parameter mirroring.
+- Flattening a single `forms.Schema` argument into top-level CLI flags.
+- Plain tools in the OpenAPI document.
+
+### The developer server: `jongo mcp`
+
+`jongo mcp` (also `jongo mcp dev`) is a different server: for the coding agent working on the
+app, on your own machine, as you. It offers the `jongo_*` tools below, every `@server`
+function the app defines (it always has, since 0.6.0), and the marked tools, resources and
+prompts.
 
 ```bash
 jongo mcp                              # speaks MCP on stdin/stdout
 claude mcp add myapp -- jongo mcp      # register it with Claude Code
 jongo mcp --list                       # print the tools as JSON and exit
-jongo mcp --read-only                  # only the jongo_* tools
+jongo mcp --read-only                  # only the jongo_* tools and read_only=True tools
 jongo mcp --user ann                   # run calls as this user
 ```
-
-**From the running server, over HTTP.** Opt in, in `app.py`:
-
-```python
-app.mcp()                                              # POST /_jongo/mcp: the jongo_* tools
-app.mcp(tools=[add_task, list_tasks, complete_task])   # ...plus these functions
-app.mcp(tools="all", act_as=lambda request: User.get(username="agent"))
-```
-
-```bash
-claude mcp add --transport http myapp http://127.0.0.1:8000/_jongo/mcp
-```
-
-**The tools.**
 
 | Tool | Returns |
 |---|---|
 | `jongo_context` | the framework's rules and this app's map, as Markdown (`jongo context`) |
 | `jongo_describe` | the map as data; `section` picks one part (`jongo context --json`) |
-| `jongo_check` | compile, resolve hints, check channel guards, plan migrations (`jongo check --json`) |
+| `jongo_check` | compile, resolve hints, check channel guards and agent tools, plan migrations (`jongo check --json`) |
 | `jongo_doctor` | the health report; `production=true` judges it as a deploy |
 | `jongo_explain` | what an error code means and how to fix it; with no code, every code |
 | `jongo_status` | recent requests, errors with tracebacks, per-route counters, N+1 queries; `mode` is `production` under `jongo mcp` because dev mode is off ([§21](#21-diagnostics-doctor-explain-status)) |
@@ -1459,13 +2004,8 @@ claude mcp add --transport http myapp http://127.0.0.1:8000/_jongo/mcp
 | `jongo_get` | GET a path in-process: `{status, content_type, body}`, to confirm a page renders |
 | *one per `@server` function* | the function's result; its input schema comes from the type hints |
 
-The context pack and the OpenAPI document are also MCP resources (`jongo://context`,
-`jongo://openapi`).
-
-A tool call goes through the door a browser call goes through: arguments are checked against
-the type hints (a model parameter takes the row's id, a `forms.Schema` parameter is
-validated), `login_required` and `admin_required` are enforced, rate limits are counted. A
-call that fails comes back as a tool error, not a traceback:
+The context pack and the OpenAPI document are also resources (`jongo://context`,
+`jongo://openapi`). A call fails the way any tool call does, as a tool error with its code:
 
 ```json
 {"isError": true,
@@ -1477,39 +2017,11 @@ call that fails comes back as a tool error, not a traceback:
 
 so the agent can read the code, call `jongo_explain`, and try again.
 
-**Which functions are exposed.** `jongo mcp` runs on your machine as you, and exposes every
-`@server` function the app defines. `app.mcp()` exposes only the functions you pass;
-`tools="all"` is there, and it is a decision: everything the browser can call, an agent
-holding the token can call.
-
-**Who a call runs as.** Anonymous by default, so `login_required` functions answer `J208`.
-`act_as` (a user, or a function of the request) or `jongo mcp --user NAME` chooses a user.
-Over HTTP a browser session cookie gives no identity: the endpoint is exempt from the CSRF
-check, so cookies carry no authority there.
-
-**Who may connect over HTTP.**
-
-- There is no endpoint until `app.mcp()` is called.
-- Under `jongo dev` it answers this machine only, addressed as `localhost` or `127.0.0.1`,
-  even if the server is bound to `0.0.0.0`.
-- In production it requires `Authorization: Bearer $JONGO_MCP_TOKEN`, 16 characters or more.
-  With the variable unset it refuses everyone (`J420`), and `jongo doctor` says so (`J514`).
-- A request with a browser `Origin` from another site is refused unless it carries the
-  token, and so (in dev) is one whose `Host` isn't this machine. Together they stop a web
-  page you visit from reaching a server on localhost, directly or by DNS rebinding.
-
-In production, tool errors from your own code say `Server error` and the code, as a browser
-would be told; the traceback goes to the log and `jongo status`.
-
-**The transport.** Stdio is one JSON message per line; whatever the app prints goes to
-stderr, so `print()` in app code can't corrupt the stream. HTTP is MCP's Streamable HTTP in
-its simplest form: one JSON-RPC message per POST, one JSON response; the server pushes
-nothing, so there are no sessions and no streams to hold open (a GET answers 405). The
-server answers protocol revisions 2024-11-05 to 2025-11-25, and offers tools and resources
-(no prompts, no sampling, no batches).
-
-[15_agent_tools.py](../examples/patterns/15_agent_tools.py) mounts the endpoint and shows the
-tool list an agent sees.
+The 0.6.0 way of serving functions over HTTP still works:
+`app.mcp(tools=[add_task, list_tasks])` adds those `@server` functions to the marked tools,
+and `tools="all"` adds every one, which is a decision: everything the browser can call, an
+agent holding the token can call. [15_agent_tools.py](../examples/patterns/15_agent_tools.py)
+is that form.
 
 ---
 
@@ -1551,9 +2063,9 @@ function.
 `jongo doctor` says which way it went:
 
 ```text
-  ✓ accelerator      Rust accelerator jongo-speedups 0.8.0 active (json, render)
+  ✓ accelerator      Rust accelerator jongo-speedups 0.9.0 active (json, render)
   ✓ accelerator      pure Python (install "jongo[fast]" for the Rust accelerator)
-  ! accelerator      jongo-speedups 0.7.9 is installed but not used: it must be the same version as jongo (0.8.0) [J516]
+  ! accelerator      jongo-speedups 0.7.9 is installed but not used: it must be the same version as jongo (0.9.0) [J516]
       hint: pip install -U "jongo[fast]"
 ```
 

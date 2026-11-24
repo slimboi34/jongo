@@ -1,5 +1,117 @@
 # Changelog
 
+## 0.9.0 (2026-11-24)
+
+**Agent surfaces: your app as an MCP server and an agent CLI, from one definition.** Mark a
+function with `@app.tool` (data with `@app.resource`, message templates with `@app.prompt`)
+and it is an MCP tool over stdio (`jongo mcp serve`) and HTTP (`app.mcp(...)`), a command of a
+generated CLI (`jongo cli`, or `cli = app.cli(name="notes")` as a console script), and, with
+`@server` under it, still a function the browser calls. Every surface runs one pipeline: the
+caller's scopes, the guards, the rate limit (one budget across surfaces), typed arguments, then
+the result checked against the declared output. Nothing is exposed unless it is marked. The
+MCP server speaks the stateless 2026-07-28 revision and, for clients that still open with
+`initialize`, 2025-11-25 back to 2024-11-05, and it passes the official `mcp` SDK client in
+both eras over stdio and Streamable HTTP. The CLI follows a contract shared with WebCortex: one
+line of JSON on a pipe, fixed exit statuses, `--yes` for destructive commands, `--dry-run`,
+and `--url` to run the same command on a deployed app. See guide §26 and
+`examples/patterns/17_mcp_and_cli.py`.
+
+### Added
+
+- **`@app.tool`** with `read_only`, `destructive`, `idempotent`, `open_world` (all four MCP
+  annotations are always sent; a tool that isn't read-only and doesn't state `destructive=` is
+  treated as destructive), `scopes`, `surfaces`, `confirm`, `examples` and `output`. On a
+  `@server` function it shares the browser's guards; on a plain function it has no browser
+  route, stub or OpenAPI entry. A parameter named `ctx` receives a `ToolContext`: progress,
+  log messages, cancellation, `dry_run`. The return annotation becomes the tool's
+  `outputSchema`, and results are checked against it (`J425`) with `jongo.schema.conforms`, a
+  small validator checked against `jsonschema` on seeded cases.
+- **`@app.resource`** (fixed URIs and `{name}` templates, one typed path segment per variable)
+  and **`@app.prompt`** (string arguments; a string or a list of messages).
+- **The MCP server** (`jongo/mcp.py`): 2026-07-28 (`server/discover`, `resultType`, `ttlMs` and
+  `cacheScope`, the `MCP-Protocol-Version`/`Mcp-Method`/`Mcp-Name` header checks with `-32020`,
+  `-32022` with the supported list) alongside the handshake revisions; lists in a fixed order,
+  filtered by scope and paged with fingerprinted cursors; progress notifications (at most ten a
+  second, only increasing), log messages on request, and cooperative cancellation. Over stdio,
+  tool calls run on a worker pool so a cancel reaches them; over HTTP a call that asks for
+  progress gets an event stream (at most 32 per process), and closing it cancels the call.
+- **Authorization for the HTTP endpoint**: `app.mcp(tokens={ENV_VAR_NAME: {"scopes", "user"}})`
+  (the key names the variable, never the secret), `auth=` for tokens kept elsewhere,
+  `dev_tools=`, an endpoint `rate_limit=`, `page_size=`, `instructions=`. Every token is
+  compared on every request in constant time; tokens under 16 characters are never accepted.
+- **The agent CLI** (`jongo/agentcli.py`): commands generated from the tools' input schemas
+  (typed flags, `--x`/`--no-x`, choices, repeated or JSON lists, JSON objects, `@file`, `-`),
+  `--input '{...}'|@file|-`, `--json`/`--text`/`--raw`, the envelope `{"ok", "tool", "result"}`
+  or `{"ok": false, "error"}`, exit statuses 0–8 and 130 (9 and 10 reserved), `--yes`,
+  `--dry-run`, `--user`/`JONGO_CLI_USER`, `--url`/`--token-env`, and the built-ins `list`,
+  `describe` (bare: the manifest), `schema`, `manifest`, `call`, `agents-md`, `help`, `version`.
+- **`jongo mcp serve|dev|list|call|read|prompt|config|install`**: the app's own server over
+  stdio, trying it locally or with `--url`, and client configuration for Claude Code, Claude
+  Desktop, Cursor and Codex (printed; `install --write` merges into the project's file and keeps
+  a `.bak`; Codex is print-only). Bare `jongo mcp` is still the developer server.
+- **`jongo cli`**, **`app.cli()`**, and **`jongo new NAME --template app|mcp|cli`**.
+- **`jongo.mcp_client`**: a dependency-free MCP client (in-process, Streamable HTTP with SSE,
+  stdio), used by `--url` and the tests. **`jongo.testing.McpClient`** and
+  **`jongo.testing.run_cli`** for an app's own tests.
+- **Introspection**: `describe(app)` gains `tools`, `resources`, `prompts`, `cli` and
+  `app.mcp_endpoint`; `context(app)` gains "Tools for agents"; `jongo context --update
+  AGENTS.md` and `<cli> agents-md --write` rewrite only the marked agent-surfaces block.
+  `jongo check` reports tools that don't say whether they are destructive (`J426`), missing
+  descriptions (`J427`), unserialisable return annotations (`J430`), examples that don't
+  validate (`J423`), and warnings; `jongo doctor` checks each token variable.
+- New error codes: `J423` tool definition invalid, `J424` token lacks the scope, `J425` result
+  doesn't match the declared output, `J426` tool doesn't say whether it is destructive, `J427`
+  no description, `J428` resource or prompt definition invalid, `J429` confirmation required,
+  `J430` return value can't be serialised, `J431` call cancelled, `J432` protocol version or
+  request headers refused, `J517` CLI usage error, `J518` can't reach the MCP endpoint.
+
+### Changed
+
+- **A missing or wrong token on the MCP endpoint is now 401** with `WWW-Authenticate: Bearer
+  realm="jongo-mcp"` (it was 403), as the MCP specification requires. A browser `Origin` from
+  another site is still 403. Any `Authorization` header that matches no token is refused, also
+  on this machine under `jongo dev`.
+- **`app.mcp()` with no `tools=` now serves the marked tools** (it served none before). Unmarked
+  `@server` functions are offered only with `tools=[...]` or `tools="all"`, as before.
+- **The `jongo_*` tools need the scope `jongo:dev`** for a token named in `tokens=`;
+  `JONGO_MCP_TOKEN` holds every scope, so a single-token setup behaves as before.
+- **stdio calls run concurrently** on a pool of four worker threads, so a cancel can reach a
+  running tool. Replies to pipelined requests can arrive in a different order from the
+  requests (JSON-RPC matches them by id), and a request that depends on an earlier one should
+  wait for its reply: the 0.6.0 stdio test now reads the page in a second session.
+  `serve_stdio(..., workers=0)` keeps the old in-order behaviour.
+- **The stdio server reads and writes UTF-8 bytes** with `\n` line ends on every platform (it
+  used the console's text encoding before, which on Windows isn't UTF-8).
+- **`jongo check` reports gain `warnings`** (agent-surface advice; `ok` still depends on
+  `problems` only) and `counts` gains `tools`, `resources` and `prompts`.
+- **`jongo createadmin` refuses to prompt when stdin isn't a terminal** (`J517`, exit status
+  2) instead of hanging; pass `--username` and `--password` (or set `JONGO_ADMIN_PASSWORD`).
+- **A streaming response body closed before its first chunk now closes its source** (a
+  generator that never started used to skip its cleanup).
+- The MCP server's catch-all error no longer echoes the exception's text in production, and
+  long function names are no longer cut to 64 characters (which could make two tools collide).
+- `J420`, `J421`, `J422` and `J514` are reworded to cover tokens, scopes, resources, prompts
+  and cursors. `jongo mcp --read-only` now also keeps tools marked `read_only=True`.
+
+### Known limits
+
+- No OAuth: the endpoint is not an OAuth resource server. Static bearer tokens with scopes, or
+  `auth=` (which receives the raw token for your own check, e.g. RFC 7662 introspection).
+- No `subscriptions/listen` or `listChanged`, elicitation, sampling, roots, tasks or
+  `completion/complete`; tool results are text and structured content only.
+- Cancellation is cooperative: a tool stops where it checks `ctx.cancelled`. A legacy client's
+  separate `notifications/cancelled` request is matched per process, so behind several server
+  processes only closing the stream cancels.
+- The local CLI is one process per command, so a tool's rate limit doesn't count across runs
+  (`--url` mode is limited by the server). The CLI doesn't migrate the database.
+- A tool argument named like one of the CLI's own flags (`url`, `user`, `input`, `json`, `text`,
+  `output`, ...) gets the flag `--arg-NAME`; `jongo check` says so.
+- `jongo mcp config` prints Cursor's `${env:VAR}` header form and Codex's `[mcp_servers.NAME]`
+  table (`bearer_token_env_var` over HTTP) from their documentation; neither client was run
+  against it here, and `install` doesn't write Codex's files. The MCP Inspector wasn't run.
+- Verified on macOS only, against the official `mcp` SDK 2.3.0 client; Linux and Windows are
+  covered by CI.
+
 ## 0.8.0 (2026-11-22)
 
 **An optional Rust accelerator.** `pip install "jongo[fast]"` adds `jongo-speedups`, a compiled

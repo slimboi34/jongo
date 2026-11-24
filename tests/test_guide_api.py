@@ -66,7 +66,8 @@ def test_cli_commands_exist():
     from jongo import cli
 
     source = Path(cli.__file__).read_text()
-    for command in ("new", "dev", "run", "migrate", "createadmin", "routes", "shell", "build"):
+    for command in ("new", "dev", "run", "migrate", "createadmin", "routes", "shell", "build", "cli", "serve",
+                    "call", "read", "prompt", "config", "install", "--template", "--update"):
         assert f'"{command}"' in source, f"jongo {command} is documented but not in the CLI"
 
 
@@ -341,3 +342,72 @@ def test_the_readme_and_guide_agree_on_the_css_api():
     for path in (README, GUIDE):
         text = path.read_text()
         assert not re.search(r"(?<!global_)css\(\s*\"\"\"", text), f"{path.name} shows css() taking a string"
+
+
+# -- agent surfaces (§26) -------------------------------------------------------------------
+
+
+def _section(title: str) -> str:
+    text = GUIDE.read_text()
+    start = text.index(title)
+    return text[start:text.index("\n## ", start + 1)]
+
+
+def test_the_agent_surface_names_the_guide_uses_exist():
+    from jongo import mcp_client, testing, tools
+
+    for name in ("Tool", "Resource", "Prompt", "ToolContext", "Principal", "Outcome", "Cancelled", "run_tool"):
+        assert hasattr(tools, name), f"jongo.tools.{name} is documented but missing"
+    for name in ("McpClient", "run_cli", "CliResult"):
+        assert hasattr(testing, name), f"jongo.testing.{name} is documented but missing"
+    for name in ("McpClient", "McpError", "ToolError", "Unreachable"):
+        assert hasattr(mcp_client, name), f"jongo.mcp_client.{name} is documented but missing"
+    for method in ("tool", "resource", "prompt", "cli", "mcp"):
+        assert callable(getattr(Jongo, method)), f"app.{method}() is documented but missing"
+    for method in ("call", "list_tools", "tool_names", "list_resources", "list_templates", "list_prompts", "read",
+                   "get_prompt", "http", "stdio"):
+        assert hasattr(mcp_client.McpClient, method), f"McpClient.{method} is documented but missing"
+
+
+def test_the_guide_exit_status_table_is_the_cli_s():
+    from jongo.agentcli import EXIT_CODES
+
+    rows = dict(re.findall(r"^\| (\d+) \| (.+?) \|$", _section("## 26. MCP servers and agent CLIs"), re.M))
+    assert {int(k): v for k, v in rows.items()} == EXIT_CODES
+
+
+def test_the_guide_notes_app_runs_as_written():
+    """The first code block of §26, executed as a module: four tools, the CLI refuses an unconfirmed delete."""
+    import sys
+    import types
+
+    from jongo import auth, rpc
+    from jongo.testing import McpClient, run_cli
+
+    section = _section("## 26. MCP servers and agent CLIs")
+    source = re.search(r"```python\n(.*?)```", section, re.S).group(1)
+    module = types.ModuleType("guide_notes_app")
+    module.__file__ = str(GUIDE)
+    saved = dict(rpc.SERVER_FUNCTIONS)
+    sys.modules[module.__name__] = module
+    try:
+        exec(compile(source, "guide_notes_app", "exec"), module.__dict__)
+        app = module.app
+        db.migrate()
+        db.migrate([auth.User, auth.LoginSession])
+        assert sorted(app.tools) == ["add_note", "delete_note", "export_notes", "list_notes"]
+        assert sorted(app.resources) == ["notes://note/{note_id}", "notes://recent"] and list(app.prompts) == [
+            "summarise_notes"]
+        ann = auth.User.create_user("ann", "ann-password-1")
+        mcp = McpClient(app, user=ann, scopes=["notes:read", "notes:write"])
+        note = mcp.call("add_note", data={"title": "Pick up the parcel"})
+        assert mcp.read(f"notes://note/{note['id']}")["title"] == "Pick up the parcel"
+        result = run_cli(app, ["delete-note", "--note", str(note["id"])])
+        assert result.exit_code == 4 and result.json["error"]["code"] == "J208", "anonymous: signed-in admins only"
+        auth.User.create_user("root", "root-password-1", is_admin=True)
+        result = run_cli(app, ["delete-note", "--note", str(note["id"]), "--user", "root"])
+        assert result.exit_code == 5 and result.json["error"]["code"] == "J429"
+    finally:
+        sys.modules.pop(module.__name__, None)
+        rpc.SERVER_FUNCTIONS.clear()
+        rpc.SERVER_FUNCTIONS.update(saved)
