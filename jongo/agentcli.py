@@ -17,8 +17,9 @@ The conventions are a contract shared with WebCortex, so an agent can drive eith
   ``--dry-run`` checks everything and calls nothing.
 * **Remote.** ``--url https://.../_jongo/mcp --token-env VAR`` runs the same command on a deployed
   app, over MCP (https, or http to this machine; ``--insecure-http`` for plain http elsewhere).
-* **stdout is the envelope's alone**: descriptor 1 points at stderr while a command runs, so
-  nothing a tool writes (``print``, ``os.write(1, ...)``, a child process) can forge it.
+* **stdout is the envelope's alone**: descriptor 1 points at stderr from the start of a command
+  until the process exits, so nothing a tool writes (``print``, ``os.write(1, ...)``, a child
+  process, an ``atexit`` handler) can forge it.
 """
 from __future__ import annotations
 
@@ -1138,7 +1139,12 @@ def _claim_stdout():
     ``sys.stdout = sys.stderr`` only catches ``print()``. A C extension, ``os.write(1, ...)`` or a
     child process writes to descriptor 1 itself, and could put a forged envelope in front of the
     real one, which an agent would parse. So the envelope gets a private duplicate of descriptor
-    1, and descriptor 1 points at stderr until the command ends (as ``mcp serve`` does over stdio).
+    1, and descriptor 1 points at stderr from then on (as ``mcp serve`` does over stdio). When the
+    command ends, the envelope is flushed and its descriptor closed (the reader sees the end of
+    stdout), but descriptor 1 is NOT pointed back: an ``atexit`` handler, a finalizer or a daemon
+    thread that writes to it after the command still lands on stderr. ``main()`` without
+    ``stdout=`` is the console script's entry; an embedding that calls it directly finds
+    descriptor 1 on stderr afterwards (pass ``stdout=`` to keep it).
     """
     for stream in (sys.stdout, sys.__stdout__):
         try:
@@ -1157,12 +1163,11 @@ def _claim_stdout():
     stream = os.fdopen(private, "w", encoding="utf-8")
 
     def restore():
+        # The envelope is complete: flush it and close the private descriptor. Descriptor 1 stays
+        # on stderr until the process exits, so nothing written after the command (atexit
+        # handlers run after main returns) can add a second, forged envelope.
         try:
             stream.flush()
-        except (OSError, ValueError):
-            pass
-        try:
-            os.dup2(private, 1)
         except (OSError, ValueError):
             pass
         try:
