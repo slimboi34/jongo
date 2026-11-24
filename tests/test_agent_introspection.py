@@ -93,6 +93,7 @@ def test_j430_not_for_a_class_with_to_dict(app):
 
 def test_j405_an_argument_hint_that_never_resolves(app):
     namespace = {"app": app}
+    # guard: allow J524 the test builds a tool from source on purpose
     exec("@app.tool(read_only=True)\ndef ghost(x: 'Nowhere') -> int:\n    'Ghost.'\n    return 1\n", namespace)
     assert found(check(app), "J405", "ghost")
 

@@ -413,9 +413,14 @@ def cmd_check(args):
                 print(_c(f"      hint: {p['hint']}", "2"))
         for w in report.get("warnings", []):
             where = f" ({w['file']}:{w['line']})" if w.get("file") else ""
-            print(_c(f"! {w['kind']}", "33;1") + f"{where}: {w['message']}")
+            code = f" [{w['code']}]" if w.get("code") else ""
+            print(_c(f"! {w['kind']}{code}", "33;1") + f"{where}: {w['message']}")
             if w.get("hint"):
                 print(_c(f"      hint: {w['hint']}", "2"))
+        for a in report.get("allowed", []):
+            where = f" ({a['file']}:{a['line']})" if a.get("file") else ""
+            reason = f" ({a['reason']})" if a.get("reason") else " (no reason given)"
+            print(_c(f"~ allowed [{a['code']}]", "36") + f"{where}: {a['message']}" + _c(reason, "2"))
         if not report["ok"]:
             print(_c("  `jongo explain CODE` explains a code; `jongo doctor` checks the whole setup.", "2"))
         if report["ok"]:

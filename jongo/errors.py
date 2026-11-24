@@ -794,6 +794,82 @@ CATALOGUE: dict[str, dict] = {
         "--url mode couldn't connect to the MCP endpoint: nothing is listening, the name doesn't resolve, the connection timed out, or the server isn't an MCP endpoint (a non-JSON answer). Exit status 7.",
         'Check the URL (it ends in the mount path, e.g. https://example.com/_jongo/mcp) and that the app runs app.mcp().',
     ),
+    "J520": _e(
+        'Shell command in a tool module',
+        '`jongo check` found subprocess.* with shell=True, os.system, os.popen, subprocess.getoutput or asyncio.create_subprocess_shell in a file that holds tools. Through a shell, an argument a model chose becomes part of a command: `; rm -rf ~` runs. A problem: `jongo check` exits 1.',
+        'Declare the program and pass a list: git = app.program("git"); git.run("log", "-n", "5"). Put user values after "--" (jongo.guard.after_options).',
+        'subprocess.run(f"grep -r {pattern} logs", shell=True)   # J520\ngrep = app.program("grep")\ngrep.run("-r", "--", pattern, "logs")',
+    ),
+    "J521": _e(
+        'Network call around the guard',
+        "A file that holds tools calls urllib.request, http.client, socket connections, or requests/httpx/aiohttp/urllib3 directly. Those check no origin, follow redirects with the Authorization header, have no size cap and may have no timeout. A warning; strict mode refuses the connection at run time when the host isn't declared.",
+        'Declare the API with app.upstream("acme", "https://api.acme.com", bearer=app.secret("ACME_TOKEN")) and call acme.get("/path/{id}", id=...); or allow the line with # guard: allow J521 <reason>.',
+    ),
+    "J522": _e(
+        'Tool argument used as a file path',
+        "A tool parameter (or a name built from one) reaches open(), Path(), a '/' join, os.path.join, os.open, os.remove... or shutil.*. A model can then name any file: '../../.ssh/id_rsa', an absolute path, a link. A warning.",
+        'Declare the directory with app.files("data", "~/data") and use data.read_text(name), which refuses .., absolute paths and links.',
+    ),
+    "J523": _e(
+        'SQL built from strings',
+        'A call to .execute(), .executemany() or .executescript() whose SQL is an f-string, a %-format, a .format() call or a + concatenation with a non-literal part. An argument can then change the query (UNION SELECT from another table). A problem: `jongo check` exits 1.',
+        'Pass values as parameters: cursor.execute("SELECT * FROM t WHERE id = ?", (value,)); for read-only access use jongo.guard.sqlite_readonly(root, name).',
+    ),
+    "J524": _e(
+        'Code evaluated or unpickled from data',
+        'eval, exec, compile, pickle.load(s), marshal.loads, yaml.load without SafeLoader, or __import__/import_module with a computed name, in a file that holds tools. Data a model passes would run as code. A problem: `jongo check` exits 1.',
+        'Parse data instead: json.loads, yaml.safe_load, ast.literal_eval for Python literals.',
+    ),
+    "J525": _e(
+        'Secret read around the secret loader',
+        "A secret is read with os.environ[...] / os.getenv(...) (a name ending KEY, TOKEN, SECRET, PASSWORD or CREDENTIAL), or a string literal looks like a credential (sk-..., ghp_..., xox..., AKIA..., a private key). A secret read that way isn't redacted from errors and results, and isn't listed by name for install and doctor. A warning.",
+        'token = app.secret("ACME_API_TOKEN"), then token.reveal() where the value is needed (or pass the Secret to app.upstream(bearer=token)).',
+    ),
+    "J526": _e(
+        'Write to stdout in a tool module',
+        'print() without file=, sys.stdout.write or os.write(1, ...) in a file that holds tools. Over stdio, stdout carries the MCP protocol (Jongo moves descriptor 1 to stderr while serving, but the code is still wrong for any other host). A problem: `jongo check` exits 1.',
+        'Use logging, or print(..., file=sys.stderr).',
+    ),
+    "J527": _e(
+        'Instruction-like or hidden text in a definition',
+        "A docstring, description=, title=, confirm=, instructions= or an argument's schema text reads like an order to the model (ignore previous instructions, do not tell, <system>, you must) or holds characters a reader can't see (the Unicode tag block, bidi controls, zero-width characters) or a long base64 blob. Tool definitions are read by every agent on every list: this is how tool poisoning works. A warning.",
+        'Describe what the tool does, in plain words; remove the hidden characters.',
+    ),
+    "J528": _e(
+        'Read-only tool that writes',
+        'A tool declared read_only=True calls upstream.post/put/patch/delete, a write method of a file root, or program.run. Clients skip the confirmation for read-only tools, so the annotation must be true. A warning.',
+        "Drop read_only=True (and say destructive=), or allow the line with # guard: allow J528 <reason> when the call doesn't change anything.",
+    ),
+    "J529": _e(
+        "Network use and open_world disagree",
+        'A tool reaches the network (an upstream, a network call, a module function that makes one) without open_world=True, or is declared open_world=True and makes no network call the lint can see. Clients use the hint, and open-world results are marked untrusted by default. A warning.',
+        "Say open_world=True on a tool that reaches outside the server; drop it on one that doesn't.",
+    ),
+    "J530": _e(
+        'Definitions lock missing or stale',
+        "A tool server's project has no tools.lock beside its pyproject.toml, or the lock's agent-defs-v1 digest no longer matches the tools, resources and prompts. The lock makes a changed tool description visible in review (rug-pull protection); install entries can refuse a server whose definitions changed. A warning.",
+        'Review the change, then run `<prog> mcp pin --write` and commit tools.lock.',
+    ),
+    "J531": _e(
+        'Framework dependency not pinned',
+        'pyproject.toml lists jongo without an upper or exact bound (e.g. jongo>=0.9.0). A new minor version brings new refusals and changed defaults; a published tool server should take them on purpose. A warning.',
+        'Bound it: dependencies = ["jongo>=0.9.0,<0.10"] (or ~=0.9.0).',
+    ),
+    "J532": _e(
+        "Caller's token read inside a tool",
+        "A tool reads the caller's Authorization header (request.headers[\"authorization\"], HTTP_AUTHORIZATION). Forwarding it upstream is token passthrough: the MCP token becomes a credential for another system, with the audience confused. A problem: `jongo check` exits 1.",
+        "Use the server's own declared credential (app.secret) for the upstream; identify the caller by its principal, not its token.",
+    ),
+    "J533": _e(
+        'Tools-only server with nothing declared',
+        'A ToolServer declares no upstream, file root or program, and strict mode is off. Nothing says what its tools may reach, and nothing watches them. A warning.',
+        'Declare what the tools use (app.upstream, app.files, app.program), or leave strict mode on (the ToolServer default).',
+    ),
+    "J534": _e(
+        'Audit log or exposure check failed',
+        "`jongo doctor` found the audit log (mcp serve --audit-log, JONGO_AUDIT_LOG) readable by others or not writable, or an MCP endpoint that could be reached without a usable token in production. Audit records name tools and arguments' keys; they belong to the operator only.",
+        'chmod 600 the audit log (or let Jongo create it); give the MCP endpoint a token (JONGO_MCP_TOKEN or app.mcp(tokens=...)).',
+    ),
 }
 
 
