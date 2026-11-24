@@ -30,8 +30,7 @@ from .errors import CATALOGUE, app_location, classify, short_traceback
 
 __all__ = ["Monitor", "status"]
 
-_CREDENTIALS = re.compile(r"(://[^:/@\s]*:)[^@\s]*@")
-_CUT_CREDENTIAL = re.compile(r"(://[^:/@\s]*:)[^@\s]*$")  # one whose "@" fell past the cut
+_CUT_CREDENTIAL = re.compile(r"(://[^:/@\s]*:)[^@\s/]*$")  # one whose "@" fell past the cut (linear: no "/")
 _MAX_MESSAGE = 300
 _MAX_PATH = 200
 

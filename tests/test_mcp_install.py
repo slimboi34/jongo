@@ -35,6 +35,8 @@ CASES = [("claude-code", "stdio"), ("claude-code", "http"), ("claude-desktop", "
 #: (client, scope) pairs whose file the install writes.
 WRITTEN = [("claude-code", "project"), ("claude-desktop", "user"), ("cursor", "project"), ("cursor", "user"),
            ("codex", "user"), ("vscode", "project"), ("gemini", "project"), ("gemini", "user")]
+if sys.version_info < (3, 11):  # no tomllib: Codex's TOML is printed, never merged by hand
+    WRITTEN.remove(("codex", "user"))
 #: Clients the install only prints (their file or format isn't settled enough to write).
 PRINTED = ("windsurf", "goose", "agent-sdk", "json")
 
@@ -577,3 +579,11 @@ def test_gemini_http_uses_httpurl_and_windsurf_serverurl():
 
 def test_every_client_is_covered():
     assert sorted({c for c, _ in CASES}) == sorted(_install.CLIENTS)
+
+
+@pytest.mark.skipif(sys.version_info >= (3, 11), reason="Python 3.10 only: no tomllib")
+def test_codex_is_printed_on_python_3_10(installed):
+    app, _, project = installed
+    done = configure(app, sub="install", clients=["codex"], scope="user", write=True)
+    result = done["result"][0]
+    assert not result.get("written") and "printed only" in json.dumps(result)

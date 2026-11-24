@@ -179,6 +179,8 @@ WebCortex. See guide §26 and `examples/patterns/18_tool_server.py`.
   around it; threads are watched only through `ctx.run_in_thread`). File roots on Windows are
   checked lexically and by real path, best effort. A marker on untrusted text is advice to the
   model. Run untrusted servers under a container or OS sandbox.
+- On Python 3.10 (no `tomllib`) `mcp install --client codex` prints the TOML table instead of
+  merging `~/.codex/config.toml`.
 - No OAuth: the endpoint is not an OAuth resource server. Static bearer tokens with scopes, or
   `auth=` (which receives the raw token for your own check, e.g. RFC 7662 introspection).
 - No `subscriptions/listen` or `listChanged`, elicitation, sampling, roots, tasks or

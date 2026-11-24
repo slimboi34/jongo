@@ -211,6 +211,12 @@ class McpClient:
             except Unreachable:
                 raise
             except urllib.error.HTTPError as exc:
+                if 300 <= exc.code < 400:  # a redirect urllib didn't handle (308 before Python 3.11): never followed
+                    location = exc.headers.get("Location") or ""
+                    target = _origin(urllib.parse.urljoin(url, location)) if location else "elsewhere"
+                    raise Unreachable(f"the MCP endpoint answered with a redirect ({exc.code}) to {target}; --url must "
+                                      "name the endpoint itself (redirects are never followed)", code="J518",
+                                      hint="use the final URL of the endpoint") from None
                 return exc.code, dict(exc.headers.items()), iter([exc.read()])
             except (urllib.error.URLError, OSError, ValueError) as exc:
                 reason = getattr(exc, "reason", exc)
