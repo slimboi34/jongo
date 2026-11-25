@@ -387,6 +387,17 @@ Jongo:
   and `sys.stderr.buffer`, duplicated descriptors (`os.fdopen`, `os.dup`), C extensions, child
   processes. `jongo check` carries the lint's "best-effort aid, not a proof" note.
 
+### Security review, round 4 (shared guard core)
+
+- **Masking never breaks JSON escapes:** a registered secret right after an escaped character
+  (`"line\nabcdef..."` with a secret starting `nabcdef`) left `\[secret:...]`, an invalid escape;
+  a mask now takes the escape's backslash (and a whole `\uXXXX`) with it.
+- **HTML numeric references without `;`** (`&#47`, `&#x2f`) are matched.
+- **A secret that holds an invisible character** is registered in its stripped form too (text is
+  stripped before matching, so the original form could never be found).
+- **The mixed-encoding pass runs only when an escape is present** (`%XX`, a JSON escape, an HTML
+  reference), so a stray `%` doesn't slow cleaning.
+
 ### Known limits
 
 - Strict mode is a tripwire, not a sandbox: it doesn't limit reads, and ctypes, C extensions,
