@@ -168,6 +168,9 @@ class ToolServer(Jongo):
                                         or stuck_grace < 0):
             raise JongoError("stuck_grace= is a number of seconds (or None to turn the exit off)", code="J423")
         self.stuck_grace = stuck_grace
+        from ._stdredact import install as _redact_streams
+
+        _redact_streams()   # D2/B4: from creation, so a module's later ERR = sys.stderr is scrubbed too
         #: The module that created the server (``acme_tools.server``); ``name`` is the server's.
         self.module_name = module or "app"
         self.name = name

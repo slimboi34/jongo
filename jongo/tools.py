@@ -912,7 +912,8 @@ def run_limited(app, name: str, call, timeout: float | None, ctx=None, *, finish
     when every slot is held the app answers ``J457``. ``ctx.on_late(final)``, when set, is
     called when a timed-out body ends, with "ok", "error", "refused" or "cancelled". A tool
     server whose slots have all been held by timed-out bodies for ``stuck_grace`` seconds
-    reports itself unhealthy and exits with status 7 (see :func:`stuck_report`). When no thread
+    reports itself unhealthy, and :data:`HEALTH_WINDOW` seconds later exits with status 7 (see
+    :func:`stuck_report`). When no thread
     can be started the call is refused with ``J457``; it is never run inline. An async function
     is cancelled by asyncio's own timeout.
     """
@@ -1004,6 +1005,8 @@ def run_limited(app, name: str, call, timeout: float | None, ctx=None, *, finish
 
 #: Seconds every slot may be held by timed-out bodies before a tool server gives up (D3).
 STUCK_GRACE = 60.0
+#: Seconds a stuck tool server reports unhealthy (GET /health: 503) before it exits with status 7.
+HEALTH_WINDOW = 2.0
 _STUCK_LOCK = threading.Lock()
 
 
@@ -1050,7 +1053,8 @@ def _stick(app, key) -> None:
         app._stuck[key] = time.monotonic()
     grace = stuck_grace(app)
     if grace:
-        timer = threading.Timer(grace + 0.05, _exit_if_stuck, args=(app,))
+        # /health reports 503 from stuck_grace on; the exit waits HEALTH_WINDOW more, so a probe sees it.
+        timer = threading.Timer(grace + HEALTH_WINDOW + 0.05, _exit_if_stuck, args=(app,))
         timer.daemon = True
         timer.start()
 

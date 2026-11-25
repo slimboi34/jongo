@@ -1634,10 +1634,15 @@ interleaved with invisible characters. On a tool server what tool code writes to
 (`print(..., file=sys.stderr)`, a library's warning, any logging call) is redacted line by line
 too, and so is a plain `print()` on every transport (stdio and the CLI point it at stderr, HTTP
 at stdout); a partial line is held until its newline (or 8 KiB, or exit), so a secret split by a
-`flush()` is still masked. **Not redacted** (anything below the text streams): `os.write(1, ...)`
-and `os.write(2, ...)`, `sys.stdout.buffer` and `sys.stderr.buffer`, a duplicate of the
-descriptors (`os.fdopen(sys.stderr.fileno())`, `os.dup`), C extensions, child processes, and
-output cut off by `os._exit` in tool code. A secret split
+`flush()` is still masked; `\r` ends a line too (a progress bar updates live), and on SIGTERM
+the held text is written, masked. The streams are wrapped when the `ToolServer` is created, so
+`ERR = sys.stderr` kept after that line is covered, and so are logging `extra=` fields.
+**Not redacted** (anything below the text streams, or taken before the wrapping):
+`os.write(1, ...)` and `os.write(2, ...)`, `sys.stdout.buffer` and `sys.stderr.buffer`, a
+duplicate of the descriptors (`os.fdopen(sys.stderr.fileno())`, `os.dup`), a stream object kept
+before `app = ToolServer(...)` ran, C extensions, child processes, a held line of 8 KiB with no
+blank in it (released whole, so a secret straddling that cut can show in part), and output cut
+off by `os._exit` or SIGKILL. A secret split
 across two separate messages isn't recognised. `.reveal()` gives the value or `J453` (missing,
 shorter than `min_length`, or a placeholder such as `changeme`). The name, never the value, is
 in the manifest, so `mcp install` and `doctor` know about it. A required secret that is
@@ -1659,8 +1664,8 @@ retry of a destructive one could do it twice), and the audit log records
 `timeout_still_running`, then `finished_after_timeout` with the real outcome when the body
 ends. The body keeps its slot until then, so the cap is never exceeded; when every slot is taken
 the server answers `J457`. If every slot stays held by timed-out bodies for `stuck_grace` seconds
-(`ToolServer(stuck_grace=60)`; `None` turns it off), `GET /health` answers 503 and the server
-exits with status 7 and one line on stderr, so the harness starts a fresh one.
+(`ToolServer(stuck_grace=60)`; `None` turns it off), `GET /health` answers 503, and 2 s later
+the server exits with status 7 and one line on stderr, so the harness starts a fresh one.
 
 A result over the cap is `J456` ("page it or narrow the query"), or, with
 `on_overflow="truncate"`, a cut string or list marked `truncated`. The cap measures the bytes

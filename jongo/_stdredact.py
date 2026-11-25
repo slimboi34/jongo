@@ -13,10 +13,18 @@ once, by the first tool call of a tool server) closes that:
 * every logging record is scrubbed when it is made: its message (formatted then), its traceback
   and stack text, and its string ``extra`` fields.
 
-Not covered, and documented as such (anything below the text streams): ``os.write(1, ...)`` and
-``os.write(2, ...)``; ``sys.stdout.buffer`` and ``sys.stderr.buffer``; a duplicate of the
-descriptors (``os.fdopen(sys.stderr.fileno())``, ``os.dup``); C extensions; child processes;
-and output lost to ``os._exit`` from tool code (Jongo's own exit 7 drains first).
+A ToolServer installs this when it is created, so a module that keeps ``ERR = sys.stderr``
+after ``app = ToolServer(...)`` holds the scrubbing stream. A partial line is held until "\n",
+"\r", :data:`HOLD` characters (cut at a blank, keeping the last secret's length held) or exit;
+on SIGTERM (POSIX, when nothing else handles it) the held text is written, masked, first.
+
+Not covered, and documented as such (anything below the text streams, or taken before this
+ran): ``os.write(1, ...)`` and ``os.write(2, ...)``; ``sys.stdout.buffer`` and
+``sys.stderr.buffer``; a duplicate of the descriptors (``os.fdopen(sys.stderr.fileno())``,
+``os.dup``); a stream object kept before the ToolServer was created (``ERR = sys.stderr`` above
+``app = ToolServer(...)``); C extensions; child processes; a held line of 8 KiB with no blank in
+it (released whole: a secret straddling that cut can show in part); and output lost to
+``os._exit`` or SIGKILL (Jongo's own exit 7 drains first).
 """
 from __future__ import annotations
 
@@ -36,6 +44,8 @@ _STANDARD = set(vars(logging.LogRecord("x", 0, "x", 0, "x", None, None))) | {"me
 def _scrub(text: str) -> str:
     from .guard import REDACTOR
 
+    if "\r" in text:  # a carriage return is kept (progress bars); each segment is scrubbed
+        return "\r".join(_scrub(part) for part in text.split("\r"))
     if "\x1b" not in text:
         return REDACTOR.scrub(text)
     out, last = [], 0
@@ -50,6 +60,19 @@ def _scrub(text: str) -> str:
 _STREAMS: list = []
 #: A partial line is held until its newline, this many characters, or exit.
 HOLD = 8192
+
+
+def _hold_cut(pending: str) -> int:
+    """Where to cut a held line that reached :data:`HOLD` with no line end: at the last blank
+    before its final ``longest secret`` characters, so a secret that is still arriving stays held
+    whole. A run of :data:`HOLD` characters with no blank at all is released whole (a secret that
+    straddles that cut can show in part: documented)."""
+    from .guard import REDACTOR
+
+    keep = min(max(REDACTOR.longest(), 64), HOLD // 2)
+    limit = len(pending) - keep
+    blank = max(pending.rfind(" ", 0, limit), pending.rfind("\t", 0, limit))
+    return blank + 1 if blank >= 0 else len(pending)
 
 
 class RedactingStream:
@@ -72,14 +95,18 @@ class RedactingStream:
             self._pending += text
             if self._closing:
                 ready, self._pending = self._pending, ""
-            elif "\n" not in self._pending and len(self._pending) < HOLD:
-                return len(text)
             else:
-                head, newline, tail = self._pending.rpartition("\n")
-                if newline and len(tail) < HOLD:
-                    ready, self._pending = head + newline, tail
+                # A line ends at "\n" or "\r" (a progress bar redraws with "\r": it updates live).
+                end = max(self._pending.rfind("\n"), self._pending.rfind("\r")) + 1
+                if end:
+                    ready, self._pending = self._pending[:end], self._pending[end:]
                 else:
-                    ready, self._pending = self._pending, ""
+                    ready = ""
+                if len(self._pending) >= HOLD:
+                    cut = _hold_cut(self._pending)
+                    ready, self._pending = ready + self._pending[:cut], self._pending[cut:]
+                if not ready:
+                    return len(text)
         self._stream.write(_scrub(ready))
         return len(text)
 
@@ -130,8 +157,14 @@ def _redacting_factory(previous):
             if record.stack_info:
                 record.stack_info = _scrub(record.stack_info)
             for key, value in list(vars(record).items()):
-                if key not in _STANDARD and isinstance(value, str):
+                if key in _STANDARD:
+                    continue
+                if isinstance(value, str):
                     setattr(record, key, _scrub(value))
+                elif isinstance(value, (dict, list, tuple)):
+                    from .guard import clean
+
+                    setattr(record, key, clean(value))   # extra= fields holding structures
         except Exception:  # a record that can't be formatted is logging's problem, not a leak
             pass
         return record
@@ -143,6 +176,29 @@ def drain() -> None:
     """Release every held partial line, scrubbed (atexit runs this; so does a hard exit)."""
     for stream in list(_STREAMS):
         stream.drain()
+
+
+def _on_sigterm() -> None:
+    """On SIGTERM (a harness stopping the server), write the held text, masked, then die of the
+    signal as before. Only when it can be done safely: on POSIX, from the main thread, and when
+    nothing else has claimed SIGTERM."""
+    import os
+    import signal
+
+    if os.name != "posix" or threading.current_thread() is not threading.main_thread():
+        return
+    try:
+        if signal.getsignal(signal.SIGTERM) is not signal.SIG_DFL:
+            return
+
+        def handler(signum, frame):
+            drain()
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        signal.signal(signal.SIGTERM, handler)
+    except (ValueError, OSError):
+        pass
 
 
 def install() -> None:
@@ -168,6 +224,7 @@ def install() -> None:
         import atexit
 
         atexit.register(drain)   # nothing held is lost at exit (and later writes go straight through)
+        _on_sigterm()
         previous = logging.getLogRecordFactory()
         if not getattr(previous, "_jongo_redacting", False):
             logging.setLogRecordFactory(_redacting_factory(previous))

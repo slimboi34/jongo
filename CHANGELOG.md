@@ -398,6 +398,18 @@ Jongo:
 - **The mixed-encoding pass runs only when an escape is present** (`%XX`, a JSON escape, an HTML
   reference), so a stray `%` doesn't slow cleaning.
 
+Jongo:
+
+- **The redacting streams** are installed when a `ToolServer` is created (a module's
+  `ERR = sys.stderr` after that line is covered); logging `extra=` structures are scrubbed; `\r`
+  releases a held line, scrubbed segment by segment, so progress bars update live; at 8 KiB a held
+  line is cut at a blank before the last secret's length; on SIGTERM the held text is written,
+  masked (POSIX, when nothing else handles SIGTERM).
+- **A stuck tool server reports 503 on `/health` for 2 s** before it exits with status 7.
+- Checked and kept as tests: lazy return values (`map`, generator expressions, `filter`, `zip`,
+  custom iterables, dict views) are already evaluated inside the call, and a timed-out call is
+  retryable only for read-only or idempotent tools.
+
 ### Known limits
 
 - Strict mode is a tripwire, not a sandbox: it doesn't limit reads, and ctypes, C extensions,
