@@ -174,24 +174,24 @@ def test_one_peer_holding_idle_connections_cannot_stop_another_peers_requests(ru
     assert statuses == [200] * 12, statuses
 
 
-def test_the_ninth_connection_from_one_peer_is_closed_at_once(running):
-    """The default per-peer cap is 8: the 9th idle connection from one address is refused by the
-    accept loop at once, while the first 8 are still held (until the header deadline)."""
+def test_the_ninth_connection_from_one_peer_evicts_the_oldest(running):
+    """The default per-peer cap is 8. Round 2 refused the 9th connection from one address; since
+    round 4 (B3) it evicts the oldest of that peer's connections that hasn't authenticated (an idle
+    one is closed at once), so idle sockets can't lock out a real client from the same address."""
     server = running(build(header_timeout=30.0))
     first = [idle(server.port) for _ in range(8)]
     time.sleep(0.3)
     try:
         ninth = idle(server.port)
-        started = time.monotonic()
-        assert closed_within(ninth, 2.0)
-        assert time.monotonic() - started < 1.0
+        assert closed_within(first[0], 2.0)                            # the oldest made room
+        assert not any(closed_within(sock, 0.05) for sock in first[1:])  # the rest are still held
+        assert not closed_within(ninth, 0.05)
         ninth.close()
-        assert not any(closed_within(sock, 0.05) for sock in first)   # still held
     finally:
         for sock in first:
             sock.close()
     time.sleep(0.3)
-    assert server.call() == 200   # the slots came back
+    assert server.call() == 200
 
 
 def test_the_pre_auth_header_deadline_is_five_seconds(running):

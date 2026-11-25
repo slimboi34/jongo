@@ -136,27 +136,23 @@ def closed_by_server(sock, within):
 
 # -- 1. connections: a cap, a header deadline, a body deadline ----------------------------------
 
-def test_connections_over_the_cap_are_answered_503_at_once(running):
+def test_connections_over_the_cap_evict_or_are_answered_503_at_once(running):
     """p9/p10: thousands of idle unauthenticated connections each held a thread, until the process
-    couldn't start one. Now at most http_max_connections are open; the rest get 503 (J457) at once."""
+    couldn't start one. Now at most http_max_connections are open. A new connection evicts the
+    oldest one that hasn't authenticated (round 4, B3), so held partial requests don't lock a real
+    client out; with nothing to evict it gets 503 (J457) at once (test_review4_net)."""
     server = running(build(max_connections=4, header_timeout=30.0), no_token=True)
     held = [partial(server.port) for _ in range(4)]
     time.sleep(0.3)
     try:
         for _ in range(5):
             started = time.monotonic()
-            try:
-                status, body = server.request(body=rpc("tools/list"), timeout=3)
-            except ConnectionResetError:   # the 503 raced the request body: a reset, still at once
-                status, body = 503, b'{"error": {"code": "J457"}}'
-            assert status == 503 and json.loads(body)["error"]["code"] == "J457"
+            status, body = server.request(body=rpc("tools/list"), timeout=3)
+            assert status == 200, body
             assert time.monotonic() - started < 1.0
     finally:
         for sock in held:
             sock.close()
-    time.sleep(0.3)
-    status, body = server.request(body=rpc("tools/list"))
-    assert status == 200, body
 
 
 def test_idle_connections_are_cut_at_the_header_deadline(running):
