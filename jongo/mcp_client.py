@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import base64
 import itertools
+import http.client
 import json
 import os
 import queue
@@ -147,6 +148,10 @@ def _check_url(url: str, insecure_http: bool) -> None:
     http to another machine without ``insecure_http``. The message names only the origin."""
     if not isinstance(url, str) or not url:
         raise Unreachable("--url is empty", code="J517", hint="give the endpoint, e.g. https://example.com/_jongo/mcp")
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in url):
+        # urlsplit quietly drops tab, CR and LF, but urllib sends the raw URL (http.client.InvalidURL).
+        raise Unreachable("--url holds a control character (a tab, a line break, ...)", code="J517",
+                          hint="e.g. https://example.com/_jongo/mcp")
     try:
         parts = urllib.parse.urlsplit(url)
         parts.hostname, parts.port   # noqa: B018 - both raise ValueError on a malformed URL
@@ -282,6 +287,8 @@ class McpClient:
                 response = _OPENER.open(request, timeout=timeout)  # noqa: S310 - the URL is the user's
             except Unreachable:
                 raise
+            except http.client.InvalidURL:
+                raise Unreachable("--url isn't a valid URL", code="J517", hint="e.g. https://example.com/_jongo/mcp") from None
             except urllib.error.HTTPError as exc:
                 if 300 <= exc.code < 400:  # a redirect urllib didn't handle (308 before Python 3.11): never followed
                     location = exc.headers.get("Location") or ""

@@ -1745,12 +1745,15 @@ loop, without a thread. Set
 `app.http_max_connections`, `app.http_max_per_peer`, `app.http_header_timeout` or
 `app.http_body_timeout` (or the same names without `http_` as `serve()` arguments) to change
 them. So idle, slow or anonymous connections, from another peer or from the same address, can't
-stop an authorised client. What it does **not** withstand: many peers at once (more than 64 / 8
-addresses, a botnet), bandwidth floods, and anything TLS would protect (it speaks plain HTTP).
-Two local programs share the loopback address, so on `127.0.0.1` they share its 8 slots
-(authenticated connections keep theirs). **For
-any non-loopback exposure, put a reverse proxy in front** (TLS, per-client rate limits,
-connection limits, request size limits) and bind the server to loopback behind it. `GET /health` answers `{"ok": true}` without a token,
+stop an authorised client **that sends its request as soon as it connects**. What it does **not**
+withstand: a client that waits 20 ms or more between connecting and sending can still be starved
+by a peer flooding connections (eviction picks the oldest unauthenticated connection, which may
+be its own); remote clients behind 8 or more attacker addresses can fill the global cap of 64;
+any process on the same host can always degrade loopback HTTP (it shares the address and the
+machine); bandwidth floods; and anything TLS would protect (it speaks plain HTTP). **Use stdio
+for a local harness** (`acme mcp serve`, what `mcp install` writes), and **for anything else put a
+reverse proxy in front** (TLS, per-client rate limits, connection limits, request size limits)
+and bind the server to loopback behind it. `GET /health` answers `{"ok": true}` without a token,
 and nothing else. Responses never set a cookie. `jongo run` and `app.run()` serve a
 ToolServer's tools on no route; `app.mcp()` on a web app needs a token except under `jongo dev`
 from this machine. `jongo mcp serve

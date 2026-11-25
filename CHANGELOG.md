@@ -411,8 +411,12 @@ Jongo:
   and hasn't sent its request; authenticated connections are never evicted.
 - **The agent CLI keeps its copy of stdout close-on-exec at fd 1024 or above**, so a tool writing
   to descriptors 3-255 can't forge an envelope (code that scans every descriptor could still).
-- **A malformed `--url`** (an unclosed or invalid `[IPv6]`, a bad port) is `J517`, exit 2, not a
-  traceback.
+- **A malformed `--url`** (an unclosed or invalid `[IPv6]`, a bad port, a control character such
+  as a tab or a line break anywhere in it) is `J517`, exit 2, not a traceback or `J518`.
+- The guide says what the built-in HTTP server doesn't withstand: a client that waits before
+  sending can still be starved by a flooding peer, 8+ attacker addresses can fill the global cap,
+  and a same-host process can always degrade loopback HTTP. Use stdio locally, a reverse proxy
+  otherwise.
 - Checked and kept as tests: lazy return values (`map`, generator expressions, `filter`, `zip`,
   custom iterables, dict views) are already evaluated inside the call, and a timed-out call is
   retryable only for read-only or idempotent tools.
