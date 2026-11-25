@@ -1733,16 +1733,22 @@ rebinding) and a browser `Origin` from another site is refused even with a token
 bounds every caller: a bearer token keeps only the scopes it has among them.
 
 The built-in HTTP server holds at most 64 connections at once and at most 8 from one peer
-address (loopback counts as one peer like any other); a connection over either cap is answered
-`503` (`J457`) and closed at once by the accept loop, without a thread. A request's line and
-headers must arrive within 5 s of the connection (nobody is authenticated yet), its body within
-30 s of the headers, both as deadlines, so trickling a byte at a time doesn't extend them. Set
+address (an IPv6 peer is its /64; loopback counts as one peer like any other). It answers one
+request per connection, so the pre-authentication deadline is per connection: a request's line
+and headers must arrive within 5 s of the connection, its body within 30 s of the headers, both
+as deadlines, so trickling a byte at a time doesn't extend them. When a cap is full, a new
+connection evicts the oldest connection that hasn't authenticated and whose request hasn't
+arrived (an idle socket, partial headers); a connection that presented a valid credential, or
+whose request is being answered, is never evicted. With
+nothing to evict, the new connection is answered `503` (`J457`) and closed at once by the accept
+loop, without a thread. Set
 `app.http_max_connections`, `app.http_max_per_peer`, `app.http_header_timeout` or
 `app.http_body_timeout` (or the same names without `http_` as `serve()` arguments) to change
-them. So one peer that opens idle, slow or many connections can't stop another peer's
-authorised requests. What it does **not** withstand: many peers at once (more than 64 / 8
+them. So idle, slow or anonymous connections, from another peer or from the same address, can't
+stop an authorised client. What it does **not** withstand: many peers at once (more than 64 / 8
 addresses, a botnet), bandwidth floods, and anything TLS would protect (it speaks plain HTTP).
-Two local programs share the loopback address, so on `127.0.0.1` they share its 8 slots. **For
+Two local programs share the loopback address, so on `127.0.0.1` they share its 8 slots
+(authenticated connections keep theirs). **For
 any non-loopback exposure, put a reverse proxy in front** (TLS, per-client rate limits,
 connection limits, request size limits) and bind the server to loopback behind it. `GET /health` answers `{"ok": true}` without a token,
 and nothing else. Responses never set a cookie. `jongo run` and `app.run()` serve a
@@ -2183,8 +2189,10 @@ plain text); a failure still prints the envelope. In text mode an error goes to 
 `error: [J403] ...` with its hint. Stdout carries the envelope and nothing else: from the start
 of a command descriptor 1 points at stderr, and stays there until the process exits (so a
 tool's `print()`, `os.write(1, ...)`, a child process or an `atexit` handler writes to stderr,
-never a second envelope); the envelope has a private copy of the original stdout, closed as
-soon as it is written.
+never a second envelope); the envelope has a private, close-on-exec copy of the original stdout
+at descriptor 1024 or above (out of the range tool code usually scans), closed as soon as it is
+written. In-process code that scans every descriptor could still find it: this raises the bar
+for a forged envelope, it isn't a sandbox. A malformed `--url` is a usage error (`J517`, exit 2).
 
 **Exit status.** These numbers never change once released:
 

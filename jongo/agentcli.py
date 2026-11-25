@@ -1133,13 +1133,50 @@ def _read_builtin(word: str, after: list, app, prog: str, io_: _Io, options: dic
         return exit_status(error)
 
 
+#: The lowest descriptor number the CLI keeps its copy of stdout at (tool code scanning the usual
+#: range, 3-255, doesn't meet it). In-process code that scans every descriptor still could: this
+#: raises the bar, it isn't a sandbox.
+HIGH_FD = 1024
+
+
+def _high_duplicate(fd: int) -> int:
+    """A close-on-exec duplicate of ``fd`` at :data:`HIGH_FD` or above (raising the soft open-files
+    limit toward the hard one if it is lower), else the highest number the limit allows."""
+    try:
+        import fcntl
+    except ImportError:  # Windows: no fcntl; an ordinary (non-inheritable) duplicate
+        return os.dup(fd)
+    target = HIGH_FD
+    try:
+        import resource
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if soft != resource.RLIM_INFINITY and soft <= target:
+            wanted = target + 64 if hard == resource.RLIM_INFINITY else min(target + 64, hard)
+            if wanted > soft:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (wanted, hard))
+                soft = wanted
+        if soft != resource.RLIM_INFINITY and soft <= target:
+            target = max(soft - 1, 3)
+    except (ImportError, OSError, ValueError):
+        pass
+    command = getattr(fcntl, "F_DUPFD_CLOEXEC", fcntl.F_DUPFD)
+    try:
+        high = fcntl.fcntl(fd, command, target)
+    except OSError:
+        return os.dup(fd)
+    os.set_inheritable(high, False)
+    return high
+
+
 def _claim_stdout():
     """Descriptor 1 for the envelope alone: ``(stream, restore)``, or None.
 
     ``sys.stdout = sys.stderr`` only catches ``print()``. A C extension, ``os.write(1, ...)`` or a
     child process writes to descriptor 1 itself, and could put a forged envelope in front of the
     real one, which an agent would parse. So the envelope gets a private duplicate of descriptor
-    1, and descriptor 1 points at stderr from then on (as ``mcp serve`` does over stdio). When the
+    1 (close-on-exec, at descriptor 1024 or above, out of the range tool code usually scans), and
+    descriptor 1 points at stderr from then on (as ``mcp serve`` does over stdio). When the
     command ends, the envelope is flushed and its descriptor closed (the reader sees the end of
     stdout), but descriptor 1 is NOT pointed back: an ``atexit`` handler, a finalizer or a daemon
     thread that writes to it after the command still lands on stderr. ``main()`` without
@@ -1152,7 +1189,7 @@ def _claim_stdout():
         except (AttributeError, OSError, ValueError):
             pass
     try:
-        private = os.dup(1)
+        private = _high_duplicate(1)
     except (OSError, ValueError):
         return None
     try:

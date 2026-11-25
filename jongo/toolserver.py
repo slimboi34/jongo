@@ -344,6 +344,18 @@ class _Handler:
         allowed = getattr(self.app, "allowed_hosts", None) or []
         return any(name == a or (a.startswith(".") and name.endswith(a)) for a in allowed)
 
+    def _valid_bearer(self, environ) -> bool:
+        """Whether the request carries a bearer token the endpoint accepts (``tokens=``,
+        ``JONGO_MCP_TOKEN``, ``--token-env``); ``auth=`` is judged by the endpoint itself."""
+        scheme, _, token = (environ.get("HTTP_AUTHORIZATION") or "").strip().partition(" ")
+        if scheme.lower() != "bearer" or not token.strip():
+            return False
+        match = getattr(self.server, "_match_token", None)
+        try:
+            return callable(match) and match(token.strip()) is not None
+        except Exception:  # noqa: BLE001 - a check that fails says no
+            return False
+
     def __call__(self, environ, start_response):
         import json
 
@@ -378,6 +390,9 @@ class _Handler:
             return [body]
         if path not in self.PATHS:
             return refuse("404 Not Found", "J421", f"nothing at {path}; the MCP endpoint is /mcp")
+        connection = environ.get("jongo.connection")
+        if connection is not None and (self.no_token or self._valid_bearer(environ)):
+            connection.authenticated = True   # never evicted from now on (see _http_server_classes)
         request = Request(environ, self.app)
         try:
             response = self.server.http(request)
@@ -390,6 +405,8 @@ class _Handler:
 
             message = getattr(exc, "message", None) or "Server error"
             return refuse(f"{status} {'Forbidden' if status == 403 else 'Error'}", code, redact(str(message), 500))
+        if connection is not None and response.status not in (401, 403):
+            connection.authenticated = True   # auth= accepted it
         response.cookies = []  # an MCP response never sets a cookie
         for key in [k for k in response.headers if k.lower() == "set-cookie"]:
             del response.headers[key]
@@ -469,10 +486,27 @@ def _refuse_connection(request) -> None:
 
 def _http_server_classes(host: str, *, max_connections: int, header_timeout: float, body_timeout: float,
                          max_per_peer: int = MAX_PER_PEER):
-    """The standalone server and handler classes, with the connection caps and read deadlines."""
+    """The standalone server and handler classes, with the connection caps and read deadlines.
+
+    One request per connection, so the pre-authentication deadline (``header_timeout``, from the
+    accept) is per connection. When this peer's cap (``max_per_peer``) or the server's
+    (``max_connections``) is full, a new connection evicts the oldest connection that hasn't
+    authenticated and whose request hasn't arrived (idle, partial headers: it is closed); one that
+    presented a valid credential is never evicted, nor one being answered. When there is nothing
+    to evict, the new connection gets a 503 and is closed by the accept loop."""
     import socket
     import socketserver
     from wsgiref.simple_server import WSGIRequestHandler, WSGIServer
+
+    class Connection:
+        """One accepted connection, for the caps: its peer, when it came, whether its request has
+        arrived (it is being answered) and whether it authenticated."""
+
+        __slots__ = ("sock", "key", "accepted", "dispatched", "authenticated", "evicted")
+
+        def __init__(self, sock, key):
+            self.sock, self.key, self.accepted = sock, key, time.monotonic()
+            self.dispatched = self.authenticated = self.evicted = False
 
     class Server(socketserver.ThreadingMixIn, WSGIServer):
         daemon_threads = True
@@ -481,49 +515,76 @@ def _http_server_classes(host: str, *, max_connections: int, header_timeout: flo
         address_family = socket.AF_INET6 if ":" in host else socket.AF_INET
 
         def __init__(self, *args, **kwargs):
-            self.slots = threading.BoundedSemaphore(max_connections)
+            self.total = 0
             self.peers: dict = {}
+            self.connections: dict = {}   # id(socket) -> Connection
             self.peers_lock = threading.Lock()
             super().__init__(*args, **kwargs)
 
-        def _take(self, key) -> bool:
-            with self.peers_lock:
-                held = self.peers.get(key, 0)
-                if held >= max_per_peer:
-                    return False
-                if not self.slots.acquire(blocking=False):
-                    return False
-                self.peers[key] = held + 1
-                return True
+        def _release(self, connection) -> None:
+            """Give back ``connection``'s place in the counts (the lock is held)."""
+            self.connections.pop(id(connection.sock), None)
+            held = self.peers.get(connection.key, 0) - 1
+            if held > 0:
+                self.peers[connection.key] = held
+            else:
+                self.peers.pop(connection.key, None)
+            self.total -= 1
 
-        def _give_back(self, key) -> None:
+        def _admit(self, connection):
+            """Count ``connection`` in, evicting (returning) the oldest connection that hasn't
+            authenticated when a cap is full: this peer's own when its cap is the full one, else
+            any. False when nothing can be evicted; authenticated connections never are."""
             with self.peers_lock:
-                held = self.peers.get(key, 0) - 1
-                if held > 0:
-                    self.peers[key] = held
-                else:
-                    self.peers.pop(key, None)
-            self.slots.release()
+                victim = None
+                peer_full = self.peers.get(connection.key, 0) >= max_per_peer
+                if peer_full or self.total >= max_connections:
+                    # Only a connection still waiting for its request (idle, partial headers) is
+                    # evicted: one being answered finishes quickly (anonymous requests are answered
+                    # without reading a body), and an authenticated one is never touched.
+                    waiting = [c for c in self.connections.values()
+                               if not (c.authenticated or c.dispatched or c.evicted)
+                               and (c.key == connection.key or not peer_full)]
+                    if not waiting:
+                        return False
+                    victim = min(waiting, key=lambda c: c.accepted)
+                    victim.evicted = True
+                    self._release(victim)
+                self.connections[id(connection.sock)] = connection
+                self.peers[connection.key] = self.peers.get(connection.key, 0) + 1
+                self.total += 1
+                return victim
 
         def process_request(self, request, client_address):
-            # Over a cap (this peer's, or the server's): answer 503 and close at once, from the
-            # accept loop, without starting a thread.
-            key = _peer_key(client_address)
-            if not self._take(key):
+            # Over a cap (this peer's, or the server's) with no unauthenticated connection to evict:
+            # answer 503 and close at once, from the accept loop, without starting a thread.
+            connection = Connection(request, _peer_key(client_address))
+            admitted = self._admit(connection)
+            if admitted is False:
                 _refuse_connection(request)
                 self.shutdown_request(request)
                 return
+            if admitted is not None:   # the oldest connection that hadn't authenticated makes room
+                try:
+                    admitted.sock.shutdown(socket.SHUT_RDWR)   # its thread's read ends; the thread closes it
+                except OSError:
+                    pass
             try:
                 super().process_request(request, client_address)
             except BaseException:
-                self._give_back(key)  # the thread never started
+                with self.peers_lock:  # the thread never started
+                    if not connection.evicted:
+                        self._release(connection)
                 raise
 
         def process_request_thread(self, request, client_address):
             try:
                 super().process_request_thread(request, client_address)
             finally:
-                self._give_back(_peer_key(client_address))
+                with self.peers_lock:
+                    connection = self.connections.get(id(request))
+                    if connection is not None and connection.sock is request and not connection.evicted:
+                        self._release(connection)
 
         def handle_error(self, request, client_address):
             from . import log as jlog
@@ -531,6 +592,15 @@ def _http_server_classes(host: str, *, max_connections: int, header_timeout: flo
             jlog.get_logger("mcp").debug("a connection ended with %s", sys.exc_info()[0].__name__)
 
     class Handler(WSGIRequestHandler):
+        def get_environ(self):
+            environ = super().get_environ()
+            with self.server.peers_lock:
+                connection = self.server.connections.get(id(self.connection))
+            if connection is not None and connection.sock is self.connection:
+                connection.dispatched = True               # its request is in: no longer evictable
+                environ["jongo.connection"] = connection   # the WSGI app marks it authenticated
+            return environ
+
         def setup(self):
             super().setup()
             self.rfile.close()

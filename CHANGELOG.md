@@ -406,6 +406,13 @@ Jongo:
   line is cut at a blank before the last secret's length; on SIGTERM the held text is written,
   masked (POSIX, when nothing else handles SIGTERM).
 - **A stuck tool server reports 503 on `/health` for 2 s** before it exits with status 7.
+- **Idle or half-sent connections can't lock out a real client**, even from the same address:
+  when a cap is full, a new connection evicts the oldest connection that hasn't authenticated
+  and hasn't sent its request; authenticated connections are never evicted.
+- **The agent CLI keeps its copy of stdout close-on-exec at fd 1024 or above**, so a tool writing
+  to descriptors 3-255 can't forge an envelope (code that scans every descriptor could still).
+- **A malformed `--url`** (an unclosed or invalid `[IPv6]`, a bad port) is `J517`, exit 2, not a
+  traceback.
 - Checked and kept as tests: lazy return values (`map`, generator expressions, `filter`, `zip`,
   custom iterables, dict views) are already evaluated inside the call, and a timed-out call is
   retryable only for read-only or idempotent tools.

@@ -94,8 +94,11 @@ def _reason(exc) -> str:
 
 def _origin(url: str) -> str:
     """``scheme://host[:port]`` of a URL: never its path or query, which may carry a secret."""
-    parts = urllib.parse.urlsplit(url)
-    host = parts.hostname or "?"
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host = parts.hostname or "?"
+    except ValueError:   # an unclosed or invalid [IPv6] literal
+        return "?"
     if ":" in host:
         host = f"[{host}]"
     try:
@@ -144,7 +147,12 @@ def _check_url(url: str, insecure_http: bool) -> None:
     http to another machine without ``insecure_http``. The message names only the origin."""
     if not isinstance(url, str) or not url:
         raise Unreachable("--url is empty", code="J517", hint="give the endpoint, e.g. https://example.com/_jongo/mcp")
-    parts = urllib.parse.urlsplit(url)
+    try:
+        parts = urllib.parse.urlsplit(url)
+        parts.hostname, parts.port   # noqa: B018 - both raise ValueError on a malformed URL
+    except ValueError:
+        raise Unreachable("--url isn't a valid URL (an unclosed or invalid [IPv6] literal, or a port that isn't a "
+                          "number from 1 to 65535)", code="J517", hint="e.g. https://example.com/_jongo/mcp") from None
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise Unreachable(f"--url must be an http(s) URL of an MCP endpoint, not {_origin(url)}", code="J517",
                           hint="e.g. https://example.com/_jongo/mcp")

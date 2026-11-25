@@ -93,7 +93,7 @@ that can be steered by anything it reads. The controls, by threat:
 | path traversal, links, special files, TOCTOU | `O_NOFOLLOW` + `dir_fd` walk, regular files only, same device | `_core.Root` |
 | command injection | argument lists only, declared programs pinned to absolute paths, `--` | `_core.run_program` |
 | local HTTP: browser, rebinding, LAN | 127.0.0.1 by default, Host check (`J471`) for every loopback spelling, Origin check, tokens (`J470` beyond loopback), `--scopes` bounding every principal, unauthenticated `/health` says only `{"ok": ...}` | `jongo/toolserver.py`, `McpServer._bounded` |
-| connection exhaustion (idle, trickling, crowding clients) | 64 connections at most and 8 per peer address (503 and close beyond, from the accept loop, no thread), header deadline 5 s (before authentication) and body deadline 30 s measured from the start, not per byte; many peers, bandwidth floods and TLS are a reverse proxy's job | `toolserver._http_server_classes` |
+| connection exhaustion (idle, trickling, crowding clients) | 64 connections at most and 8 per peer address (IPv6 by /64); one request per connection; a new connection over a cap evicts the oldest unauthenticated one (503 and close from the accept loop when there is none; authenticated connections are never evicted); header deadline 5 s (before authentication) and body deadline 30 s measured from the start, not per byte; many peers, bandwidth floods and TLS are a reverse proxy's job | `toolserver._http_server_classes` |
 | rug pull across versions | definitions digest, `tools.lock`, `--expect-digest` (`J472`) | `jongo/lockfile.py` |
 | exhaustion | per-tool timeout, output cap, concurrency cap, stdio line cap | `tools.run_limited` |
 | no record | the audit log (0600, O_APPEND, no values unless declared, never secrets) | `jongo/audit.py` |
@@ -169,3 +169,10 @@ body is refused; the wrapped-base64 redaction pass is linear; the lint catches k
 aliased `execute` and says it is best-effort. The per-peer cap keys IPv6 by /64; a secret split
 by `flush()` is still masked. Not redacted: `os.write(1/2)`, `sys.stdout.buffer`/`sys.stderr.buffer`,
 duplicated descriptors, C extensions, child processes.
+
+**Review round 4, serving and the CLI:** idle or anonymous connections from the same address as a
+real client (8 sockets from `127.0.0.1`) no longer lock it out: a new connection over a cap evicts
+the oldest connection that hasn't authenticated. The CLI's saved stdout is close-on-exec at
+descriptor 1024 or above, so a tool writing a forged envelope to descriptors 3-255 can't reach
+it (code that scans every descriptor still could). A malformed `--url` is `J517` (exit 2), not a
+traceback.
