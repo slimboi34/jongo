@@ -1,5 +1,102 @@
 # Changelog
 
+## 0.8.0 (2026-12-16)
+
+**Agents and swarms inside the app.** Until now Jongo spoke to models from the outside: `jongo
+context` and the MCP server hand the app to a coding agent. This release is the other
+direction. `app.agent()` declares a model-driven loop that runs in the server process and
+whose tools are the app's own `@server` functions; `app.swarm()` runs several agents on one
+job under one token budget. A tool call from a model goes through the door a browser call
+goes through, so an agent can do what the user it acts as can do and nothing more. Two
+providers are built in (the Anthropic Messages API, and any OpenAI-compatible chat-completions
+endpoint), both over `urllib`: still zero dependencies. Tests: 1087 → 1180 (`tests/test_agents.py`,
+`tests/test_swarm.py`, and the guide's own examples run as tests), all offline, passing
+forwards and in reversed file order on Python 3.13 and forwards on Python 3.10.
+
+Read before upgrading: nothing an app calls has changed. If you reached into
+`jongo.mcp.McpServer`, its private `_invoke` and `_failure` methods are now the module
+functions `invoke_function()` and `tool_failure()`. `jongo.describe(app)` has two new keys
+(`agents`, `swarms`), `jongo check --json` has two new counts, the `jongo_describe` MCP tool
+accepts two more sections, and `jongo doctor` has one more check (`agents`), which is `ok`
+for an app that declares none.
+
+### Added
+
+- **`app.agent(name, *, instructions, tools=(), model=None, handoffs=(), max_steps=8,
+  token_budget=None, description="", output=None, max_output_tokens=16000)`** returns an
+  `Agent`. `tools` takes `@server` functions (or their names) and other agents or swarms. The
+  model sees each tool's name, docstring and an input schema from the type hints, the ones
+  the MCP server shows. A wrong tool is an error where it is declared (`J430`, with "did you
+  mean").
+- **`agent.run(input, *, user=None, request=None, session=None, on_step=None)`** is a
+  synchronous call that returns a `RunResult`, a dict with attribute access: `output`,
+  `status` (`completed`, `step_limit`, `budget_exhausted`, `failed`), `agent`, `path`,
+  `steps`, `usage` (`steps`, `tool_calls`, `input_tokens`, `output_tokens`, `tree_tokens`),
+  and `error` when it did not complete. A run that reaches a limit returns what it has and says which
+  limit; `run()` raises only for a declaration it can't start from (`J430`, `J431`, `J432`).
+- **Tool calls are server function calls.** Arguments are validated against the hints (a
+  model parameter takes an id and receives the row, a `forms.Schema` is validated),
+  `login_required` and `admin_required` are enforced for the user the run acts as
+  (`request=`, or `user=`, or nobody), and `rate_limit=` is counted. A refused or failed call
+  goes back to the model as a tool error with its Jongo code and hint, never a traceback,
+  and the run carries on.
+- **Handoffs.** `handoffs=["billing"]` gives the model a `transfer_to_billing` tool; the
+  conversation carries over as text and `result.path` records the route. Handoffs count
+  against the same `max_steps` and budget.
+- **Agents as tools.** An agent or a swarm in `tools=` is called like a function, spends the
+  caller's budget, and nests at most `jongo.agents.MAX_DEPTH` (4) deep.
+- **Structured output.** `output=` takes a type `@server` could check (a `TypedDict`, a
+  dataclass, a `forms.Schema`, `list[int]`); the reply is parsed and validated, and the model
+  is asked again when it doesn't fit (`J436` if it never does).
+- **`app.swarm(name, shape=None, *, token_budget=None, concurrency=4, description="")`** and
+  its five shapes: `map(worker, items, reduce=, on_error="fail"|"skip")` with results in input
+  order, `parallel(agents, input, reduce=)`, `vote(agents, input, n=, judge=)` with a tally,
+  `refine(worker, critic, input, max_rounds=3)` and `orchestrate(planner, worker, input,
+  reduce=, max_tasks=8)`. One token budget covers the whole call, the workers, anything they
+  call, and the reduce or judge step. Workers are threads, at most `concurrency` at a time
+  (never more than 16). A worker that raises is a failed item with a `J435` error, not a dead
+  thread or a traceback. A swarm declared with a `shape` is itself callable, usable as a
+  tool, and exposable over MCP.
+- **Providers.** `model="claude-opus-5-5"` or `"anthropic/..."` speaks the Anthropic Messages
+  API; `"gpt-..."` or `"openai/..."` speaks OpenAI chat completions; `"ollama/..."` a local
+  Ollama; `app.agent_provider(name, provider)` registers anything else, including
+  `OpenAIProvider(base_url=...)` for vLLM or a gateway. There is no default model:
+  `model=None` reads `JONGO_AGENT_MODEL`, and without it the run is refused (`J431`). Keys
+  come from the environment only (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`), are never logged,
+  and are scrubbed from provider error text; a local base URL needs none. Requests have a
+  timeout (120 s), a response size cap (4 MiB), and are retried only on 429 and 5xx, at most
+  twice, with bounded backoff. Redirects are not followed.
+- **`jongo.testing.FakeModel`**, a scripted model: a list of replies, or a function of the
+  request. `FakeModel.tool(name, **arguments)` and `FakeModel.handoff(agent)` script tool
+  calls, `.calls` records what the model was sent. Every agent test and every example in the
+  guide runs on it, offline.
+- **Introspection.** `jongo context` and `jongo.describe(app)` list agents and swarms;
+  `jongo check` and start-up report a handoff to an undeclared agent (`J430`); `jongo doctor`
+  warns about an agent with no model or a provider with no key; `app.mcp(tools=[agent])`
+  exposes an agent or a declared-shape swarm as one MCP tool.
+- **Error codes `J430` to `J436`**, in `jongo explain` and guide §22.
+- **Docs.** Guide §27, "Agents and swarms inside the app", whose examples and shown values
+  are executed by the test suite; a README section; pattern 17, a help desk with an agent,
+  a `map` swarm and live progress, which runs offline and uses a real model when
+  `JONGO_AGENT_MODEL` is set.
+
+### Limits
+
+- A run is one synchronous call on the calling thread: no streaming of model output, no
+  async API, no background queue, no cancelling a run in flight, no resuming after a restart.
+  Progress is the `on_step` callback (the pattern broadcasts it on a channel).
+- Nothing is stored. A conversation is the `session=` list you keep.
+- `token_budget` has no default, is checked before each model call, and counts what the
+  provider reports (an estimate of four characters per token when it reports nothing). A
+  call in flight can pass it by that call's size; with parallel workers, by one call each.
+- Swarm workers are threads in one process, not processes or machines.
+- Messages are text: no images or files, no retrieval or embeddings, no built-in tools (no
+  web search, no code execution), and no tool-approval step.
+- The providers' own features (prompt caching, server-side fallbacks, reasoning controls)
+  are not modelled; `extra_body=` and `extra_headers=` pass them through.
+- The built-in providers have been tested against recorded request and response shapes, not
+  against the live services: no test touches the network.
+
 ## 0.7.1 (2026-11-22)
 
 **A machine-driven test of 0.7.0.** 0.7.0's fixes came from probing by hand; this release
