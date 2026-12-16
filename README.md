@@ -59,11 +59,11 @@ jongo dev    # → http://localhost:8000, reloads when you save
 - **[The guide](docs/guide.md)** — the long version: the request model, routing, components,
   every hook, server functions, the ORM, migrations, PostgreSQL, channels, auth, security,
   testing, deployment, exactly what compiles to the browser, a troubleshooting table, form
-  schemas, rate limits and sessions, OpenAPI and the MCP server.
-- **[Patterns](examples/patterns/)** — sixteen complete, runnable apps: CRUD, auth, search
+  schemas, rate limits and sessions, OpenAPI, the MCP server, and agents and swarms.
+- **[Patterns](examples/patterns/)** — seventeen complete, runnable apps: CRUD, auth, search
   as you type, pagination, optimistic UI, live chat, a live dashboard, modals with server
   validation, master-detail, uploads, background work, testing, deployment, shared
-  validation, agent tools, sessions and rate limits.
+  validation, agent tools, sessions and rate limits, agents and swarms.
 - **[Benchmarks](benchmarks/)** — against Django and FastAPI, with the harness and the
   caveats.
 - The docs site is itself a Jongo app: `jongo dev docs/docs_site.py --port 8790`.
@@ -467,6 +467,64 @@ surprises in a browser. From Python: `jongo.describe(app)`, `jongo.context(app)`
 `jongo.doctor(app)`, `jongo.status(app)`, `jongo.explain(code)`, `jongo.openapi(app)` and
 `jongo.json_schema(hint)`.
 
+## Agents and swarms
+
+The section above is about a model that writes the app. This one is a model that runs inside
+it. An agent is a model, its instructions, and the `@server` functions it may call:
+
+```python
+@server(login_required=True)
+def cancel_order(request, order: Order) -> dict:
+    """Cancel an order. Only for signed-in users."""
+    order.status = "cancelled"
+    order.save()
+    return order.to_dict()
+
+
+support = app.agent(
+    "support",
+    instructions="Help the customer with their order. Be brief.",
+    tools=[find_order, cancel_order],
+    model="claude-opus-5-5",            # or "gpt-5.6-terra", "ollama/llama3.3"; unset reads JONGO_AGENT_MODEL
+)
+
+
+@server(rate_limit="20/minute")
+def ask(request, question: str) -> dict:
+    result = support.run(question, request=request)      # acts as the user who asked
+    return {"answer": result.output, "status": result.status}
+```
+
+A tool call from the model goes through the door a browser call goes through: arguments are
+validated against the type hints, `login_required` and `admin_required` are enforced for the
+user the run acts as, rate limits are counted. A refused call goes back to the model as a tool
+error with its Jongo code and hint, so **an agent never has more authority than its user**,
+and a run with no user is anonymous.
+
+Every run is bounded (`max_steps`, `token_budget`, nesting depth) and returns a result that
+says how it ended: `completed`, `step_limit`, `budget_exhausted` or `failed`. Agents hand off
+to each other (`handoffs=["billing"]`) and call each other as tools (`tools=[researcher]`).
+
+A swarm runs several agents on one job under **one shared token budget** and a concurrency
+cap:
+
+```python
+crew = app.swarm("crew", token_budget=50_000, concurrency=4)
+
+crew.map(summariser, tickets, reduce=editor)            # one worker over many items, then combine
+crew.parallel([lawyer, engineer], question)             # several agents, one input
+crew.vote([a, b, c], question)                          # plurality, or judge=
+crew.refine(writer, critic, brief, max_rounds=3)        # draft, criticise, redraft
+crew.orchestrate(planner, worker, goal, reduce=editor)  # the planner writes the task list
+```
+
+Providers are the Anthropic Messages API and any OpenAI-compatible chat-completions endpoint
+(OpenAI, Ollama, vLLM, a gateway), spoken over the standard library: no SDK, still zero
+dependencies. Keys are read from the environment and never logged. `jongo.testing.FakeModel`
+scripts a model, so agent code is tested offline and deterministically.
+[Guide §27](docs/guide.md#27-agents-and-swarms-inside-the-app) is the full reference, with
+its limits; [the pattern](examples/patterns/17_agents_and_swarms.py) is a runnable help desk.
+
 ## CLI
 
 | Command | |
@@ -527,7 +585,8 @@ cd examples/todo && ../../.venv/bin/jongo dev
 
 ## Status
 
-Version 0.7 (see `CHANGELOG.md`). Known limits:
+Version 0.8 (see `CHANGELOG.md`). Known limits:
+- Agents and swarms: a run is one synchronous call in the server process (no streaming of model output, no background queue, no resuming after a restart), a conversation lasts as long as the `session` list you keep, token budgets are counted from what providers report (estimated when they report nothing), and swarm workers are threads. Guide §27 has the full list.
 - Rate limits and the login throttle count in each process's memory: exact with one worker, per worker with several, cleared by a restart.
 - Form schemas validate flat fields (no nested objects or lists).
 - The MCP server offers tools and resources over stdio and plain JSON-over-HTTP; it doesn't push (no server-sent stream, no prompts, no sampling).

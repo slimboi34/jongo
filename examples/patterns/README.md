@@ -1,6 +1,6 @@
 # Jongo patterns
 
-Sixteen complete, runnable apps — one per problem people actually hit. Each file is
+Seventeen complete, runnable apps — one per problem people actually hit. Each file is
 self-contained: copy it, run it, change it. Every one is exercised by the test suite
 (`tests/test_patterns.py`): each app is loaded, migrated, rendered and compiled, the
 behaviour a pattern teaches is checked (the safe redirect after sign-in, the newest chat
@@ -29,6 +29,7 @@ jongo dev examples/patterns/01_crud.py --port 8770
 | 14 | [Shared validation](14_shared_validation.py) | One `forms.Schema` checked in the browser and again on the server; `forms.Field` |
 | 15 | [Agent tools](15_agent_tools.py) | `app.mcp(tools=[...])`: server functions as MCP tools, and the OpenAPI document |
 | 16 | [Sessions and limits](16_sessions_and_limits.py) | "Where you're signed in", revoking a browser, the login throttle, `rate_limit=` |
+| 17 | [Agents and swarms](17_agents_and_swarms.py) | An agent whose tools are `@server` functions and act as the signed-in user, a `map` swarm under one token budget, live progress, `FakeModel` offline |
 
 ## The three rules these examples keep repeating
 

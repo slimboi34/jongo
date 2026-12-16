@@ -341,3 +341,123 @@ def test_the_readme_and_guide_agree_on_the_css_api():
     for path in (README, GUIDE):
         text = path.read_text()
         assert not re.search(r"(?<!global_)css\(\s*\"\"\"", text), f"{path.name} shows css() taking a string"
+
+
+# -- §27: every example in the agents section runs, offline, and shows what it says ---------
+
+
+def _agents_section() -> str:
+    text = GUIDE.read_text()
+    return text[text.index("## 27. Agents and swarms inside the app"):]
+
+
+def test_the_agents_section_examples_run_and_print_what_the_guide_says(monkeypatch):
+    """Each ```python block of §27 is executed in order, in one namespace.
+
+    A top-level expression followed by ``# value`` is evaluated and compared with the
+    value in the comment, so the outputs the guide shows are the outputs the code gives.
+    """
+    import ast
+
+    from jongo import agents, rpc
+
+    for name in ("JONGO_AGENT_MODEL", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "JONGO_ENV"):
+        monkeypatch.delenv(name, raising=False)
+
+    def refuse(url, headers, body, timeout):
+        raise AssertionError(f"a guide example tried to reach {url}")
+
+    monkeypatch.setattr(agents, "_http_post", refuse)
+    saved_functions = dict(rpc.SERVER_FUNCTIONS)
+    blocks = re.findall(r"```python\n(.*?)```", _agents_section(), re.S)
+    assert len(blocks) >= 20
+    namespace: dict = {"__name__": "guide_agents_section"}
+    checked = 0
+    try:
+        for block in blocks:
+            lines = block.splitlines()
+            for node in ast.parse(block).body:
+                source = ast.get_source_segment(block, node)
+                shown = re.search(r"\s{2,}# (.+)$", lines[node.end_lineno - 1][node.end_col_offset:])
+                if isinstance(node, ast.Expr) and shown:
+                    try:
+                        expected = ast.literal_eval(shown.group(1))
+                    except (ValueError, SyntaxError):
+                        expected = None
+                    else:
+                        code = compile(ast.Expression(node.value), "<guide>", "eval", dont_inherit=True)
+                        value = eval(code, namespace)  # noqa: S307 - our own docs
+                        assert value == expected, f"the guide says {source} is {shown.group(1)}; it is {value!r}"
+                        checked += 1
+                        continue
+                # The node itself, not its source segment: that would drop a decorator.
+                code = compile(ast.Module([node], type_ignores=[]), "<guide>", "exec", dont_inherit=True)
+                exec(code, namespace)  # noqa: S102 - our own docs
+            if "Order" in namespace:
+                db.migrate()
+                if not namespace["Order"].all().exists():
+                    namespace["Order"].create(item="lamp")  # "(Order 1 is a lamp.)"
+    finally:
+        rpc.SERVER_FUNCTIONS.clear()
+        rpc.SERVER_FUNCTIONS.update(saved_functions)
+    assert checked >= 45, f"only {checked} shown values were checked"
+
+
+def test_the_agents_section_documents_every_parameter_and_limit():
+    import inspect
+
+    from jongo import agents
+    from jongo.agents import Agent, Swarm
+    from jongo.testing import FakeModel
+
+    section = _agents_section()
+    for function in (Jongo.agent, Jongo.swarm, Agent.run, Swarm.map, Swarm.parallel, Swarm.vote, Swarm.refine,
+                     Swarm.orchestrate, FakeModel.__init__):
+        for name in inspect.signature(function).parameters:
+            if name in ("self", "options") or name.startswith("_"):
+                continue
+            assert re.search(rf"\b{name}\b", section), f"§27 never mentions {function.__qualname__}({name}=)"
+    for constant in ("MAX_DEPTH", "MAX_CONCURRENCY", "MAX_ITEMS", "MAX_TOOL_RESULT", "MAX_RESPONSE"):
+        value = getattr(agents, constant)
+        shown = f"{value:,}" if constant == "MAX_TOOL_RESULT" else "4 MiB" if constant == "MAX_RESPONSE" else str(value)
+        assert constant in section and shown in section, constant
+    assert agents.MAX_RESPONSE == 4 * 1024 * 1024 and agents.ANTHROPIC_VERSION in section
+    for variable in ("JONGO_AGENT_MODEL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
+                     "OPENAI_API_KEY", "OPENAI_BASE_URL", "OLLAMA_HOST"):
+        assert variable in section and variable in Path(agents.__file__).read_text()
+    for code in ("J430", "J431", "J432", "J433", "J434", "J435", "J436"):
+        assert code in section
+
+
+def test_the_agents_section_signatures_match_the_code():
+    import inspect
+
+    from jongo.agents import Agent, Swarm
+
+    section = _agents_section()
+
+    def shown(prefix: str) -> str:
+        block = re.search(r"```text\n(" + re.escape(prefix) + r".*?)```", section, re.S)
+        assert block, f"no signature block for {prefix}"
+        return " ".join(block.group(1).split())
+
+    def real(function, skip=()) -> str:
+        parts, star = [], False
+        for name, parameter in inspect.signature(function).parameters.items():
+            if name == "self" or name.startswith("_") or name in skip:
+                continue
+            if parameter.kind is parameter.KEYWORD_ONLY and not star:
+                parts.append("*")
+                star = True
+            if parameter.kind is parameter.VAR_KEYWORD:
+                parts.append("**" + name)
+            else:
+                parts.append(name if parameter.default is parameter.empty else f"{name}={parameter.default!r}")
+        return ", ".join(parts).replace("'", '"')
+
+    everywhere = ("user", "request", "on_step")
+    assert shown("app.agent(") == f"app.agent({real(Jongo.agent)})"
+    assert shown("app.swarm(") == f"app.swarm({real(Jongo.swarm)})"
+    assert shown("agent.run(") == f"agent.run({real(Agent.run)})"
+    for shape in ("map", "parallel", "vote", "refine", "orchestrate"):
+        assert shown(f"swarm.{shape}(") == f"swarm.{shape}({real(getattr(Swarm, shape), everywhere)})"

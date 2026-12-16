@@ -7,7 +7,7 @@ it holds state like any single-page app. From the browser you call a server func
 plain `await`.
 
 This guide is the long version. The [README](../README.md) is the short one, and
-[examples/patterns](../examples/patterns/) has sixteen runnable apps.
+[examples/patterns](../examples/patterns/) has seventeen runnable apps.
 
 - [1. Install and first app](#1-install-and-first-app)
 - [2. The mental model](#2-the-mental-model)
@@ -35,6 +35,7 @@ This guide is the long version. The [README](../README.md) is the short one, and
 - [24. Rate limits and revocable sessions](#24-rate-limits-and-revocable-sessions)
 - [25. OpenAPI and JSON Schema](#25-openapi-and-json-schema)
 - [26. MCP: the app as tools for a coding agent](#26-mcp-the-app-as-tools-for-a-coding-agent)
+- [27. Agents and swarms inside the app](#27-agents-and-swarms-inside-the-app)
 
 ---
 
@@ -923,6 +924,10 @@ syntax. Both say the same three things: run `jongo context` before you start, ru
 From Python, `jongo.describe(app)` returns the map as a dict and `jongo.context(app)` the
 Markdown; both are what the commands print.
 
+All of this is about an agent that works *on* the app. An agent that runs *in* the app, a
+model calling its `@server` functions on behalf of a signed-in user, is
+[§27](#27-agents-and-swarms-inside-the-app).
+
 **The app is a set of tools.** `jongo mcp` serves all of the above to an agent as MCP tools,
 together with one tool per `@server` function, so the agent can call the app it is working on
 instead of guessing at it ([§26](#26-mcp-the-app-as-tools-for-a-coding-agent)). The same type
@@ -1473,7 +1478,9 @@ so the agent can read the code, call `jongo_explain`, and try again.
 **Which functions are exposed.** `jongo mcp` runs on your machine as you, and exposes every
 `@server` function the app defines. `app.mcp()` exposes only the functions you pass;
 `tools="all"` is there, and it is a decision: everything the browser can call, an agent
-holding the token can call.
+holding the token can call. The list also takes an agent or a swarm the app declares
+([§27](#27-agents-and-swarms-inside-the-app)), which then shows as one tool; `"all"` never
+includes them.
 
 **Who a call runs as.** Anonymous by default, so `login_required` functions answer `J208`.
 `act_as` (a user, or a function of the request) or `jongo mcp --user NAME` chooses a user.
@@ -1503,3 +1510,715 @@ server answers protocol revisions 2024-11-05 to 2025-11-25, and offers tools and
 
 [15_agent_tools.py](../examples/patterns/15_agent_tools.py) mounts the endpoint and shows the
 tool list an agent sees.
+
+---
+
+## 27. Agents and swarms inside the app
+
+[§26](#26-mcp-the-app-as-tools-for-a-coding-agent) hands the app to an agent outside it. This
+section is the other direction: a model-driven loop that runs inside the server process and
+calls the app. An **agent** is a model, its instructions, and the `@server` functions it may
+call. A **swarm** runs several agents on one job, under one token budget.
+
+The mental model is three sentences. A tool is a `@server` function, so everything
+[§7](#7-server-functions) says about a call from the browser is true of a call from a model.
+A run is an ordinary synchronous Python call that returns a dict. Every run is bounded, and a
+run that reaches a bound returns what it has and says which bound it was.
+
+### A first agent
+
+```python
+from jongo import Jongo, db, server
+from jongo.testing import FakeModel
+
+app = Jongo(__name__)
+
+
+class Order(db.Model):
+    item = db.Text(max_length=100)
+    status = db.Text(max_length=20, default="open")
+
+
+@server
+def find_order(order: Order) -> dict:
+    """Look an order up by its id."""
+    return order.to_dict()
+
+
+@server(login_required=True)
+def cancel_order(request, order: Order) -> dict:
+    """Cancel an order. Only for signed-in users."""
+    order.status = "cancelled"
+    order.save()
+    return order.to_dict()
+```
+
+`FakeModel` is a scripted stand-in for a model, so the examples in this section run as
+written, offline. In an app, `model=` names a real one (`"claude-opus-5-5"`), or is left
+out and read from `JONGO_AGENT_MODEL`; see [Models and providers](#models-and-providers).
+Here the script says: call `find_order`, then answer. (Order 1 is a lamp.)
+
+```python
+support = app.agent(
+    "support",
+    instructions="Answer questions about orders. Look the order up before you answer.",
+    tools=[find_order, cancel_order],
+    model=FakeModel([FakeModel.tool("find_order", order=1), "Order 1 is a lamp, and it is open."]),
+)
+
+result = support.run("What is order 1?")
+result.output                         # 'Order 1 is a lamp, and it is open.'
+result.status                         # 'completed'
+[s["type"] for s in result.steps]     # ['model', 'tool', 'model']
+result.usage["tool_calls"]            # 1
+```
+
+From the browser it is a server function like any other, and the component awaits it:
+
+```python
+@server(rate_limit="20/minute")
+def ask(request, question: str) -> dict:
+    result = support.run(question, request=request)
+    return {"answer": result.output, "status": result.status}
+
+# in a @component event handler:   reply = await ask(draft.value)
+```
+
+Put a `rate_limit=` on a function like `ask`: each call spends tokens.
+
+### What a tool call goes through
+
+The model sees each tool's name, its docstring as the description, and an input schema
+generated from the type hints by `jongo.schema.function_schema` — what
+[§26](#26-mcp-the-app-as-tools-for-a-coding-agent) shows an MCP client, from the same code.
+When the model calls a tool, the call goes through the door a browser call goes through:
+
+- Arguments are validated against the hints. A model parameter (`order: Order`) takes the
+  row's id and receives the row; a `forms.Schema` parameter is validated.
+- `login_required` and `admin_required` are enforced for **the user the run acts as**.
+- `rate_limit=` is counted.
+
+A call that fails does not raise and does not end the run. It goes back to the model as a
+tool error carrying the Jongo code and hint, and the model carries on:
+
+```python
+careless = app.agent(
+    "careless",
+    instructions="Cancel what you are asked to cancel.",
+    tools=[find_order, cancel_order],
+    model=FakeModel([FakeModel.tool("find_order", order="one"),        # wrong type
+                     FakeModel.tool("cancel_order", order=1),          # nobody is signed in
+                     "I can't cancel it: you need to sign in."]),
+)
+result = careless.run("Cancel order 1")
+result.status                                                     # 'completed'
+[s["code"] for s in result.steps if s["type"] == "tool"]          # ['J403', 'J208']
+Order.get(id=1).status                                            # 'open'
+```
+
+The second refusal is the important one. **An agent never has more authority than the user
+it runs as.** Who that is:
+
+| Call | The run acts as |
+|---|---|
+| `agent.run(text)` | nobody: `login_required` tools answer `J208` |
+| `agent.run(text, request=request)` | `request.user`; tools that take `request` receive this request |
+| `agent.run(text, user=user)` | `user`, with a stand-in request from this machine (for a job with no browser behind it) |
+
+Passing both is refused (`J430`). The same user applies all the way down: to an agent this
+one hands off to, to agents it uses as tools, to every worker of a swarm.
+
+When the app's own code raises inside a tool, the model is told what a browser would be
+told: `[J407] Server error` in production, the exception's message in dev mode, and never a
+traceback. The traceback is in the log and in `jongo status`.
+
+Whatever the model writes is untrusted text. It is never evaluated, and rendering
+`result.output` in a page escapes it as any string is escaped
+([§14](#14-security)). Treat it as you would treat text typed by a stranger: don't pass
+it to `raw()`, and don't let a tool do something on the model's word that the signed-in user
+couldn't do themselves. The authority rule above is what makes a prompt-injected model no
+more dangerous than its user.
+
+### `app.agent()`
+
+```text
+app.agent(name, *, instructions, tools=(), model=None, handoffs=(), max_steps=8,
+          token_budget=None, description="", output=None, max_output_tokens=16000)
+```
+
+| Parameter | Meaning |
+|---|---|
+| `name` | Letters, digits and underscores, starting with a letter, at most 40 characters. Unique among the app's agents and swarms. |
+| `instructions` | The system prompt. |
+| `tools` | `@server` functions (the objects, or their names as strings), and other agents or swarms ([Agents as tools](#agents-as-tools)). Checked here: anything else is `J430`. |
+| `model` | A model string, a provider object, or `None` to read `JONGO_AGENT_MODEL` when the agent runs. |
+| `handoffs` | Agents, or their names, this agent may hand the conversation to ([Handoffs](#handoffs)). |
+| `max_steps` | The most model calls one run makes. |
+| `token_budget` | The most tokens (input plus output) one run may use, including everything under it. `None`: no limit of its own. |
+| `description` | What the agent is for, shown to an agent that can call it or hand off to it, and to MCP clients. |
+| `output` | A type the final answer must match ([Structured output](#structured-output)). |
+| `max_output_tokens` | The cap on a single model reply. |
+
+Declaring an agent calls nothing and needs no key. A tool that is not a `@server` function
+fails at the declaration, with the nearest name when there is one:
+
+```python
+from jongo.errors import JongoError
+
+try:
+    app.agent("typo", instructions="...", tools=["find_ordr"])
+except JongoError as exc:
+    problem = exc
+problem.code                          # 'J430'
+problem.hint.split("?")[0]            # "did you mean 'find_order'"
+```
+
+### `agent.run()` and the result
+
+```text
+agent.run(input, *, user=None, request=None, session=None, on_step=None)
+```
+
+It returns a `RunResult`: a `dict` (so a `@server` function can return it as it is) whose
+keys also read as attributes.
+
+| Key | Value |
+|---|---|
+| `output` | The final answer: text, or data when the agent has `output=`. |
+| `status` | `completed`, `step_limit`, `budget_exhausted` or `failed`. `result.ok` is true for `completed`. |
+| `agent` | The agent that gave the answer (after a handoff, not the one you called). |
+| `path` | The handoff chain, starting with the agent you called. |
+| `steps` | One dict per step, in order: `{"type": "model", "agent", "model", "input_tokens", "output_tokens", "tool_calls", "stop", "ms"}`, `{"type": "tool", "agent", "tool", "ok", "ms"}` (plus `"code"` when it failed), `{"type": "handoff", "agent", "to", "ms"}`. |
+| `usage` | `steps` (model calls), `tool_calls`, `input_tokens` and `output_tokens` for this run's own model calls, and `tree_tokens`: every token spent under this run, nested agents included. |
+| `error` | Only when `status` is not `completed`: `{"code", "message", "hint"}`. |
+| `ms` | Wall-clock time. |
+
+| Status | When | `output` |
+|---|---|---|
+| `completed` | The model gave a final answer. | the answer |
+| `step_limit` | `max_steps` model calls were made without one (`J434`). | the last text the model wrote, possibly empty |
+| `budget_exhausted` | A token budget was used up (`J434`). | the same |
+| `failed` | The provider request failed or the model declined (`J433`), or a reply was cut off at `max_output_tokens` (`J434`). | the same |
+
+`run()` raises only for what is wrong before any model is called: an agent with no model
+(`J431`), a provider with no key (`J432`), a wrong argument or an undeclared handoff
+(`J430`). Nothing a model or a provider does during the run raises; it is in the result.
+
+```python
+looper = app.agent("looper", instructions="...", tools=[find_order], max_steps=3,
+                   model=FakeModel(lambda call: FakeModel.tool("find_order", order=1)))
+result = looper.run("go")
+result.status                         # 'step_limit'
+result.usage["steps"]                 # 3
+result.error["code"]                  # 'J434'
+```
+
+**Conversations.** A run starts a fresh conversation unless you pass `session=`, a list the
+run reads and appends to. Pass the same list again to continue. It holds plain JSON-able
+dicts, so it can be kept in a `db.JSON` field; it is too big for the cookie session.
+
+```python
+memory = app.agent("memory", instructions="...", model=FakeModel(["Hello Ann.", "Your name is Ann."]))
+conversation = []
+memory.run("I am Ann.", session=conversation)
+memory.run("What is my name?", session=conversation).output      # 'Your name is Ann.'
+[m["role"] for m in conversation]                                # ['user', 'assistant', 'user', 'assistant']
+```
+
+Nothing trims a session: a long one costs more input tokens on every call, and eventually
+the model's context window refuses it (a `failed` run, `J433`).
+
+### Structured output
+
+With `output=` the final answer must be JSON matching a type: anything a `@server` parameter
+may be annotated with (`dict`, `list[str]`, a dataclass, a `TypedDict`, a `Literal`). The
+schema is appended to the instructions, the answer is parsed (JSON inside a code fence or
+surrounded by prose is found) and checked the way a server function argument is, and
+`result.output` is the data. An answer that doesn't parse or doesn't match goes back to the
+model with the reason, and it tries again; `max_steps` bounds the retries.
+
+```python
+from typing import Literal, TypedDict
+
+
+class Triage(TypedDict):
+    team: Literal["billing", "shipping"]
+    urgent: bool
+
+
+triage = app.agent("triage", instructions="Route the ticket.", output=Triage,
+                   model=FakeModel(["Billing, I think.", '{"team": "billing", "urgent": false}']))
+result = triage.run("I was charged twice")
+result.output                         # {'team': 'billing', 'urgent': False}
+result.usage["steps"]                 # 2
+```
+
+### Handoffs
+
+Each name in `handoffs` becomes a tool `transfer_to_<name>`. When the model calls it, that
+agent becomes the active one: its instructions, its tools, its model. The conversation is
+carried over as text: user and assistant turns word for word, each tool call and its result
+as a one-line note in the turn that made it, and a last line saying who handed over to whom.
+(The next agent may have different tools and a different provider, so the structured tool
+calls would mean nothing to it.)
+
+```python
+front = app.agent("front", instructions="Send refund questions to billing.", handoffs=["billing"],
+                  model=FakeModel([FakeModel.handoff("billing")]))
+billing = app.agent("billing", instructions="Handle refunds.", description="Refunds and invoices.",
+                    model=FakeModel(["I've refunded the lamp."]))
+result = front.run("Refund order 1, please")
+result.output                         # "I've refunded the lamp."
+result.agent                          # 'billing'
+result.path                           # ['front', 'billing']
+```
+
+A handoff may name an agent declared further down the file, which is what lets two agents
+hand off to each other. So a name that matches no agent can't be refused at the declaration;
+it is refused at start-up under `jongo dev` and `jongo run`, by `jongo check`, by
+`jongo doctor`, and before a run (`J430`, with the nearest name).
+
+Handoffs are bounded by the run they happen in: `max_steps` and `token_budget` are those of
+the agent you called, and every model call counts whichever agent makes it, so two agents
+that hand back and forth stop at `max_steps`. One handoff per turn: a second
+`transfer_to_...` in the same reply is refused to the model (`J436`).
+
+### Agents as tools
+
+Put an agent in another agent's `tools` and it becomes a tool that takes one argument,
+`input`. The supervisor's model writes the task; the worker runs it in a fresh conversation
+and its answer is the tool result. The worker runs as the same user, and under the
+supervisor's budget.
+
+```python
+researcher = app.agent("researcher", instructions="Look things up.", description="Finds facts about orders.",
+                       tools=[find_order], model=FakeModel([FakeModel.tool("find_order", order=1), "It is a lamp."]))
+manager = app.agent("manager", instructions="Delegate, then answer.", tools=[researcher], token_budget=10_000,
+                    model=FakeModel([FakeModel.tool("researcher", input="What is order 1?"), "Order 1 is a lamp."]))
+result = manager.run("Tell me about order 1")
+result.output                         # 'Order 1 is a lamp.'
+result.usage["input_tokens"]          # 20
+result.usage["tree_tokens"]           # 60
+```
+
+`FakeModel` reports 10 input and 5 output tokens a call unless told otherwise: the manager's
+two calls are its own 30 tokens, and the researcher's two calls bring the tree to 60.
+
+The difference from a handoff: a handoff gives the conversation away, a tool call gets an
+answer back. A worker that does not finish (its own `max_steps`, the shared budget) is a
+tool error to the supervisor (`J434`), with whatever the worker had produced.
+
+Nesting is bounded: the run you start is depth 1, and an agent (or a swarm) used as a tool
+runs one deeper, to at most `jongo.agents.MAX_DEPTH` (4). A call that would go deeper is
+refused to the model (`J434`). Several tool calls in one model reply run one after another,
+in order.
+
+### Swarms
+
+```text
+app.swarm(name, shape=None, *, token_budget=None, concurrency=4, description="", **options)
+```
+
+A swarm is a budget, a concurrency cap and five methods, one per shape of work.
+
+- **One budget for the whole tree.** `token_budget` bounds one call of a swarm method:
+  every worker, every agent a worker uses as a tool, and the reduce, judge and critic steps
+  count against the same number. Each call starts with the full budget.
+- **A concurrency cap.** Workers run on threads, at most `concurrency` at a time, and never
+  more than `jongo.agents.MAX_CONCURRENCY` (16) whatever is asked. The call returns when
+  they have all finished; no thread outlives it.
+- **Every method** takes `user=`/`request=` (who the agents act as, as for `agent.run`),
+  `on_step=`, and returns a `RunResult` with `output`, `status`, `swarm`, `shape`,
+  `results`, `failures`, `usage`, `ms`, and `error` when it didn't complete.
+
+`results` has one entry per agent run: `{"index", "role", "agent", "status", "output",
+"usage", "ms"}`, plus `"error"` for one that didn't complete. Workers come first, in input
+order whatever order they finished in; `role` is `worker`, `voter`, `reduce`, `judge`,
+`critic` or `planner`. `failures` is the entries that did not complete. `usage` counts the
+whole tree: `runs` (agent runs), `steps` (model calls), `tool_calls`, `input_tokens`,
+`output_tokens`, `tree_tokens`.
+
+The budget is checked before each model call, and a reply is never allowed more output
+tokens than the budget has left. So a budget can be overrun only by the input tokens of
+calls that had already started when it ran out: at most one call for a single agent, at most
+`concurrency` calls in a swarm. When it runs out, workers that have not started are not
+started, the reduce or judge step is not run, and `status` is `budget_exhausted`.
+
+The swarm examples script `FakeModel` with a function of the request instead of a list,
+because workers call the model in no fixed order.
+
+#### map: one worker over many items
+
+```text
+swarm.map(worker, items, *, reduce=None, prompt=None, concurrency=None, on_error="fail")
+```
+
+```python
+summariser = app.agent("summariser", instructions="Summarise the ticket in one line.",
+                       model=FakeModel(lambda call: "Summary: " + call["input"]))
+editor = app.agent("editor", instructions="Write a digest from the summaries.",
+                   model=FakeModel(lambda call: f"A digest of {call['input'].count('Summary:')} tickets."))
+desk = app.swarm("desk", token_budget=100_000, concurrency=4)
+
+tickets = ["printer on fire", "password reset", "invoice wrong"]
+result = desk.map(summariser, tickets)
+result.output                         # ['Summary: printer on fire', 'Summary: password reset', 'Summary: invoice wrong']
+result.usage["runs"]                  # 3
+
+result = desk.map(summariser, tickets, reduce=editor)
+result.output                         # 'A digest of 3 tickets.'
+result.usage["tree_tokens"]           # 60
+```
+
+Each item is one worker run in a fresh conversation. A string item is the worker's input as
+it is; anything else is sent as JSON. `prompt="Summarise this:\n{item}"` wraps each item.
+Without `reduce`, `output` is the list of worker outputs in input order, `None` where a
+worker did not complete. With `reduce`, that agent receives every completed result (as
+`Results:` followed by `[1] <item>` and the output, numbered by input position) and its
+answer is the output. One call takes at most `jongo.agents.MAX_ITEMS` (200) items (`J435`).
+
+`on_error` decides what one worker's failure means:
+
+| | `"fail"` (the default) | `"skip"` |
+|---|---|---|
+| A worker fails or hits its step limit | Workers not yet started are cancelled (`status: "cancelled"`), running ones finish, `reduce` is not run, the swarm's `status` is `failed` (`J435`, naming the worker). | The others carry on; it is listed in `failures`; `reduce` sees only what completed. |
+| No worker completes | `failed` | `failed` (`J435`) |
+
+```python
+def moody(call):
+    if "password" in call["input"]:
+        raise TimeoutError("the model host did not answer")
+    return "Summary: " + call["input"]
+
+flaky = app.agent("flaky", instructions="...", model=FakeModel(moody))
+result = desk.map(flaky, tickets, on_error="skip")
+result.status                                   # 'completed'
+result.output                                   # ['Summary: printer on fire', None, 'Summary: invoice wrong']
+[f["index"] for f in result.failures]           # [1]
+result.failures[0]["error"]["code"]             # 'J433'
+desk.map(flaky, tickets).status                 # 'failed'
+```
+
+Nothing a worker does leaves its thread. An exception in a worker becomes that entry's
+`error`; it is not raised into the request, it does not stop the server, and in production
+its message is `Server error` (the traceback is in `jongo status`).
+
+#### parallel: several agents, one input
+
+```text
+swarm.parallel(agents, input, *, reduce=None, concurrency=None, on_error="fail")
+```
+
+```python
+security = app.agent("security", instructions="Review for security.", model=FakeModel(lambda call: "No injection."))
+style = app.agent("style", instructions="Review for style.", model=FakeModel(lambda call: "Two long lines."))
+result = desk.parallel([security, style], "def f(x): return x")
+result.output                         # {'security': 'No injection.', 'style': 'Two long lines.'}
+```
+
+Different agents, the same input, all at once. `output` is `{agent name: output}` for the
+ones that completed, or the `reduce` agent's answer (it receives the input and every answer
+under its agent's name). The agents must be different; to run one agent several times, use
+`vote`.
+
+#### vote: ask several, settle on one
+
+```text
+swarm.vote(agents, input, *, n=None, judge=None, concurrency=None)
+```
+
+`agents` is a list of agents, or one agent asked `n` times (3 if you don't say).
+
+```python
+def opinion(answer):
+    return FakeModel(lambda call: answer)
+
+voters = [app.agent("v1", instructions="...", model=opinion("Billing.")),
+          app.agent("v2", instructions="...", model=opinion("shipping")),
+          app.agent("v3", instructions="...", model=opinion("  billing"))]
+result = desk.vote(voters, "Which team owns this ticket?")
+result.output                         # 'Billing.'
+result.tally                          # [{'answer': 'Billing.', 'votes': 2, 'voters': [0, 2]}, {'answer': 'shipping', 'votes': 1, 'voters': [1]}]
+result.tie                            # False
+```
+
+Without a judge the answer given most often wins. Answers are compared after collapsing
+whitespace, dropping surrounding quotes and closing punctuation, and ignoring case; the
+winner is reported as its first voter wrote it. A tie goes to the tied answer whose first
+voter comes first in the list, and `tie` is true. This suits short answers (a label, yes or
+no, a number); two paragraphs that mean the same thing are two different answers.
+
+With `judge=`, that agent receives the question and every distinct answer with its vote
+count, and its reply is the `output`; `tally` and `winner` still report the count.
+
+A voter that does not complete is left out and listed in `failures`. If none completes the
+result is `failed` (`J435`).
+
+#### refine: a worker and a critic
+
+```text
+swarm.refine(worker, critic, input, *, max_rounds=3)
+```
+
+```python
+writer = app.agent("writer", instructions="Write release notes.", model=FakeModel(
+    lambda call: "Fixed the login bug (#12)." if "Reviewer feedback" in call["input"] else "Fixed stuff."))
+reviewer = app.agent("reviewer", instructions="Review release notes.", model=FakeModel(
+    lambda call: '{"pass": true}' if "#12" in call["input"] else '{"pass": false, "feedback": "Say what was fixed."}'))
+result = desk.refine(writer, reviewer, "Write the release note for the login fix")
+result.output                         # 'Fixed the login bug (#12).'
+result.passed                         # True
+[(r["round"], r["pass"], r["feedback"]) for r in result.rounds]   # [(1, False, 'Say what was fixed.'), (2, True, None)]
+```
+
+Each round the worker drafts and the critic reviews. The critic is sent the task and the
+draft and asked for JSON: `{"pass": true}`, or `{"pass": false, "feedback": "..."}`. Only an
+explicit JSON `true` passes; a reply that isn't that JSON counts as not passed, with the
+reply itself as the feedback. The worker's next round gets the task, its previous draft and
+the feedback. Rounds don't share a conversation.
+
+`output` is the last draft. `status` is `completed` when a draft passed and `step_limit`
+when `max_rounds` ran out first (`J434`); `passed` says which without reading the status.
+
+#### orchestrate: plan, fan out, combine
+
+```text
+swarm.orchestrate(planner, worker, input, *, reduce=None, max_tasks=8, concurrency=None, on_error="fail")
+```
+
+```python
+planner = app.agent("planner", instructions="Split the job.", model=FakeModel(
+    lambda call: '["the price of plan A", "the price of plan B"]'))
+looker = app.agent("looker", instructions="Find one fact.", model=FakeModel(lambda call: "Found: " + call["input"]))
+result = desk.orchestrate(planner, looker, "Compare our two plans")
+result.plan                           # ['the price of plan A', 'the price of plan B']
+result.output                         # ['Found: the price of plan A', 'Found: the price of plan B']
+```
+
+The planner is asked for a JSON list of subtasks (strings), of which at most `max_tasks` are
+used. They are mapped over `worker` exactly as `map` does, and `reduce`, if given, receives
+the original task and every result. A plan that is not a JSON list of non-empty strings
+fails the run (`J436`); `{"subtasks": [...]}` is accepted.
+
+#### A swarm as one callable
+
+Name the shape and its agents when you declare the swarm, and the swarm is one thing you can
+call, give to an agent as a tool, or expose over MCP:
+
+```python
+panel = app.swarm("panel", "vote", agents=voters, description="Asks three reviewers which team owns a ticket.")
+panel.run("Which team owns this ticket?").output      # 'Billing.'
+
+lead = app.agent("lead", instructions="Ask the panel, then answer.", tools=[panel], token_budget=5_000,
+                 model=FakeModel([FakeModel.tool("panel", input="Which team?"), "Billing owns it."]))
+lead.run("Who owns ticket 7?").usage["tree_tokens"]   # 75
+```
+
+`run(input)` takes the task text, or the list of items for a `"map"` swarm. As a tool, a
+swarm counts against the calling agent's budget as well as its own. A swarm declared
+without a shape has only its methods; using it as a tool is `J430`.
+
+### Models and providers
+
+No model is built into Jongo, and there is no default. An agent's model is its `model=`, or
+`JONGO_AGENT_MODEL` when that is `None`; with neither, a run raises `J431`.
+
+| `model=` | Provider | Needs |
+|---|---|---|
+| `"claude-opus-5-5"`, `"anthropic/claude-haiku-5-5"` | The Anthropic Messages API | `ANTHROPIC_API_KEY` |
+| `"gpt-5.6-terra"`, `"openai/gpt-5.6-terra"` | OpenAI chat completions | `OPENAI_API_KEY` |
+| `"ollama/llama3.3"` | A local Ollama's OpenAI-compatible endpoint | nothing; `OLLAMA_HOST` if it isn't `localhost:11434` |
+| `"name/model-id"` | Whatever `app.agent_provider("name", ...)` registered | up to the provider |
+| a provider object or function | Itself | up to the provider |
+
+A bare id picks a provider only if it starts with `claude-` or `gpt-`; anything else needs
+the `provider/` prefix. The model ids above are examples that exist as this is written;
+Jongo passes the id through and knows nothing about particular models.
+
+| Variable | Read by | Meaning |
+|---|---|---|
+| `JONGO_AGENT_MODEL` | every agent with `model=None` | the model string |
+| `ANTHROPIC_API_KEY` | the Anthropic provider | sent as `x-api-key` |
+| `ANTHROPIC_AUTH_TOKEN` | the Anthropic provider | used when there is no API key; sent as a bearer token |
+| `ANTHROPIC_BASE_URL` | the Anthropic provider | instead of `https://api.anthropic.com` |
+| `OPENAI_API_KEY` | the OpenAI provider | sent as a bearer token |
+| `OPENAI_BASE_URL` | the OpenAI provider | instead of `https://api.openai.com/v1` |
+| `OLLAMA_HOST` | `ollama/...` | instead of `http://localhost:11434` |
+
+Keys come from the environment and from nowhere else: no provider takes a key as an
+argument, so one can't be committed in `app.py`. A key is never logged, never put in a
+result, and is replaced by `***` if a provider echoes it in an error. A key is not sent
+over plain `http` to any host but this machine (`J432`), and a redirect is not followed.
+
+**Any OpenAI-compatible server** (vLLM, llama.cpp, a gateway):
+
+```python
+from jongo.agents import AnthropicProvider, OpenAIProvider
+
+app.agent_provider("local", OpenAIProvider(base_url="http://localhost:8000/v1"))
+helper = app.agent("helper", instructions="...", model="local/qwen3")
+```
+
+A base URL on `localhost` or `127.0.0.1` needs no key. Any other host needs one, in
+`OPENAI_API_KEY` or the variable named by `key_env=`, over `https`.
+
+**What the built-in providers send.** Both use only the standard library (`urllib`), one
+request per model call, no streaming. Each takes `timeout=` (seconds for a request, default
+120), `retries=` (default 2, at most 5), `extra_body=` and `extra_headers=`:
+
+```python
+app.agent_provider("quick", AnthropicProvider(timeout=30, extra_body={"output_config": {"effort": "low"}}))
+sorter = app.agent("sorter", instructions="...", model="quick/claude-haiku-5-5")
+```
+
+- A request is retried only on HTTP 429 and 5xx, after `Retry-After` if the provider sent
+  one and otherwise 0.5 s doubling, never more than 8 s at a time. Timeouts and other
+  statuses are not retried. After the retries the run is `failed` (`J433`), with the HTTP
+  status and the provider's message.
+- A response larger than `jongo.agents.MAX_RESPONSE` (4 MiB) is refused (`J433`).
+- The Anthropic provider sends `anthropic-version: 2026-10-21`, the system prompt, the
+  messages, the tools and `max_tokens`. It sends no sampling parameters and no `thinking`
+  field, so each model runs with its own defaults; set anything else with `extra_body`. A
+  reply is sent back to the same model exactly as it arrived, thinking blocks included. A
+  reply with `stop_reason: "refusal"` fails the run (`J433`); Jongo does not turn on a
+  server-side fallback model, which you can do with `extra_body`/`extra_headers`.
+- The OpenAI provider sends `POST {base}/chat/completions` with `tools` as functions. The
+  cap is sent as `max_completion_tokens` to `api.openai.com` and as `max_tokens` to any
+  other base URL. Tool arguments that aren't valid JSON go back to the model as `J436`.
+- A provider that reports no token usage (some local servers) is counted at four characters
+  a token, so a budget still bounds it.
+
+**A provider of your own** is a function of the request, or an object with
+`complete(request)`:
+
+```python
+from jongo.agents import ModelReply
+
+
+def shout(request):
+    """request: model, system, messages, tools, max_tokens, agent."""
+    last = request["messages"][-1]["content"]
+    return ModelReply(last.upper(), input_tokens=len(last), output_tokens=len(last))
+
+
+app.agent_provider("shout", shout)
+loud = app.agent("loud", instructions="...", model="shout/v1")
+loud.run("hello").output              # 'HELLO'
+```
+
+`messages` is a list of `{"role": "user", "content": str}`, `{"role": "assistant",
+"content": str, "tool_calls": [{"id", "name", "arguments"}]}` and `{"role": "tool",
+"tool_call_id", "name", "content": str, "is_error": bool}`; `tools` is a list of `{"name",
+"description", "input_schema"}`. Return a `ModelReply(text, tool_calls, input_tokens=,
+output_tokens=, stop=)`, a dict with those keys, or a string. If it raises, the run is
+`failed` (`J433`).
+
+### Testing with `FakeModel`
+
+`jongo.testing.FakeModel(replies, tokens=(10, 5))` is a provider that says what you wrote,
+so tests are offline and exact.
+
+| A reply | Is |
+|---|---|
+| `"text"` | a final answer |
+| `FakeModel.tool("name", arg=value)` | a call to that tool |
+| `FakeModel.handoff("agent")` | a call to `transfer_to_agent` |
+| a list of the two above | several tool calls in one turn |
+| a dict (`{"text": ..., "stop": "max_tokens"}`) | a reply with the fields `ModelReply` takes |
+| an exception instance | raised, as a provider that fails |
+
+`replies` is a list, used one reply per model call in order, or a function of the request,
+which receives the provider's request dict plus `input` (the latest user message). Use a
+function for swarms. `model.calls` records every request, so a test can assert on what the
+model was shown: `model.calls[0]["system"]`, `["tools"]`, `["messages"]`. When a list runs
+out the run fails (`J433`): a test that makes more model calls than it scripted says so.
+
+```python
+script = FakeModel([FakeModel.tool("find_order", order=1), "It is a lamp."])
+tested = app.agent("tested", instructions="Be brief.", tools=[find_order], model=script)
+tested.run("What is order 1?").ok                    # True
+script.calls[0]["tools"][0]["name"]                  # 'find_order'
+script.calls[1]["messages"][-1]["role"]              # 'tool'
+```
+
+To test code that names a real model, register the fake under the provider's name:
+`app.agent_provider("anthropic", FakeModel([...]))` replaces the built-in one for that app.
+
+### Progress in the browser
+
+There is no streaming: a run returns when it is done. For progress, `on_step=` is called
+with each step dict as it finishes (from the thread doing the work, so from several threads
+in a swarm), and [`broadcast`](#12-real-time-channels) does the rest:
+
+```python
+from jongo import broadcast
+
+
+@app.channel("progress:<key>")
+def progress_channel(request, key):
+    return True
+
+
+@server(rate_limit="5/minute")
+def digest(request, key: str) -> dict:
+    result = desk.map(summariser, tickets, reduce=editor, request=request,
+                      on_step=lambda step: broadcast(f"progress:{key}", {"agent": step["agent"], "type": step["type"]}))
+    return {"digest": result.output, "status": result.status}
+```
+
+and the component listens with `live(f"progress:{key}", handler)`. An exception in
+`on_step` is logged and the run continues. A run holds its request thread until it
+finishes; for work that takes minutes, start it on a thread and return at once, as
+[11_background_work.py](../examples/patterns/11_background_work.py) does.
+
+### Agents and the rest of the framework
+
+- **MCP.** `app.mcp(tools=[add_task, support, panel])` exposes an agent or a declared-shape
+  swarm as one MCP tool next to the server functions, so a coding agent outside the app can
+  call it. It runs as the user `act_as` gives. `tools="all"` still means the server
+  functions only: an agent spends money, so it is exposed by name.
+- **`jongo context`** lists the app's agents and swarms with their models, tools and limits;
+  `jongo.describe(app)` has them as `agents` and `swarms`.
+- **`jongo check`** reports a handoff to an undeclared agent (kind `agent`, `J430`).
+- **`jongo doctor`** adds an `agents` check: `fail` for an undeclared handoff, `warn` for an
+  agent with no model (`J431`) or a provider with no key (`J432`).
+
+### Limits, and what is not provided
+
+| Limit | Value |
+|---|---|
+| Model calls in a run | `max_steps` (default 8) |
+| Tokens in a run or a swarm call | `token_budget` (default: none) |
+| Output tokens in one reply | `max_output_tokens` (default 16000), and never more than the budget has left |
+| Nesting of agents and swarms as tools | `jongo.agents.MAX_DEPTH` = 4 |
+| Worker threads in one swarm call | `concurrency` (default 4), at most `MAX_CONCURRENCY` = 16 |
+| Items in one `map`, voters in one `vote` | `MAX_ITEMS` = 200 |
+| A tool result shown to the model | `MAX_TOOL_RESULT` = 20,000 characters, then cut and marked |
+| A provider response | `MAX_RESPONSE` = 4 MiB |
+| One provider request | `timeout` (120 s), plus at most `retries` (2) more attempts |
+
+What this is not:
+
+- **No streaming.** Replies arrive whole. Progress is `on_step`.
+- **Nothing is stored.** A conversation is the `session=` list you keep; a result is the
+  dict you were returned. Nothing survives a restart unless you save it.
+- **No background queue.** A run is a function call on the thread that called it. A swarm
+  uses threads inside one process; it does not spread across workers or machines.
+- **No async API**, no cancellation of a run in flight, and no wall-clock limit on a whole
+  run other than `max_steps` times the provider timeout.
+- **No cost accounting in money.** `usage` counts tokens as the provider reports them;
+  prices are yours to apply. `token_budget` has no default: set one.
+- **No retrieval, no embeddings, no vector store, no prompt caching controls, no images or
+  files.** Messages are text. A tool that returns rows is how an agent reads your data.
+- **No tool-approval step.** A tool the acting user may call is a tool the model may call.
+  If a person should confirm an action, make the tool record a request and let a page
+  confirm it.
+- **`max_steps` on a handoff target and `token_budget` on a handoff target are not applied**;
+  the agent you called sets both for the run.
+- **Tools must be `@server` functions.** There are no built-in tools: no web search, no
+  code execution, no file access.
+
+The error codes are `J430` to `J436` ([§22](#22-error-codes)).
+[17_agents_and_swarms.py](../examples/patterns/17_agents_and_swarms.py) is a help desk built
+from the pieces above; it runs offline with `FakeModel` and uses a real model when
+`JONGO_AGENT_MODEL` is set.

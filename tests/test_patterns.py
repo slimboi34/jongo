@@ -185,3 +185,47 @@ def test_the_chat_pattern_shows_the_newest_messages():
     assert "msg59" in html and "msg10" in html, "the newest 50 messages must be on the page"
     assert "msg09" not in html, "only 50 messages are rendered"
     assert html.index("msg10") < html.index("msg59"), "oldest first, newest at the bottom"
+
+
+def test_the_agents_pattern_runs_offline_and_keeps_the_callers_authority(monkeypatch):
+    monkeypatch.delenv("JONGO_AGENT_MODEL", raising=False)
+    module = load(PATTERN_DIR / "17_agents_and_swarms.py")
+    migrate_with_auth()
+    client = TestClient(module.app)
+    assert "scripted stand-in" in client.get("/").text  # also seeds three tickets
+    listed = client.rpc(module.ask, "what is open?")
+    assert listed["status"] == "completed" and "The list has 3 of them" in listed["answer"]
+    refused = client.rpc(module.ask, "close ticket 1")
+    assert refused["status"] == "completed" and "[J208]" in refused["answer"], refused
+    assert module.Ticket.get(id=1).status == "open", "nobody is signed in, so the agent could not close it"
+
+    from jongo import auth
+
+    client.login(auth.User.create_user("ann", "ann-password-1"))
+    allowed = client.rpc(module.ask, "close ticket 1")
+    assert "[J208]" not in allowed["answer"] and module.Ticket.get(id=1).status == "closed"
+
+
+def test_the_agents_pattern_digests_with_a_swarm(monkeypatch):
+    monkeypatch.delenv("JONGO_AGENT_MODEL", raising=False)
+    module = load(PATTERN_DIR / "17_agents_and_swarms.py")
+    db.migrate()
+    client = TestClient(module.app)
+    client.get("/")
+    reply = client.rpc(module.digest)
+    assert reply == {"digest": "Digest of 3 tickets, most urgent first.", "status": "completed", "workers": 3,
+                     "failed": 0, "tokens": 60}
+
+
+def test_the_agents_pattern_uses_the_configured_model_when_there_is_one(monkeypatch):
+    monkeypatch.setenv("JONGO_AGENT_MODEL", "claude-opus-5-5")
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    module = load(PATTERN_DIR / "17_agents_and_swarms.py")
+    assert module.assistant.model is None and module.summariser.model is None, "model=None reads the variable"
+    from jongo.agents import resolve_model
+    from jongo.errors import JongoError
+
+    assert resolve_model(module.app, None)[1] == "claude-opus-5-5"
+    with pytest.raises(JongoError) as caught:  # no key in the test environment: refused before any request
+        module.assistant.run("hello")
+    assert caught.value.code == "J432"
