@@ -1099,6 +1099,13 @@ code is never reused. `jongo explain CODE` has the explanation and an example fo
 | `J420` | MCP endpoint refused the request | Set JONGO_MCP_TOKEN on the server and give the same token to the MCP client as a bearer token; locally, use `jongo mcp` (stdio) or connect to 127.0.0.1. |
 | `J421` | Unknown MCP tool | Call tools/list to see the tools; expose a function with app.mcp(tools=[fn]) or tools="all". |
 | `J422` | Malformed MCP message | Send one JSON-RPC object per request (or per line over stdio) with "jsonrpc": "2.0", a method and object params. |
+| `J430` | Agent or swarm declared or called wrongly | Read the message: it names the agent and the argument, and suggests the nearest name when one is close. Tools must be decorated with @server; handoffs must be declared with app.agent(). |
+| `J431` | Agent has no model | Pass model="claude-opus-5-5" (or openai/..., ollama/..., a registered provider's name/...), or set JONGO_AGENT_MODEL in the environment. |
+| `J432` | Model provider has no usable key | Set the provider's key in the server's environment; use an https:// base URL for anything but localhost. |
+| `J433` | Model provider request failed | Read the message for the HTTP status and the provider's own words: 401/403 is the key, 404 the model id or base URL, 429 the rate limit (lower the swarm's concurrency). |
+| `J434` | Agent stopped at a limit | Raise the limit that was reached if the work needs it; otherwise narrow the task or the tools. |
+| `J435` | Swarm run failed | Look at result.failures for the worker's own error; pass on_error="skip" to carry on without the workers that fail. |
+| `J436` | Model reply can't be used | Nothing to fix in the app if the run recovered. If it keeps happening, say more plainly in the instructions what the tools are for and what shape the answer must have. |
 
 **Configuration, CLI and deployment**
 

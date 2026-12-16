@@ -94,6 +94,96 @@ def _local_environ(method: str, path: str) -> dict:
     }
 
 
+def tool_names(functions) -> dict:
+    """``@server`` functions by the tool name each gets: its own name, qualified when two share one.
+
+    MCP and in-app agents (:mod:`jongo.agents`) name tools the same way.
+    """
+    chosen = list(functions)
+    counts: dict[str, int] = {}
+    for fn in chosen:
+        counts[fn.fn.__name__] = counts.get(fn.fn.__name__, 0) + 1
+    out = {}
+    for fn in sorted(chosen, key=lambda f: f.id):
+        name = fn.fn.__name__
+        if counts[name] > 1 or name.startswith("jongo_"):  # two modules, one name: qualify both
+            name = fn.id.replace(".", "_")
+        out[name[:64]] = fn
+    return out
+
+
+def tool_description(fn) -> str:
+    """What a model is told a ``@server`` function does: its docstring, then who may call it."""
+    doc = (fn.fn.__doc__ or "").strip()
+    notes = []
+    if fn.admin_required:
+        notes.append("Admins only.")
+    elif fn.login_required:
+        notes.append("Requires a signed-in user.")
+    if fn.rate_limit is not None:
+        notes.append(f"Rate limit: {fn.rate_limit}.")
+    return " ".join(part for part in (doc or f"The app's server function {fn.id}.", *notes) if part)
+
+
+def invoke_function(function, arguments: dict, request):
+    """Call a ``@server`` function as a tool: the door a browser call goes through.
+
+    ``request.user`` is who the call runs as. Arguments are validated against the hints,
+    ``login_required``/``admin_required`` are enforced and rate limits are counted, by
+    :meth:`jongo.rpc.ServerFunction.invoke`. Returns JSON-able data.
+    """
+    from .http import Response
+    from .vdom import to_json_data
+
+    result = function.invoke(request, [], arguments)
+    if isinstance(result, Response):
+        location = result.headers.get("Location")
+        if location:
+            return {"redirect": location}
+        raise HTTPError(500, "server functions can return data or redirect(), not other responses",
+                        code="J408")
+    return to_json_data(result, f"{function.fn.__name__}() result")
+
+
+def tool_failure(app, exc: Exception, detail: bool, *, method: str = "MCP", path: str = "/_jongo/mcp") -> dict:
+    """A failed tool call as an MCP tool result: the Jongo code and hint, never a traceback in the text.
+
+    ``detail`` says whether an exception from the app's own code may be described (dev
+    mode); without it the caller is told ``Server error``, as a browser would be.
+    """
+    code, hint = classify(exc)
+    expected = isinstance(exc, HTTPError) or type(exc).__name__ == "ValidationError"
+    if code == "J000":
+        code, hint = "J407", hint_for("J407")
+    error: dict[str, Any] = {"code": code, "type": type(exc).__name__}
+    if expected or detail:
+        error["message"] = getattr(exc, "message", None) if isinstance(getattr(exc, "message", None), str) \
+            else str(exc)
+        error["hint"] = hint
+    else:  # production, and the app's own code raised: say no more than a browser would be told
+        error["message"] = "Server error"
+    errors = getattr(exc, "errors", None)
+    if isinstance(errors, dict):
+        error["errors"] = {str(k): str(v) for k, v in errors.items()}
+    if isinstance(exc, HTTPError):
+        error["status"] = exc.status
+    if getattr(exc, "retry_after", None):
+        error["retry_after"] = exc.retry_after
+    if detail and not expected:
+        file, line = app_location(exc, app.root)
+        if file:
+            error["file"], error["line"] = file, line
+        error["traceback"] = "".join(traceback.format_exception(exc))[-4000:]
+    error["explain"] = f"jongo explain {code}"
+    if not expected:
+        try:
+            app.monitor.record_error(exc, rid=None, method=method, path=path, root=app.root, code=code, hint=hint)
+        except Exception:
+            pass
+    text = f"[{code}] {error['message']}" + (f"\nhint: {error['hint']}" if error.get("hint") else "")
+    return {"content": [{"type": "text", "text": text}], "structuredContent": {"error": error}, "isError": True}
+
+
 class McpServer:
     """The MCP face of one app: its tool list, and the handler for each JSON-RPC message.
 
@@ -124,16 +214,24 @@ class McpServer:
         self.act_as = act_as
         self.detail = detail
         self._selection = tools
+        #: Agents and swarms exposed as tools, by tool name (see :mod:`jongo.agents`).
+        self._extras: dict = {}
         if tools is not None and tools != "all":
             from .rpc import ServerFunction
 
-            bad = [t for t in tools if not isinstance(t, ServerFunction)]
+            tools = [tools] if isinstance(tools, ServerFunction) or hasattr(tools, "_tool_spec") else list(tools)
+            bad = [t for t in tools if not isinstance(t, ServerFunction) and not hasattr(t, "_tool_spec")]
             if bad:
                 raise JongoError(
-                    f"app.mcp(tools=...) takes @server functions; got {', '.join(type(b).__name__ for b in bad)}",
-                    code="J421", hint='pass the decorated functions themselves, or tools="all"',
+                    f"app.mcp(tools=...) takes @server functions, agents and swarms; got "
+                    f"{', '.join(type(b).__name__ for b in bad)}",
+                    code="J421", hint='pass the decorated functions (or app.agent()/app.swarm() objects) '
+                                      'themselves, or tools="all"',
                 )
-            self._selection = list(tools)
+            self._selection = [t for t in tools if isinstance(t, ServerFunction)]
+            for extra in (t for t in tools if not isinstance(t, ServerFunction)):
+                extra._tool_spec()  # a swarm with no shape can't be one tool: refused here (J430)
+                self._extras[extra.name] = extra
 
     # -- the tool list ---------------------------------------------------------------------
 
@@ -148,16 +246,7 @@ class McpServer:
             chosen = [f for f in SERVER_FUNCTIONS.values() if _belongs_to_app(f.fn)]
         else:
             chosen = list(self._selection)
-        counts: dict[str, int] = {}
-        for fn in chosen:
-            counts[fn.fn.__name__] = counts.get(fn.fn.__name__, 0) + 1
-        out = {}
-        for fn in sorted(chosen, key=lambda f: f.id):
-            name = fn.fn.__name__
-            if counts[name] > 1 or name.startswith("jongo_"):  # two modules, one name: qualify both
-                name = fn.id.replace(".", "_")
-            out[name[:64]] = fn
-        return out
+        return {name: fn for name, fn in tool_names(chosen).items() if name not in self._extras}
 
     def tools(self) -> list[dict]:
         """Every tool as MCP describes one: ``name``, ``description``, ``inputSchema``, ``annotations``.
@@ -171,22 +260,24 @@ class McpServer:
 
         out = [dict(tool) for tool in _BUILTIN_TOOLS]
         for name, fn in self._functions().items():
-            doc = (fn.fn.__doc__ or "").strip()
-            notes = []
-            if fn.admin_required:
-                notes.append("Admins only.")
-            elif fn.login_required:
-                notes.append("Requires a signed-in user.")
-            if fn.rate_limit is not None:
-                notes.append(f"Rate limit: {fn.rate_limit}.")
-            description = " ".join(part for part in (doc or f"The app's server function {fn.id}.", *notes) if part)
             out.append({
                 "name": name,
                 "title": fn.fn.__name__.replace("_", " ").capitalize(),
-                "description": description,
+                "description": tool_description(fn),
                 "inputSchema": function_schema(fn),
                 "annotations": {"readOnlyHint": False, "openWorldHint": False},
                 "_meta": {"jongo/function": fn.id},
+            })
+        for name, extra in self._extras.items():
+            spec = extra._tool_spec()
+            out.append({
+                "name": name,
+                "title": name.replace("_", " ").capitalize(),
+                "description": spec["description"],
+                "inputSchema": spec["input_schema"],
+                # an agent calls a model outside this process, and may call any of its tools
+                "annotations": {"readOnlyHint": False, "openWorldHint": True},
+                "_meta": {"jongo/" + extra.kind: name},
             })
         return out
 
@@ -233,8 +324,9 @@ class McpServer:
         if not isinstance(arguments, dict):
             raise JongoError(f"the arguments of {name!r} must be an object", code="J422")
         builtin = _BUILTINS.get(name)
-        function = None if builtin is not None else self._functions().get(name)
-        if builtin is None and function is None:
+        extra = None if builtin is not None else self._extras.get(name)
+        function = None if builtin is not None or extra is not None else self._functions().get(name)
+        if builtin is None and function is None and extra is None:
             raise JongoError(f"no tool named {name!r}", code="J421",
                              hint="tools/list shows the tools; app functions appear only if the server "
                                   "exposes them (app.mcp(tools=...))")
@@ -244,58 +336,13 @@ class McpServer:
         try:
             if builtin is not None:
                 value = builtin(self, arguments, request)
+            elif extra is not None:  # an agent or a swarm: it runs as the user tool calls run as
+                value = extra._mcp_call(arguments, self._request(request))
             else:
-                value = self._invoke(function, arguments, request)
+                value = invoke_function(function, arguments, self._request(request))
         except Exception as exc:
-            return self._failure(exc, detail)
+            return tool_failure(self.app, exc, detail)
         return _result(value)
-
-    def _invoke(self, function, arguments: dict, request):
-        from .http import Response
-        from .vdom import to_json_data
-
-        result = function.invoke(self._request(request), [], arguments)
-        if isinstance(result, Response):
-            location = result.headers.get("Location")
-            if location:
-                return {"redirect": location}
-            raise HTTPError(500, "server functions can return data or redirect(), not other responses",
-                            code="J408")
-        return to_json_data(result, f"{function.fn.__name__}() result")
-
-    def _failure(self, exc: Exception, detail: bool) -> dict:
-        code, hint = classify(exc)
-        expected = isinstance(exc, HTTPError) or type(exc).__name__ == "ValidationError"
-        if code == "J000":
-            code, hint = "J407", hint_for("J407")
-        error: dict[str, Any] = {"code": code, "type": type(exc).__name__}
-        if expected or detail:
-            error["message"] = getattr(exc, "message", None) if isinstance(getattr(exc, "message", None), str) \
-                else str(exc)
-            error["hint"] = hint
-        else:  # production, and the app's own code raised: say no more than a browser would be told
-            error["message"] = "Server error"
-        errors = getattr(exc, "errors", None)
-        if isinstance(errors, dict):
-            error["errors"] = {str(k): str(v) for k, v in errors.items()}
-        if isinstance(exc, HTTPError):
-            error["status"] = exc.status
-        if getattr(exc, "retry_after", None):
-            error["retry_after"] = exc.retry_after
-        if detail and not expected:
-            file, line = app_location(exc, self.app.root)
-            if file:
-                error["file"], error["line"] = file, line
-            error["traceback"] = "".join(traceback.format_exception(exc))[-4000:]
-        error["explain"] = f"jongo explain {code}"
-        if not expected:
-            try:
-                self.app.monitor.record_error(exc, rid=None, method="MCP", path="/_jongo/mcp", root=self.app.root,
-                                              code=code, hint=hint)
-            except Exception:
-                pass
-        text = f"[{code}] {error['message']}" + (f"\nhint: {error['hint']}" if error.get("hint") else "")
-        return {"content": [{"type": "text", "text": text}], "structuredContent": {"error": error}, "isError": True}
 
     # -- JSON-RPC --------------------------------------------------------------------------
 
@@ -558,10 +605,11 @@ _BUILTIN_TOOLS = [
      "inputSchema": _NO_ARGS, "annotations": _READ_ONLY},
     {"name": "jongo_describe", "title": "App map as JSON",
      "description": "The app as data: models with fields, server functions with parameters and input schemas, "
-                    "pages, routes, components, channels and form schemas. Pass `section` for one part.",
+                    "pages, routes, components, channels, form schemas, agents and swarms. Pass `section` "
+                    "for one part.",
      "inputSchema": {"type": "object", "additionalProperties": False, "properties": {"section": {
          "type": "string", "enum": ["app", "models", "server_functions", "pages", "routes", "components",
-                                    "channels", "schemas"]}}},
+                                    "channels", "schemas", "agents", "swarms"]}}},
      "annotations": _READ_ONLY},
     {"name": "jongo_check", "title": "Compile and check",
      "description": "Compile every component, resolve every server function's type hints, check channel guards "

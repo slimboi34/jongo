@@ -231,6 +231,11 @@ class Jongo:
         #: The mounted MCP endpoint (a jongo.mcp.McpServer) and its path, once app.mcp() is called.
         self.mcp_server = None
         self.mcp_path = None
+        #: Agents and swarms declared with app.agent()/app.swarm(), by name, and the model
+        #: providers registered with app.agent_provider() (see jongo.agents).
+        self.agents: dict = {}
+        self.swarms: dict = {}
+        self.agent_providers: dict = {}
         self._bundle: tuple[str, str] | None = None
         self._bundle_lock = threading.Lock()
         self.monitor = Monitor()
@@ -957,6 +962,103 @@ class Jongo:
                               kind="internal", options={"csrf": False}))
         return server
 
+    def agent(self, name: str, *, instructions: str, tools=(), model=None, handoffs=(), max_steps: int = 8,
+              token_budget: int | None = None, description: str = "", output=None,
+              max_output_tokens: int = 16000):
+        """Declare an agent that runs inside the app, with ``@server`` functions as its tools.
+
+        Parameters:
+            name: letters, digits and underscores; it names the agent as a tool and in results.
+            instructions: the system prompt.
+            tools: ``@server`` functions (the objects, or their names) and other agents or
+                swarms. A tool call is validated and authorised exactly as a call from the
+                browser is; an agent in the list becomes a tool that takes ``input``.
+            model: ``"claude-opus-5-5"``, ``"openai/gpt-5.6-terra"``, ``"ollama/llama3"``,
+                ``"<registered provider>/<id>"``, or a provider object. ``None`` reads
+                ``JONGO_AGENT_MODEL``; with neither, a run raises ``J431``.
+            handoffs: agents (or their names) this one may hand the conversation to; each
+                becomes a tool ``transfer_to_<name>``.
+            max_steps: the most model calls one run makes, handoffs included.
+            token_budget: the most tokens (input plus output) a run and everything under
+                it may use. ``None`` is no limit of its own; a caller's budget still applies.
+            description: what the agent is for, shown to an agent that can call or hand
+                off to it.
+            output: a type the final answer must match (``dict``, a dataclass, a
+                ``TypedDict``...). The answer is parsed as JSON and checked as a ``@server``
+                argument is; ``result.output`` is then data, not text.
+            max_output_tokens: the cap on one model reply.
+
+        Returns:
+            The :class:`jongo.agents.Agent`. ``agent.run(input, request=request)`` runs it.
+
+        Raises:
+            JongoError: ``J430`` for a tool that isn't a ``@server`` function or an agent,
+                a name already used, or a parameter out of range.
+
+        Example::
+
+            support = app.agent("support", instructions="Answer questions about orders.",
+                                tools=[find_order], model="claude-opus-5-5")
+            result = support.run("Where is order 12?", request=request)
+        """
+        from .agents import Agent
+
+        return Agent(self, name, instructions=instructions, tools=tools, model=model, handoffs=handoffs,
+                     max_steps=max_steps, token_budget=token_budget, description=description, output=output,
+                     max_output_tokens=max_output_tokens)
+
+    def swarm(self, name: str, shape: str | None = None, *, token_budget: int | None = None, concurrency: int = 4,
+              description: str = "", **options):
+        """Declare a swarm: several agents on one job, under one token budget and a concurrency cap.
+
+        Parameters:
+            name: as for :meth:`agent`.
+            shape: optional. ``"map"``, ``"parallel"``, ``"vote"``, ``"refine"`` or
+                ``"orchestrate"``, with that method's agents as keyword arguments, makes
+                the swarm one callable: ``swarm.run(input)``, a tool for an agent, a tool
+                for ``app.mcp(tools=[swarm])``. Without it, call the methods yourself.
+            token_budget: the most tokens one call of the swarm may use, across every
+                worker, every agent they call, and the reduce/judge/critic steps.
+            concurrency: how many workers run at once (at most 16).
+            description: what the swarm is for, when it is offered as a tool.
+
+        Returns:
+            The :class:`jongo.agents.Swarm`.
+
+        Example::
+
+            digest = app.swarm("digest", token_budget=200_000, concurrency=4)
+            result = digest.map(summariser, tickets, reduce=editor)
+
+            panel = app.swarm("panel", "vote", agents=[a, b, c], judge=chair)
+            panel.run("Is this refund request valid? ...")
+        """
+        from .agents import Swarm
+
+        return Swarm(self, name, shape, token_budget=token_budget, concurrency=concurrency,
+                     description=description, **options)
+
+    def agent_provider(self, name: str, provider):
+        """Register a model provider under ``name``; agents then use ``model="name/model-id"``.
+
+        ``provider`` is an object with ``complete(request)`` or a function taking the
+        request: a dict with ``model``, ``system``, ``messages``, ``tools``, ``max_tokens``
+        and ``agent``. It returns a :class:`jongo.agents.ModelReply`, a dict with
+        ``text``/``tool_calls``/``input_tokens``/``output_tokens``, or a string. Registering
+        ``"anthropic"``, ``"openai"`` or ``"ollama"`` replaces the built-in one.
+
+        Example::
+
+            from jongo.agents import OpenAIProvider
+
+            app.agent_provider("local", OpenAIProvider(base_url="http://localhost:8000/v1"))
+            app.agent("helper", instructions="...", model="local/qwen3")
+        """
+        from .agents import _as_provider, _check_name
+
+        self.agent_providers[_check_name("provider", name)] = _as_provider(provider, f"app.agent_provider({name!r})")
+        return provider
+
     # -- running ----------------------------------------------------------------------------------------
 
     def check(self) -> None:
@@ -965,6 +1067,17 @@ class Jongo:
 
         self._bundle = None
         check_syntax(self.bundle()[0])  # node --check, when node is installed
+
+    def check_agents(self) -> None:
+        """Raise ``J430`` if an agent hands off to an agent that was never declared.
+
+        Tools are checked where an agent is declared; a handoff may name an agent declared
+        further down the file, so it can only be checked once the module has loaded.
+        ``jongo dev`` and ``jongo run`` call this at start-up, and ``jongo check`` reports
+        the same problem as data.
+        """
+        for agent in self.agents.values():
+            agent._toolset(strict=True)
 
     def run(self, host: str = "127.0.0.1", port: int = 8000, **kwargs):
         from .server import serve

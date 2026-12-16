@@ -213,3 +213,91 @@ class TestClient:
 
     def logout(self) -> None:
         self.cookies.pop(SESSION_COOKIE, None)
+
+
+class FakeModel:
+    """A scripted model for tests and examples: an agent runs offline, and says what you wrote.
+
+    Pass it as an agent's ``model=`` (or register it with ``app.agent_provider()``).
+
+    Parameters:
+        replies: what the model says. A list is consumed one reply per model call, in
+            order; a function is called with each request (the dict a provider receives,
+            plus ``input``: the text of the latest user message) and returns a reply, which
+            is what a swarm needs, since its workers call the model in no fixed order. A
+            reply is a string (a final answer), ``FakeModel.tool(name, **arguments)``,
+            ``FakeModel.handoff(agent_name)``, a list of those (several calls in one turn),
+            a dict as :class:`jongo.agents.ModelReply` takes, or an exception to raise.
+        tokens: ``(input, output)`` tokens reported for each call (default ``(10, 5)``).
+
+    Attributes:
+        calls: every request received, in order, each a deep copy: ``calls[0]["system"]``,
+            ``calls[1]["messages"]``, ``calls[0]["tools"]``.
+
+    When a list runs out, the next call fails the run (``J433``), so a test that makes
+    more model calls than it scripted says so.
+
+    Example::
+
+        model = FakeModel([FakeModel.tool("add_task", title="Write docs"), "Added it."])
+        helper = app.agent("helper", instructions="Manage tasks.", tools=[add_task], model=model)
+        result = helper.run("add a task to write docs")
+        assert result.output == "Added it." and model.calls[0]["tools"][0]["name"] == "add_task"
+    """
+
+    __test__ = False
+
+    def __init__(self, replies=(), *, tokens: tuple = (10, 5)):
+        import threading
+
+        self._script = replies if callable(replies) else list(replies)
+        self.tokens = tokens
+        self.calls: list[dict] = []
+        self._lock = threading.Lock()
+        self._ids = 0
+
+    @staticmethod
+    def tool(name: str, **arguments) -> dict:
+        """A reply that calls the tool ``name`` with ``arguments``."""
+        return {"tool": name, "arguments": arguments}
+
+    @staticmethod
+    def handoff(agent: str) -> dict:
+        """A reply that hands the conversation to the agent named ``agent``."""
+        return {"tool": f"transfer_to_{agent}", "arguments": {}}
+
+    def complete(self, request: dict):
+        import copy
+
+        from .errors import JongoError
+
+        users = [m["content"] for m in request["messages"] if m["role"] == "user"]
+        with self._lock:
+            call = copy.deepcopy(request)
+            call["input"] = users[-1] if users else ""
+            self.calls.append(call)
+            if callable(self._script):
+                scripted = None
+            elif self._script:
+                scripted = self._script.pop(0)
+            else:
+                raise JongoError(f"FakeModel has no reply left for call {len(self.calls)}", code="J433",
+                                 hint="script one reply per model call the run makes (model.calls shows them)")
+        reply = self._script(call) if callable(self._script) else scripted
+        if isinstance(reply, BaseException):
+            raise reply
+        if isinstance(reply, str):
+            reply = {"text": reply}
+        elif isinstance(reply, list) or (isinstance(reply, dict) and "tool" in reply):
+            wanted = reply if isinstance(reply, list) else [reply]
+            calls = []
+            for one in wanted:
+                with self._lock:
+                    self._ids += 1
+                    calls.append({"id": f"fake_{self._ids}", "name": one["tool"], "arguments": one.get("arguments")})
+            reply = {"text": "", "tool_calls": calls}
+        if isinstance(reply, dict):
+            reply = dict(reply)
+            reply.setdefault("input_tokens", self.tokens[0])
+            reply.setdefault("output_tokens", self.tokens[1])
+        return reply

@@ -536,6 +536,65 @@ CATALOGUE: dict[str, dict] = {
         "arguments that aren't an object, or a tool argument outside what the tool accepts.",
         "Send one JSON-RPC object per request (or per line over stdio) with \"jsonrpc\": \"2.0\", a method and object params.",
     ),
+    "J430": _e(
+        "Agent or swarm declared or called wrongly",
+        "An app.agent() or app.swarm() declaration, or the arguments of a run, can't work: a tool that isn't "
+        "a @server function or an agent, a handoff to an agent that was never declared, a name used twice or "
+        "not usable as a tool name, two tools with one name, a swarm shape that doesn't exist, user= and "
+        "request= together. Tools are checked where the agent is declared; a handoff may name an agent "
+        "declared further down, so those are checked at start-up, by `jongo check`, and before a run.",
+        "Read the message: it names the agent and the argument, and suggests the nearest name when one is "
+        "close. Tools must be decorated with @server; handoffs must be declared with app.agent().",
+        "app.agent(\"support\", instructions=\"...\", tools=[find_order])   # find_order has no @server -> J430",
+    ),
+    "J431": _e(
+        "Agent has no model",
+        "An agent was run with no model: model= wasn't passed to app.agent() and JONGO_AGENT_MODEL isn't "
+        "set, or the model string names a provider nobody registered. Jongo has no default model.",
+        "Pass model=\"claude-opus-5-5\" (or openai/..., ollama/..., a registered provider's name/...), or set "
+        "JONGO_AGENT_MODEL in the environment.",
+    ),
+    "J432": _e(
+        "Model provider has no usable key",
+        "The provider an agent uses needs an API key that isn't in the environment (ANTHROPIC_API_KEY, "
+        "OPENAI_API_KEY), or its base URL isn't http(s), or the key would be sent over plain http to a host "
+        "that isn't this machine. Keys are read from the environment only.",
+        "Set the provider's key in the server's environment; use an https:// base URL for anything but localhost.",
+    ),
+    "J433": _e(
+        "Model provider request failed",
+        "A call to a model didn't produce a usable reply: the request timed out or couldn't connect, the "
+        "provider answered with an error status (after the bounded retries on 429 and 5xx), the response "
+        "was too large or not the expected JSON, the model declined to answer, or a custom provider raised. "
+        "The run that made the call ends with status \"failed\" and this code in result.error.",
+        "Read the message for the HTTP status and the provider's own words: 401/403 is the key, 404 the "
+        "model id or base URL, 429 the rate limit (lower the swarm's concurrency).",
+    ),
+    "J434": _e(
+        "Agent stopped at a limit",
+        "A run ended before a final answer because it reached a bound: max_steps model calls, the token "
+        "budget of the run or of the swarm above it, max_rounds of a refine loop, a reply cut off at "
+        "max_output_tokens, or agents nested more than jongo.agents.MAX_DEPTH deep. The result keeps what "
+        "was produced so far, with status \"step_limit\" or \"budget_exhausted\".",
+        "Raise the limit that was reached if the work needs it; otherwise narrow the task or the tools.",
+    ),
+    "J435": _e(
+        "Swarm run failed",
+        "A swarm couldn't finish its job: a worker failed and on_error is \"fail\", no worker (or no voter) "
+        "finished at all, the reduce or judge agent failed, a worker raised an exception, or the call has "
+        "more items than jongo.agents.MAX_ITEMS. result.failures lists what each worker did.",
+        "Look at result.failures for the worker's own error; pass on_error=\"skip\" to carry on without "
+        "the workers that fail.",
+    ),
+    "J436": _e(
+        "Model reply can't be used",
+        "The model answered with something the run can't act on: a call to a tool the agent doesn't have, "
+        "tool arguments that aren't a JSON object, a final answer that doesn't match the agent's output= "
+        "type, or a plan that isn't a JSON list. In a run this goes back to the model as a tool error so it "
+        "can correct itself; the run only ends on it when max_steps runs out.",
+        "Nothing to fix in the app if the run recovered. If it keeps happening, say more plainly in the "
+        "instructions what the tools are for and what shape the answer must have.",
+    ),
     # -- J5xx configuration, CLI and deployment -----------------------------------------------
     "J501": _e(
         "Secret key not set (or too weak) for production",

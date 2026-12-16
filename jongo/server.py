@@ -15,7 +15,7 @@ from pathlib import Path
 from socketserver import ThreadingMixIn
 from wsgiref.simple_server import ServerHandler, WSGIRequestHandler, WSGIServer
 
-from .errors import CompileError
+from .errors import CompileError, JongoError
 
 log = logging.getLogger("jongo")
 #: Exit status for "the port is taken": saving a file can't fix that, so the reloader stops too.
@@ -139,6 +139,12 @@ def serve(app, host="127.0.0.1", port=8000, *, migrate=None):
         if not app.dev:
             raise
         log.error("%s\n%s", color("compile error", "31;1"), exc)
+    try:
+        app.check_agents()
+    except JongoError as exc:
+        if not app.dev:
+            raise
+        log.error("%s\n[%s] %s\n  hint: %s", color("agent declaration error", "31;1"), exc.code, exc, exc.hint)
 
     try:
         server = ThreadingWSGIServer((host, port), _RequestHandler)

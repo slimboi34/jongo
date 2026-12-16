@@ -113,8 +113,9 @@ def describe(app) -> dict:
         A JSON-able dict with the keys ``jongo`` (the version), ``app`` (name, title,
         database, admin path, layout, MCP path), ``models``, ``server_functions`` (each with
         its ``signature``, ``params``, ``rate_limit`` and a JSON Schema ``input_schema``),
-        ``pages``, ``routes``, ``components``, ``channels`` and ``schemas`` (the
-        ``forms.Schema`` definitions, with the functions that use each).
+        ``pages``, ``routes``, ``components``, ``channels``, ``schemas`` (the
+        ``forms.Schema`` definitions, with the functions that use each), and ``agents`` and
+        ``swarms`` (what ``app.agent()`` and ``app.swarm()`` declared: tools, handoffs, limits).
 
     Example::
 
@@ -304,6 +305,30 @@ def describe(app) -> dict:
         for ch in app.channels
     ]
 
+    # -- agents and swarms -----------------------------------------------------------------
+    agents, swarms = [], []
+    for agent in getattr(app, "agents", {}).values():
+        try:
+            tools = [{"name": tool_name, "kind": kind} for tool_name, (kind, _, _) in agent._toolset().items()]
+        except Exception:
+            tools = []
+        model = agent.model if isinstance(agent.model, str) or agent.model is None else type(agent.model).__name__
+        agents.append({
+            "name": agent.name, "description": agent.description or None, "model": model,
+            "tools": tools, "handoffs": list(agent.handoffs),
+            "undeclared_handoffs": [n for n in agent.handoffs if n not in app.agents],
+            "max_steps": agent.max_steps, "token_budget": agent.token_budget,
+            "max_output_tokens": agent.max_output_tokens, "structured_output": agent.output is not None,
+        })
+    for swarm in getattr(app, "swarms", {}).values():
+        roles = {}
+        for role, value in swarm.options.items():
+            names = [getattr(v, "name", v) for v in (value if isinstance(value, (list, tuple)) else [value])]
+            if all(isinstance(n, str) for n in names):
+                roles[role] = names if isinstance(value, (list, tuple)) else names[0]
+        swarms.append({"name": swarm.name, "description": swarm.description or None, "shape": swarm.shape,
+                       "agents": roles, "token_budget": swarm.token_budget, "concurrency": swarm.concurrency})
+
     # -- database and admin ------------------------------------------------------------------
     database: dict | None
     try:
@@ -340,6 +365,8 @@ def describe(app) -> dict:
         "components": components,
         "channels": channels,
         "schemas": schemas,
+        "agents": agents,
+        "swarms": swarms,
     }
 
 
@@ -408,6 +435,12 @@ Tuples and strings behave as in Python.
 the app's configured database, so `tests/conftest.py` needs an autouse fixture that gives each test a fresh \
 one: `db.configure(":memory:")`, `db.migrate()`, `yield`, `db.close_connections()` (`jongo new` writes it). \
 `response.status` is an int; a refused `client.rpc(...)` raises `ServerError` with `.status`, `.code`, `.errors`.
+- **Agents inside the app**: `helper = app.agent("helper", instructions="...", tools=[a_server_function], \
+model="claude-opus-5-5")` declares a model-driven loop whose tools are `@server` functions; \
+`helper.run(text, request=request)` returns `output`, `status`, `steps` and `usage`, and never has more \
+authority than `request.user`. `app.swarm(name, token_budget=...)` runs several under one budget (`map`, \
+`parallel`, `vote`, `refine`, `orchestrate`). No model is built in (`model=` or `JONGO_AGENT_MODEL`); in tests \
+use `jongo.testing.FakeModel([...])` as the model, so nothing touches the network.
 - **Zero dependencies.** Don't add a package to solve something the framework already does."""
 
 
@@ -545,6 +578,24 @@ def context(app) -> str:
         for ch in d["channels"]:
             params = f" · params {', '.join(ch['params'])}" if ch["params"] else ""
             lines.append(f"- `{ch['pattern']}` — guarded by `{ch['guard']}`{params}")
+    if d["agents"] or d["swarms"]:
+        lines += ["", f"## Agents ({len(d['agents'])}) and swarms ({len(d['swarms'])})", "",
+                  "Declared with `app.agent()` / `app.swarm()`; they run inside the server, calling the "
+                  "`@server` functions listed as their tools with the checks a browser call gets. "
+                  "`agent.run(input, request=request)` returns `output`, `status`, `steps` and `usage`. "
+                  "Test them offline with `jongo.testing.FakeModel`.", ""]
+        for ag in d["agents"]:
+            tools = ", ".join(f"`{t['name']}`" for t in ag["tools"]) or "none"
+            limits = f"max_steps {ag['max_steps']}" + (f", budget {ag['token_budget']} tokens"
+                                                       if ag["token_budget"] else "")
+            model = f"`{ag['model']}`" if ag["model"] else "`$JONGO_AGENT_MODEL`"
+            lines.append(f"- **{ag['name']}** — model {model}; tools: {tools}; {limits}"
+                         + (f" — {ag['description']}" if ag["description"] else ""))
+        for sw in d["swarms"]:
+            shape = f"shape `{sw['shape']}`" if sw["shape"] else "no fixed shape"
+            budget = f", budget {sw['token_budget']} tokens" if sw["token_budget"] else ""
+            lines.append(f"- **{sw['name']}** (swarm) — {shape}; concurrency {sw['concurrency']}{budget}"
+                         + (f" — {sw['description']}" if sw["description"] else ""))
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -627,7 +678,8 @@ def check(app) -> dict:
 
     Problem kinds: ``compile`` (a component can't be compiled), ``server_function`` (a
     type hint can't be resolved), ``channel`` (a guard that never returns a value, so it
-    refuses everyone: ``J412``) and ``migrations`` (the schema couldn't be planned).
+    refuses everyone: ``J412``), ``agent`` (a handoff to an agent that isn't declared:
+    ``J430``) and ``migrations`` (the schema couldn't be planned).
     """
     from . import __version__
 
@@ -665,6 +717,11 @@ def check(app) -> dict:
                 "hint": "return True to allow the subscription and False to refuse it",
             })
 
+    if getattr(app, "agents", None):
+        from .agents import check_declarations
+
+        problems.extend(check_declarations(app))
+
     pending: list[dict] = []
     if d["app"]["database"] is not None:
         from . import db
@@ -690,6 +747,6 @@ def check(app) -> dict:
         "ok": not problems,
         "problems": problems,
         "counts": {k: len(d[k]) for k in ("models", "server_functions", "pages", "routes", "components", "channels",
-                                          "schemas")},
+                                          "schemas", "agents", "swarms")},
         "pending_migrations": pending,
     }

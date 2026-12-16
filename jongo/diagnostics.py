@@ -23,7 +23,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from .errors import CompileError, hint_for
+from .errors import CompileError, JongoError, hint_for
 
 __all__ = ["doctor", "check_result", "environment_checks", "format_report"]
 
@@ -243,6 +243,10 @@ def _app_checks(app, production: bool) -> list[dict]:
         checks.append(check_result("server_functions", "ok",
                                    f"{len(d['server_functions'])} server functions; every type hint resolves"))
 
+    # -- agents ----------------------------------------------------------------------------------
+    if d["agents"] or d["swarms"]:
+        checks += _agent_checks(app, d)
+
     # -- database --------------------------------------------------------------------------------
     checks += _database_checks(app, d)
 
@@ -255,6 +259,31 @@ def _app_checks(app, production: bool) -> list[dict]:
                                    f"the app references {app.static_url}/ but {static} doesn't exist", code="J506"))
     else:
         checks.append(check_result("static", "ok", "no static/ directory (only needed for static files)"))
+    return checks
+
+
+def _agent_checks(app, d: dict) -> list[dict]:
+    """Agents: every handoff is declared, and each agent has a model and a key to call it with."""
+    from .agents import check_declarations, resolve_model
+
+    checks = [check_result("agents", "fail", p["message"], p["hint"], code=p["code"])
+              for p in check_declarations(app)]
+    unusable: dict[tuple, list] = {}
+    for agent in app.agents.values():
+        try:
+            provider, _, _ = resolve_model(app, agent.model)
+            ready = getattr(provider, "check", None)
+            if callable(ready):
+                ready()
+        except JongoError as exc:
+            unusable.setdefault((exc.code, str(exc)), []).append(agent.name)
+    for (code, message), names in unusable.items():
+        checks.append(check_result("agents", "warn", f"{', '.join(names)}: {message}", code=code))
+    if not checks:
+        checks.append(check_result(
+            "agents", "ok", f"{len(d['agents'])} agent{'' if len(d['agents']) == 1 else 's'}, "
+                            f"{len(d['swarms'])} swarm{'' if len(d['swarms']) == 1 else 's'}; every handoff is "
+                            "declared and every model has its key"))
     return checks
 
 
