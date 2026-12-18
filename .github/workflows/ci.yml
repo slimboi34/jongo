@@ -77,7 +77,8 @@ jobs:
   test-accel:
     name: Accelerated (${{ matrix.os }}, py${{ matrix.python }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    # macOS runners are slow enough that the two whole-suite passes can pass 30 minutes.
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 60 || 30 }}
     strategy:
       fail-fast: false
       matrix:
