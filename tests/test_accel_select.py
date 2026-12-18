@@ -33,6 +33,9 @@ def test_the_expected_implementation_is_active():
 def reselect(monkeypatch):
     """Lets a test change what select() sees; afterwards the real environment is selected again."""
     monkeypatch.delenv("JONGO_PURE", raising=False)
+    # Each test describes a GIL build unless it says otherwise (on 3.14t every other reason would
+    # be shadowed by "free-threaded").
+    monkeypatch.setattr(sys, "_is_gil_enabled", lambda: True, raising=False)
     yield monkeypatch
     monkeypatch.undo()
     _accel.select()
