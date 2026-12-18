@@ -713,7 +713,8 @@ def _shown_arguments(function, bound) -> dict:
 
 
 def run_tool(app, tool: Tool, arguments: dict, *, request, principal: Principal, surface: str,
-             ctx: ToolContext | None = None, dry_run: bool = False, detail: bool | None = None) -> Outcome:
+             ctx: ToolContext | None = None, dry_run: bool = False, detail: bool | None = None,
+             timeout_cap: float | None = None) -> Outcome:
     """Run one tool call through every check, in order, and return its :class:`Outcome`.
 
     See :func:`_run_tool` for the steps. Every call, whatever its outcome (a result, an error,
@@ -736,7 +737,8 @@ def run_tool(app, tool: Tool, arguments: dict, *, request, principal: Principal,
 
     with upstream_log() as calls:
         outcome = _run_tool(app, tool, arguments, request=request, principal=principal, surface=surface, ctx=ctx,
-                            dry_run=dry_run, detail=detail, on_late=late if log is not None else None)
+                            dry_run=dry_run, detail=detail, on_late=late if log is not None else None,
+                            timeout_cap=timeout_cap)
     if log is not None:
         error = outcome.error or {}
         record = audit_record(surface=audit_surface(surface, ctx), outcome=outcome_of(outcome.error),
@@ -769,7 +771,7 @@ def audit_surface(surface: str, ctx=None) -> str:
 
 def _run_tool(app, tool: Tool, arguments: dict, *, request, principal: Principal, surface: str,
               ctx: ToolContext | None = None, dry_run: bool = False, detail: bool | None = None,
-              on_late=None) -> Outcome:
+              on_late=None, timeout_cap: float | None = None) -> Outcome:
     """Run one tool call through every check, in order, and return its :class:`Outcome`.
 
     The order (each step can refuse; none is skipped on any surface):
@@ -848,7 +850,10 @@ def _run_tool(app, tool: Tool, arguments: dict, *, request, principal: Principal
 
         retryable = (tool.read_only or tool.idempotent) and not tool.is_destructive
         try:
-            value = run_limited(app, tool.name, lambda: function.call_raw(bound), tool_timeout(app, tool), ctx,
+            timeout = tool_timeout(app, tool)
+            if timeout_cap is not None:  # the caller's own deadline (an agent run's time budget) is tighter
+                timeout = timeout_cap if timeout is None else min(timeout, timeout_cap)
+            value = run_limited(app, tool.name, lambda: function.call_raw(bound), timeout, ctx,
                                 finish=materialise, retryable=retryable)
         finally:
             _UNTRUSTED.reset(token)

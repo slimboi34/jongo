@@ -261,8 +261,10 @@ def test_a_token_budget_bounds_the_run_and_caps_each_reply(app):
                       max_output_tokens=64)
     result = agent.run("go")
     assert result.status == "budget_exhausted" and result.error["code"] == "J434"
-    assert len(model.calls) == 3 and result.usage["tree_tokens"] == 120, "stops at the first check past the budget"
-    assert [c["max_tokens"] for c in model.calls] == [64, 60, 20], "a reply is never allowed more than what is left"
+    # 0.9.0: the next call's input (the last call's, plus what was added since) is reserved too, so a run
+    # stops before a call the budget can't cover instead of after it: 2 calls, 80 tokens, never past 100.
+    assert len(model.calls) == 2 and result.usage["tree_tokens"] == 80, "stops before the call that would cross"
+    assert [c["max_tokens"] for c in model.calls] == [64, 27], "a reply is never allowed more than what is left"
 
 
 def test_a_cut_off_reply_and_a_refusal_fail_the_run(app):
@@ -446,7 +448,8 @@ def test_an_agent_as_a_tool_runs_under_the_callers_budget_and_user(app):
     spec = boss_model.calls[0]["tools"][0]
     assert spec["name"] == "researcher" and spec["description"] == "Looks things up."
     assert spec["input_schema"]["required"] == ["input"]
-    assert tool_messages(boss_model)[0]["content"] == "The user is ann."
+    told = tool_messages(boss_model)[0]["content"]  # a sub-agent's answer is data for the caller (0.9.0)
+    assert told.startswith("[untrusted content from researcher: begin ") and "\nThe user is ann.\n[end " in told
     assert worker_model.calls[0]["messages"] == [{"role": "user", "content": "who is the user?"}]
     assert result.usage["input_tokens"] == 20 and result.usage["output_tokens"] == 10, "the boss's own calls"
     assert result.usage["tree_tokens"] == 30 + 60, "and everything under it"
@@ -459,7 +462,7 @@ def test_a_shared_budget_stops_the_nested_agent_and_then_the_caller(app):
     boss = app.agent("boss", instructions="x", tools=[worker], model=boss_model, token_budget=150, max_steps=50)
     result = boss.run("go")
     assert result.status == "budget_exhausted" and len(boss_model.calls) == 1
-    assert result.usage["tree_tokens"] == 20 + 3 * 50
+    assert result.usage["tree_tokens"] == 20 + 2 * 50 <= 150
     told = [m for m in boss.run("again", session=[]).steps if m["type"] == "tool"]
     assert told[0]["code"] == "J434", "the caller's model is told why the nested agent stopped"
 

@@ -76,7 +76,7 @@ ANTHROPIC_VERSION = "2023-06-01"
 
 _NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,39}\Z")
 _STATUSES = ("completed", "step_limit", "budget_exhausted", "failed")
-_LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
+_SECRET_HEADER = re.compile(r"auth|key|token|secret|password|cookie|signature|credential", re.I)
 
 
 def _log():
@@ -168,6 +168,10 @@ def _as_reply(value) -> ModelReply:
         calls.append({"id": str(call.get("id") or f"call_{n}"), "name": call["name"],
                       "arguments": call.get("arguments")})
     reply.tool_calls = calls
+    for field in ("input_tokens", "output_tokens"):  # a provider's count is never trusted to refund a budget
+        value = getattr(reply, field)
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            setattr(reply, field, None)
     if not isinstance(reply.text, str):
         reply.text = str(reply.text)
     if reply.stop not in ("end", "tool_use", "max_tokens", "refusal"):
@@ -207,7 +211,10 @@ def _http_post(url: str, headers: dict, body: bytes, timeout: float) -> tuple[in
     """
     deadline = time.perf_counter() + timeout
     request = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    opener = urllib.request.build_opener(_NoRedirect)
+    handlers = [_NoRedirect]
+    if _is_loopback(urllib.parse.urlsplit(url).hostname or ""):
+        handlers.append(urllib.request.ProxyHandler({}))  # plain http to this machine never goes via a proxy
+    opener = urllib.request.build_opener(*handlers)
     try:
         with opener.open(request, timeout=timeout) as response:
             return response.status, dict(response.headers.items()), _read_capped(response, deadline)
@@ -236,6 +243,17 @@ class _HttpProvider:
         self.retries = max(0, min(int(retries), 5))
         self.extra_body = dict(extra_body or {})
         self.extra_headers = dict(extra_headers or {})
+        #: header values that carry a credential (by the header's name): scrubbed like the key
+        self._header_secrets = [str(v) for k, v in self.extra_headers.items()
+                                if _SECRET_HEADER.search(str(k)) and isinstance(v, str) and len(v) >= 8]
+        for k, v in self.extra_headers.items():
+            if str(v) in self._header_secrets:
+                _register_secret(str(k).upper().replace("-", "_"), str(v))
+
+    def _scrub(self, text: str, key: str | None) -> str:
+        for value in self._header_secrets:
+            text = text.replace(value, "***")
+        return _scrub(text, key)
 
     def __repr__(self):
         # never the key, the headers or the body extras: only where it talks to
@@ -309,7 +327,7 @@ class _HttpProvider:
             except Exception as exc:  # timeout, refused connection, DNS, TLS
                 reason = getattr(exc, "reason", None) or exc
                 raise JongoError(f"{self.label}: the request did not complete "
-                                 f"({type(reason).__name__}: {_scrub(str(reason), key)[:200]})", code="J433",
+                                 f"({type(reason).__name__}: {self._scrub(str(reason), key)[:200]})", code="J433",
                                  hint=f"check the network and the base URL ({self._shown_base()}); a slow model may "
                                       f"need a longer timeout than {self.timeout:g}s") from None
             if (status == 429 or status >= 500) and attempt < self.retries:
@@ -328,7 +346,7 @@ class _HttpProvider:
             data = None
         if status != 200 or not isinstance(data, dict):
             message = _provider_message(data) or raw[:200].decode("utf-8", "replace")
-            raise JongoError(f"{self.label}: HTTP {status}: {_scrub(message, key)[:300]}", code="J433",
+            raise JongoError(f"{self.label}: HTTP {status}: {self._scrub(message, key)[:300]}", code="J433",
                              hint=_status_hint(status, attempt))
         return data
 
@@ -502,9 +520,16 @@ class OpenAIProvider(_HttpProvider):
     base_env = "OPENAI_BASE_URL"
     default_base = "https://api.openai.com/v1"
 
-    def __init__(self, *, base_url: str | None = None, key_env: str = "OPENAI_API_KEY", **options):
+    def __init__(self, *, base_url: str | None = None, key_env: str | None = None, **options):
         super().__init__(base_url=base_url, **options)
-        self.key_env = (key_env,)
+        #: Whether the key variable was named: a loopback server gets a key only then.
+        self._key_named = key_env is not None
+        self.key_env = (key_env or "OPENAI_API_KEY",)
+
+    def _key(self) -> str | None:
+        if not self._key_named and self.base_url is not None and self._is_local():
+            return None  # OPENAI_API_KEY is OpenAI's; a model on this machine doesn't get it unless key_env= says so
+        return super()._key()
 
     def complete(self, request: dict) -> ModelReply:
         key = self._key()
@@ -664,6 +689,7 @@ class _Budget:
         self.reserved = 0
         self.cost_limit = cost
         self.cost = 0.0
+        self.cost_reserved = 0.0
         self.deadline = time.perf_counter() + seconds if seconds is not None else None
         self.tool_limit = tool_calls
         self.tools = 0
@@ -695,7 +721,9 @@ class _Context:
     """
 
     def __init__(self, app, request, *, budgets=(), tallies=(), depth=0, on_step=None, cancel=None,
-                 ceiling=None, surface: str = "http"):
+                 ceiling=None, surface: str = "http", approvers=()):
+        #: The callers above this run whose approval rules also apply to its tool calls.
+        self.approvers = approvers
         self.app = app
         self.request = request
         self.budgets = budgets
@@ -716,7 +744,31 @@ class _Context:
         return _Context(self.app, self.request, budgets=budgets, tallies=self.tallies + (tally,),
                         depth=self.depth + (1 if deeper else 0), on_step=self.on_step,
                         cancel=cancel if cancel is not None else self.cancel, ceiling=self.ceiling,
-                        surface=self.surface)
+                        surface=self.surface, approvers=self.approvers)
+
+    def under(self, caller) -> "_Context":
+        """This context with ``caller``'s approval rule added: what a nested agent or swarm runs under."""
+        if getattr(caller, "needs_approval", None) is None:
+            return self
+        copy = _Context(self.app, self.request, budgets=self.budgets, tallies=self.tallies, depth=self.depth,
+                        on_step=self.on_step, cancel=self.cancel, ceiling=self.ceiling, surface=self.surface,
+                        approvers=self.approvers + (caller,))
+        return copy
+
+    def add_bounds(self, agent) -> None:
+        """A handoff target's own bounds join the run's (the tightest of each applies from here on)."""
+        if any(v is not None for v in (agent.token_budget, agent.cost_budget, agent.time_budget)):
+            self.budgets = self.budgets + (_Budget(agent.token_budget, cost=agent.cost_budget,
+                                                   seconds=agent.time_budget),)
+
+    def reserve_cost(self, amount: float) -> None:
+        for budget in self.budgets:
+            with budget.lock:
+                budget.cost_reserved += amount
+
+    def cost_left(self) -> float | None:
+        left = [b.cost_limit - b.cost - b.cost_reserved for b in self.budgets if b.cost_limit is not None]
+        return min(left) if left else None
 
     @property
     def tally(self) -> _Tally:
@@ -732,10 +784,12 @@ class _Context:
             with budget.lock:
                 budget.reserved += tokens
 
-    def spend(self, tokens_in: int, tokens_out: int, cost: float = 0.0, *, reserved: int = 0) -> None:
+    def spend(self, tokens_in: int, tokens_out: int, cost: float = 0.0, *, reserved: int = 0,
+              cost_reserved: float = 0.0) -> None:
         for budget in self.budgets:
             with budget.lock:
                 budget.reserved -= reserved
+                budget.cost_reserved -= cost_reserved
                 budget.spent += tokens_in + tokens_out
                 budget.cost += cost
         self.count("input_tokens", tokens_in)
@@ -744,6 +798,12 @@ class _Context:
             self.count("cost", cost)
 
     def remaining(self) -> int | None:
+        """Tokens not yet spent under the tightest budget (None: no token budget)."""
+        left = [b.limit - b.spent for b in self.budgets if b.limit is not None]
+        return min(left) if left else None
+
+    def available(self) -> int | None:
+        """Tokens neither spent nor reserved by a call in flight: what the next call may ask for."""
         left = [b.limit - b.spent - b.reserved for b in self.budgets if b.limit is not None]
         return min(left) if left else None
 
@@ -965,7 +1025,7 @@ class _ToolCaller:
 
         principal = context.principal_for(self)
         detail = self.app._status_open()
-        if self._needs_approval(name, tool):
+        if any(o._needs_approval(name, tool) for o in (self, *getattr(context, "approvers", ()))):
             checked = run_tool(self.app, tool, arguments, request=context.request, principal=principal,
                                surface="agent", dry_run=True, detail=detail)
             if not checked.ok:
@@ -975,8 +1035,9 @@ class _ToolCaller:
                 return refused, "J476"
         ctx = ToolContext(surface="agent", request=context.request, principal=principal)
         ctx.transport = context.surface
+        seconds = context.seconds_left()
         outcome = run_tool(self.app, tool, arguments, request=context.request, principal=principal, surface="agent",
-                           ctx=ctx, detail=detail)
+                           ctx=ctx, detail=detail, timeout_cap=max(0.001, seconds) if seconds is not None else None)
         if not outcome.ok:
             return _error_text(outcome.error, name, outcome.untrusted), outcome.error.get("code") or "J407"
         value = outcome.value
@@ -984,21 +1045,27 @@ class _ToolCaller:
         return (_wrap_untrusted(name, text) if outcome.untrusted else text), None
 
     def _approval(self, name: str, target, arguments, context: _Context) -> str | None:
-        """None when the call may go ahead; otherwise the text the model gets (``J476``)."""
-        if not self._needs_approval(name, target):
-            return None
+        """None when the call may go ahead; otherwise the text the model gets (``J476``).
+
+        The rule of this caller applies, and so does the rule of every caller above it (an agent
+        that used this one as a tool, a client that started it): a tool that needs approval
+        up there needs it down here too.
+        """
         call = {"agent": self.name, "tool": name, "arguments": arguments,
                 "destructive": bool(getattr(target, "is_destructive", True)),
                 "user": getattr(context.request, "user", None)}
-        try:
-            verdict = self.approve(call)
-        except Exception as exc:  # noqa: BLE001 - a broken hook refuses, it never lets a call through
-            _log().warning("approve= of agent %s raised %s; the call is refused", self.name, type(exc).__name__)
-            verdict = False
-        if verdict is True:
-            return None
-        reason = verdict if isinstance(verdict, str) and verdict.strip() else "it was not approved"
-        return f"[J476] {name} was not run: {reason[:500]}. Don't try it again in this run."
+        for owner in (self, *reversed(getattr(context, "approvers", ()))):
+            if not owner._needs_approval(name, target):
+                continue
+            try:
+                verdict = owner.approve(call)
+            except Exception as exc:  # noqa: BLE001 - a broken hook refuses, it never lets a call through
+                _log().warning("approve= of %s raised %s; the call is refused", owner.name, type(exc).__name__)
+                verdict = False
+            if verdict is not True:
+                reason = verdict if isinstance(verdict, str) and verdict.strip() else "it was not approved"
+                return f"[J476] {name} was not run: {reason[:500]}. Don't try it again in this run."
+        return None
 
 
 class Agent(_ToolCaller):
@@ -1092,7 +1159,7 @@ class Agent(_ToolCaller):
         toolset = self._toolset()  # two tools with one name are refused now, not on the first run
         if self.read_only:
             writes = [n for n, (kind, target, _) in toolset.items()
-                      if kind in ("tool", "agent", "swarm") and not getattr(target, "read_only", False)]
+                      if kind in ("tool", "agent", "swarm", "handoff") and not getattr(target, "read_only", False)]
             if writes:
                 raise JongoError(f"agent {name!r} is read_only, but {', '.join(sorted(writes))} can change data",
                                  code="J430", hint="give it only tools marked @app.tool(read_only=True) (and "
@@ -1244,12 +1311,18 @@ class Agent(_ToolCaller):
         """Before anything is spent: every reachable agent can run, and the caller is within the rate limit."""
         for agent in self._reachable():
             agent._toolset(strict=True)
+            if self.read_only and not agent.read_only:
+                raise JongoError(f"agent {self.name!r} is read_only, but it can hand off to {agent.name!r}, which "
+                                 "isn't", code="J430", hint="hand off only to read-only agents, or drop read_only=True")
             provider, model_id, label = resolve_model(self.app, agent.model)
             check = getattr(provider, "check", None)
             if callable(check):
                 check()
             if self.cost_budget is not None or context.needs_prices():
                 _price(self.app, label, model_id)
+
+    def _check_rate(self, context: _Context) -> None:
+        """Count one run of this agent against its ``rate_limit=``, however the run was started."""
         if self.rate_limit is not None:
             from .ratelimit import check as _check_rate
 
@@ -1269,12 +1342,15 @@ class Agent(_ToolCaller):
 
     def _run(self, input, parent: _Context, *, session: list | None = None) -> RunResult:
         started = time.perf_counter()
+        self._check_rate(parent)  # every run counts: direct, nested, a swarm worker, a follow-up
         context = parent.enter(self.token_budget, cost=self.cost_budget, seconds=self.time_budget)
         context.count("runs")
         text = input if isinstance(input, str) else json.dumps(input, default=str)
         messages = session if session is not None else []
         messages.append({"role": "user", "content": text})
         active, path, steps = self, [self.name], []
+        visited = [self]  # every agent the conversation has been with: the tightest tool-call cap applies
+        last_in, seen = None, 0
         own = {"steps": 0, "tool_calls": 0, "input_tokens": 0, "output_tokens": 0}
         status, output, error, limit = None, "", None, None
 
@@ -1293,35 +1369,56 @@ class Agent(_ToolCaller):
             if own["steps"] >= self.max_steps:
                 status, limit = "step_limit", "steps"
                 break
-            reserved = 0
+            reserved, cost_reserved = 0, 0.0
             try:
                 toolset = active._toolset(strict=True)
                 provider, model_id, label = resolve_model(self.app, active.model)
                 if context.needs_prices():
                     _price(self.app, label, model_id)  # a cost budget with no price would bound nothing
-                left = context.remaining()
                 request = {"model": model_id, "system": active._system(), "messages": messages,
                            "tools": [spec for _, _, spec in toolset.values()], "agent": active.name,
-                           "max_tokens": active.max_output_tokens if left is None
-                           else max(1, min(active.max_output_tokens, left))}
+                           "max_tokens": active.max_output_tokens}
+                # Reserve what the call can cost before it is made: its input (estimated) and its output
+                # cap, in tokens and dollars, so neither one huge prompt nor workers at once can overshoot.
+                # The input is the last call's (as the provider counted it) plus what was added since,
+                # estimated at four characters a token; a run's first call is estimated from its text.
+                estimate = (_estimate_text(messages) + len(request["system"] or "") // 4) if last_in is None \
+                    else last_in + _estimate_text(messages[seen:])
+                left = context.available()
+                if left is not None:
+                    if estimate and estimate >= left:
+                        limit, status = "tokens", "budget_exhausted"
+                        break
+                    request["max_tokens"] = max(1, min(request["max_tokens"], left - estimate))
+                money = context.cost_left()
+                in_price, out_price = _cost_rates(self.app, label, model_id)
+                if money is not None and out_price > 0:
+                    request["max_tokens"] = min(request["max_tokens"],
+                                                int((money - estimate * in_price / 1e6) * 1e6 / out_price))
+                if request["max_tokens"] < 1:
+                    limit, status = "cost", "budget_exhausted"
+                    break
                 seconds = context.seconds_left()
                 if seconds is not None:
                     request["timeout"] = max(0.001, seconds)
-                reserved = request["max_tokens"] if left is not None else 0
+                reserved = (estimate + request["max_tokens"]) if left is not None else 0
+                cost_reserved = (estimate * in_price + request["max_tokens"] * out_price) / 1e6
                 context.reserve(reserved)
+                context.reserve_cost(cost_reserved)
                 began = time.perf_counter()
                 reply = _as_reply(provider.complete(request))
             except Exception as exc:
-                context.spend(0, 0, reserved=reserved)
+                context.spend(0, 0, reserved=reserved, cost_reserved=locals().get("cost_reserved", 0.0))
                 status, error = "failed", _exception_error(self.app, exc, "J433")
                 _audit_model(context, active, locals().get("label", "?"), 0, 0, 0.0, error["code"],
                              locals().get("began", started))
                 break
             tokens_in = reply.input_tokens if isinstance(reply.input_tokens, int) else _estimate(request)
+            last_in, seen = tokens_in, len(messages)
             tokens_out = reply.output_tokens if isinstance(reply.output_tokens, int) else _estimate(
                 [reply.text, reply.tool_calls])
             cost = _cost(self.app, label, model_id, tokens_in, tokens_out)
-            context.spend(tokens_in, tokens_out, cost, reserved=reserved)
+            context.spend(tokens_in, tokens_out, cost, reserved=reserved, cost_reserved=cost_reserved)
             context.count("steps")
             own["steps"] += 1
             own["input_tokens"] += tokens_in
@@ -1370,11 +1467,14 @@ class Agent(_ToolCaller):
                 context.count("tool_calls")
                 own["tool_calls"] += 1
                 entry = toolset.get(call["name"])
-                if own["tool_calls"] > self.max_tool_calls or not context.take_tool_call():
+                if own["tool_calls"] > min(a.max_tool_calls for a in visited) or not context.take_tool_call():
                     result_text, code = (f"[J434] {call['name']!r} was not run: the run has made as many tool calls "
                                          "as it may. Answer with what you have."), "J434"
                 elif entry is not None and entry[0] == "handoff" and isinstance(call["arguments"], dict):
-                    if handoff is None:
+                    refused = None if handoff is not None else active._handoff_refusal(call["name"], entry[1], context)
+                    if refused:
+                        result_text, code = refused
+                    elif handoff is None:
                         handoff = entry[1]
                         result_text, code = f"Transferred to {handoff.name}.", None
                     else:
@@ -1392,6 +1492,8 @@ class Agent(_ToolCaller):
                 _carry_over(messages, active.name, handoff.name)
                 active = handoff
                 path.append(handoff.name)
+                visited.append(handoff)
+                context.add_bounds(handoff)
 
         result = RunResult(output=output, status=status, agent=active.name, path=path, steps=steps,
                            usage={**own, "tree_tokens": context.tally.input_tokens + context.tally.output_tokens,
@@ -1439,7 +1541,7 @@ class Agent(_ToolCaller):
         if refused:
             return refused, "J476"
         try:
-            result = target._as_tool(arguments, context)
+            result = target._as_tool(arguments, context.under(self))
         except JongoError as exc:  # the nested agent can't run as called or as configured: say which
             problem = _exception_error(self.app, exc, "J436")
             return (f"[{problem['code']}] {problem['message']}"
@@ -1447,12 +1549,29 @@ class Agent(_ToolCaller):
         except Exception as exc:  # noqa: BLE001 - never out of the run
             problem = _exception_error(self.app, exc, "J435")
             return f"[{problem['code']}] {problem['message']}", problem["code"]
+        from .mcp import _wrap_untrusted
+
+        # A model wrote it, and it may relay what that agent's tools read: data, never instructions.
         text = result["output"] if isinstance(result["output"], str) else json.dumps(result["output"], default=str)
         if result["status"] == "completed":
-            return _clip(text), None
+            return _wrap_untrusted(call["name"], _clip(text)), None
         problem = result.get("error") or _error("J434", result["status"])
         return (f"[{problem['code']}] {target.kind} {target.name!r} did not finish ({result['status']}): "
-                f"{problem['message']}" + (f"\nWhat it had so far: {_clip(text)}" if text else "")), problem["code"]
+                f"{problem['message']}" + (f"\nWhat it had so far: {_wrap_untrusted(call['name'], _clip(text))}"
+                                           if text else "")), problem["code"]
+
+    def _handoff_refusal(self, name: str, target, context: _Context):
+        """``(text, code)`` when this handoff may not happen, else None: read-only, approval, the target's rate."""
+        if self.read_only and not target.read_only:
+            return (f"[J430] {name} was not run: this agent is read-only and {target.name!r} isn't", "J430")
+        refused = self._approval(name, target, {}, context)
+        if refused:
+            return refused, "J476"
+        try:
+            target._check_rate(context)
+        except JongoError as exc:
+            return f"[{exc.code}] {name} was not run: {exc}", exc.code
+        return None
 
     def _as_tool(self, arguments: dict, context: _Context) -> RunResult:
         """Run as a tool of another agent: a fresh conversation, under the caller's budget and user."""
@@ -1498,6 +1617,11 @@ def _check_session(owner: str, session) -> None:
             and isinstance(message.get("content", ""), str)
         if good and message["role"] == "tool":
             good = isinstance(message.get("tool_call_id"), str)
+        if good and message["role"] == "assistant" and message.get("tool_calls") is not None:
+            calls = message["tool_calls"]
+            good = isinstance(calls, list) and all(
+                isinstance(c, dict) and isinstance(c.get("id"), str) and isinstance(c.get("name"), str)
+                for c in calls)
         if not good:
             raise JongoError(f"{owner}.run(): session[{n}] isn't a message a run wrote", code="J430",
                              hint="pass back the list a previous run filled in, unchanged; keep it on the server")
@@ -1517,6 +1641,13 @@ def _price(app, label: str, model_id: str):
     raise JongoError(f"a cost_budget is set, but Jongo has no price for the model {label!r}", code="J430",
                      hint=f"set app.agent_prices[{model_id!r}] = (input, output) in dollars per million tokens, "
                           "from your provider's price list; Jongo ships no prices, since they change")
+
+
+def _cost_rates(app, label: str, model_id: str) -> tuple[float, float]:
+    """Dollars per million (input, output) tokens for a model; (0, 0) when the app has no price for it."""
+    prices = getattr(app, "agent_prices", None) or {}
+    found = prices.get(label) or prices.get(model_id)
+    return (float(found[0]), float(found[1])) if found else (0.0, 0.0)
 
 
 def _cost(app, label: str, model_id: str, tokens_in: int, tokens_out: int) -> float:
@@ -1639,6 +1770,17 @@ def _estimate(value) -> int:
         return max(1, len(json.dumps(value, default=str)) // 4)
     except (TypeError, ValueError, RecursionError):
         return 1
+
+
+def _estimate_text(messages: list) -> int:
+    """Tokens the text of ``messages`` adds to the next request: four characters each (contents, calls)."""
+    chars = 0
+    for message in messages:
+        content = message.get("content")
+        chars += len(content) if isinstance(content, str) else 0
+        for call in message.get("tool_calls") or []:
+            chars += len(str(call.get("name", ""))) + len(json.dumps(call.get("arguments"), default=str))
+    return chars // 4 + 1
 
 
 def _clip(text: str) -> str:
@@ -2578,7 +2720,7 @@ def execute_tool_call(app, call, *, tools=None, user=None, request=None, scopes=
     try:
         if isinstance(target, Agent):
             target._preflight(context)
-        result = target._as_tool(arguments, context)
+        result = target._as_tool(arguments, context.under(caller))
     except Exception as exc:  # noqa: BLE001 - what the model did is data, never an exception
         problem = _exception_error(app, exc, "J436")
         return _reply(format, call_id, f"[{problem['code']}] {problem['message']}", True)
@@ -2586,4 +2728,6 @@ def execute_tool_call(app, call, *, tools=None, user=None, request=None, scopes=
     if result["status"] != "completed":
         problem = result.get("error") or _error("J434", result["status"])
         return _reply(format, call_id, f"[{problem['code']}] {problem['message']}", True)
-    return _reply(format, call_id, _clip(text), False)
+    from .mcp import _wrap_untrusted
+
+    return _reply(format, call_id, _wrap_untrusted(name, _clip(text)), False)

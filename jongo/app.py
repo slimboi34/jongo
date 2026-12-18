@@ -994,7 +994,7 @@ class Jongo:
 
     def tool(self, fn=None, *, name=None, title=None, description=None, read_only=False, destructive=None,
              idempotent=False, open_world=False, scopes=(), login_required=False, admin_required=False,
-             rate_limit=None, surfaces=("mcp", "cli"), confirm=None, examples=(), output=True, timeout=None,
+             rate_limit=None, surfaces=("mcp", "cli", "agent"), confirm=None, examples=(), output=True, timeout=None,
              max_output=None, on_overflow="error", untrusted=None, audit_args="digest"):
         """Mark a function as a tool for AI agents: an MCP tool and a command of the app's CLI.
 
@@ -1015,7 +1015,7 @@ class Jongo:
             scopes: what an MCP token must hold to see and call it (all of them).
             login_required, admin_required, rate_limit: as on ``@server``, for a plain
                 function. On a ``@server`` function say them once, on ``@server`` (``J423``).
-            surfaces: ``"mcp"`` and/or ``"cli"``.
+            surfaces: ``"mcp"``, ``"cli"`` and/or ``"agent"`` (an in-app agent, and :meth:`tool_schemas`).
             confirm: the CLI's question before a destructive call; ``{param}`` is filled in.
             examples: argument dicts, shown in help and the manifest and checked by ``jongo check``.
             output: True derives ``outputSchema`` from the return annotation, False omits it,
