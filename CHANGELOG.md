@@ -1,6 +1,126 @@
 # Changelog
 
-## 0.9.0 (2026-11-24)
+## 0.9.0 (2026-12-18)
+
+**Drive your app with your own AI API, securely.** 0.8.0 put agents and swarms inside the
+app; 0.9.0 puts them on the same pipeline every other caller of a tool goes through, and
+adds what you need to run them on your own Anthropic, OpenAI, OpenRouter or local model
+without handing a model the keys to the app. An agent's tools are an explicit allowlist of
+`@app.tool` and `@server` functions, called with the scopes the agent needs (never more than
+the MCP client that started it holds), the user it acts as, the rate limit, typed arguments,
+time and output limits, redaction and the audit log. Destructive calls can wait for
+`approve=`; every run has bounds in tokens, dollars, seconds and tool calls that hold under
+concurrency; tool output is marked as untrusted data; model calls and tool calls are
+audited without their content. If you already run the loop with the official Anthropic or
+OpenAI SDK, `app.tool_schemas()` and `app.execute_tool_call()` give the model the app's tools
+through the same checks. The 0.8.0 agent code had its first security review here (two
+adversarial passes, every finding with a regression test). See guide §28 and §29.
+
+This release also ships three lines of work built after 0.7.1 and never published on their
+own (their notes follow, under their own headings): **agent surfaces** (one `@app.tool`
+definition is an MCP tool, an agent CLI command and a browser call), **standalone tool
+servers** (`ToolServer`, secure by default) and **an optional Rust accelerator**
+(`jongo[fast]`). The two lines numbered some things the same way, so the never-published
+ones moved: the branch's error codes J430-J432 are **J437-J439** (0.8.0's J430-J436 keep
+their numbers), its patterns 17 and 18 are **18 and 19**, and the guide is now §26 tool
+servers, §27 tools inside a web app, §28 agents and swarms, §29 secure agents, §30 the
+accelerator.
+
+### Read before upgrading (from 0.8.0)
+
+- **An agent's tool call goes through the tool pipeline** (`jongo.tools.run_tool`, surface
+  `"agent"`), not straight to the function: it is bounded by the app's tool limits (60 s,
+  1 MiB of output, 8 calls at once: `Jongo(tool_timeout=, tool_max_output=,
+  tool_max_concurrent=)`, `None` for none), its text is stripped of invisible characters and
+  credential-shaped text is masked, it is written to the audit log when that is on, and a
+  marked tool's `scopes=` must be held by the agent. Unmarked `@server` functions behave as
+  before otherwise.
+- **What a sub-agent or a swarm answers reaches the calling model marked as untrusted data**
+  (between `[untrusted content from NAME: begin <nonce>]` and `[end <nonce>]`), as does the
+  result of an `open_world=True` or `untrusted=True` tool. MCP results of an agent carry
+  `"untrusted": true`.
+- **Budgets no longer overshoot by a call.** Before each model call a run reserves the
+  call's input (the last count plus what was added since, estimated at four characters a
+  token) and its output cap, so it stops *before* a call the budget can't cover; runs under a
+  tight `token_budget` make fewer calls than in 0.8.0. Concurrent workers reserve too.
+- **`max_tool_calls` defaults to 32 per run**; calls past it are answered `J434` unrun.
+- **`rate_limit=` on an agent counts every run** (nested, swarm workers, handoff targets).
+- **The Anthropic provider sends `anthropic-version: 2023-06-01`**, the version the API
+  documents (0.8.0 sent `2026-10-21`). Override it with `extra_headers=` if you need another.
+- **`OpenAIProvider(base_url=<this machine>)` no longer sends `OPENAI_API_KEY`** unless
+  `key_env=` names it; plain `http` to this machine bypasses any proxy; a base URL with a user
+  name or password is refused (`J432`).
+- **`session=` lists are checked**: an entry a run couldn't have written (a `system` role, a
+  tool result without its call id, malformed tool calls) is refused (`J430`).
+- **`describe(app)` agent entries gain** `scopes`, `read_only`, `max_tool_calls`,
+  `cost_budget`, `time_budget`, `rate_limit` and `needs_approval`; tool kinds are `tool`
+  (an `@app.tool`), `function` (an unmarked `@server`), `agent`, `swarm`, `handoff`. Swarm
+  entries gain `cost_budget`, `time_budget`, `max_tool_calls`. `usage` gains `cost_usd` once
+  `app.agent_prices` has prices.
+- **`@app.tool` surfaces default to `("mcp", "cli", "agent")`**; a tool declared with
+  `surfaces=` that leaves out `"agent"` can't be given to an agent (`J430`).
+- From the agent-surfaces and tool-server lines (new to anyone on 0.8.0): the MCP endpoint
+  answers a missing or wrong token with 401 (was 403), `app.mcp()` with no `tools=` serves the
+  `@app.tool` tools, stdio calls run concurrently, the CLI prints no tracebacks, and every
+  `@app.tool` call has the limits above. Details under "Changed (agent surfaces and tool
+  servers)".
+
+### Added (secure agents with your own AI API)
+
+- **Least privilege on `app.agent()`**: `tools=` takes `@app.tool` functions as well as
+  `@server` ones; `scopes=` (default: what its marked tools need), cut down to the caller's
+  when an MCP client or `execute_tool_call(scopes=)` starts the run; `read_only=True`, which
+  refuses a tool, sub-agent or handoff that can change data.
+- **Approval**: `approve=fn(call)` and `needs_approval="destructive"|"all"|[names]`. The hook
+  sees the validated arguments and the user; anything but `True` refuses the call (new code
+  **`J476`**), a raising hook refuses, and a rule follows the call into sub-agents, swarms and
+  handoffs.
+- **Budgets**: `cost_budget=` (dollars, priced from the new `app.agent_prices`, which ships
+  empty; a model with no price fails closed), `time_budget=` (seconds, model and tool calls),
+  `max_tool_calls=`, and `rate_limit=` on agents; `cost_budget`, `time_budget` and
+  `max_tool_calls` on swarms. Results say which bound stopped them in `limit`.
+- **The `route` swarm shape**: a router agent picks one of the agents given; a reply naming
+  any other fails (`J436`).
+- **`app.tool_schemas(tools=None, *, format="anthropic"|"openai"|"mcp", scopes=None)`** and
+  **`app.execute_tool_call(call, *, tools=None, user=None, request=None, scopes=None,
+  approve=None, needs_approval=None, format=None)`** (also `jongo.agents.tool_schemas` /
+  `execute_tool_call`): bring your own client. A call may be a dict or an SDK object; the
+  answer is the provider's tool-result shape, and a mistake is an error result, never an
+  exception.
+- **`agent.as_tool()` / `swarm.as_tool()`** (`jongo.agents.AgentTool`): an agent as one tool;
+  `app.mcp(tools=[agent])` lists it in the same table as the app's tools.
+- **`openrouter/<vendor>/<model>`** model strings (`OPENROUTER_API_KEY`).
+- **Model calls in the audit log**: one `"agent_audit": 1` line per call (agent, model,
+  tokens, cost, stop, outcome, duration; never a prompt, a reply or a key). Tool calls are the
+  contract's ordinary records with `"principal": "agent:<name>"`.
+- Guide §29, "Secure agents with your own AI API", whose examples run as tests; `jongo
+  context` and the scaffold's `AGENTS.md` describe the agent rules.
+
+### Security (the first review of 0.8.0's agents and swarms)
+
+Two adversarial passes with running repros; each fix has a regression test in
+`tests/test_agents_090.py`.
+
+- **High: an agent offered over MCP ignored the caller's token scopes**, and a `read_only`
+  agent could hand off to one that writes (also listed as read-only over MCP). Fixed by the
+  scope ceiling and the read-only checks above.
+- **Medium: budgets could be blown through**: one tool result billed ~150k input tokens on a
+  2,000-token budget; sixteen workers spent sixteen times a cost budget; a negative usage
+  count from a provider refunded a budget. Fixed by reservations and by ignoring counts that
+  aren't non-negative integers.
+- **Medium: approval and rate limits had holes**: handoffs skipped approval, an outer
+  approval rule didn't follow a tool into a sub-agent or past a handoff, and an agent's rate
+  limit counted only direct runs.
+- **Medium: keys in `extra_headers=` were shown if a gateway echoed them.** Header values
+  that look like credentials (by name or length, bytes included, the token after a scheme on
+  its own) are registered with the redactor; a key read from the environment is too.
+- **Low**: a loopback provider was sent `OPENAI_API_KEY`; plain `http` to localhost honoured
+  `HTTP_PROXY` (the key went to the proxy); `time_budget` didn't bound tool calls; a handoff
+  target's own caps were dropped; a slow-dripping provider could outlast `timeout`; base URLs
+  with credentials or a query were shown in errors; untrusted markers were lost through a
+  sub-agent and cut off on a handoff.
+
+### Agent surfaces and standalone tool servers
 
 **Agent surfaces: your app as an MCP server and an agent CLI, from one definition.** Mark a
 function with `@app.tool` (data with `@app.resource`, message templates with `@app.prompt`)
@@ -30,7 +150,7 @@ strict mode that watches each tool call (a tripwire, not a sandbox), security li
 entry, and `jongo new --template tool-server`. The guard core is shared byte for byte with
 WebCortex. See guide §26 and `examples/patterns/19_tool_server.py`.
 
-### Added
+### Added (standalone tool servers)
 
 - **`jongo.ToolServer`** (a standalone MCP server and agent CLI: no database, pages or key file;
   serverInfo is its package's name and version; `app.main` is the console-script entry) and the
@@ -118,7 +238,7 @@ WebCortex. See guide §26 and `examples/patterns/19_tool_server.py`.
   `J437` return value can't be serialised, `J438` call cancelled, `J439` protocol version or
   request headers refused, `J517` CLI usage error, `J518` can't reach the MCP endpoint.
 
-### Changed
+### Changed (agent surfaces and tool servers)
 
 - **New refusals for every app with tools.** Each `@app.tool` call now has a 60 s timeout
   (`J455`), a 1 MiB cap on its encoded result (`J456`) and the app runs at most 8 at once
@@ -421,8 +541,78 @@ Jongo:
   custom iterables, dict views) are already evaluated inside the call, and a timed-out call is
   retryable only for read-only or idempotent tools.
 
+### The Rust accelerator
+
+**An optional Rust accelerator.** `pip install "jongo[fast]"` adds `jongo-speedups`, a compiled
+extension that renders pages to HTML and encodes JSON in Rust. Its output is the Python
+output, byte for byte, with the same errors and the same calls into your code in the same
+order; Jongo checks that at start-up and falls back to Python whenever it can't be sure. Jongo
+itself is unchanged: still pure Python with zero dependencies and two files on PyPI, and
+without the extra nothing differs. Measured with `benchmarks/accel.py` (in-process, Python
+against Rust, interleaved): the 100-row list page 1.31x faster, a 1,400-node page 1.54x, a
+server call returning 100 rows 1.37x; rendering alone 3.5x and 4.4x, and the JSON for 100 rows
+4.0x. Small requests gain about 7%. Two pure-Python fixes found while profiling make every
+install faster too (`benchmarks/accel.py --pure`, 0.7.1 then 0.8.0: `/json` 23.6 → 17.9 µs,
+the 100-row server call 371 → 308 µs).
+
+### Added (Rust accelerator)
+
+- **`jongo-speedups`** (`speedups/`, built with maturin; `jongo[fast]` pins it to Jongo's exact
+  version, CPython only): `render_to_string` and JSON encoding in Rust, for `json_response` (so
+  every server-call result), a page's embedded tree and navigation responses. Abi3 wheels for
+  Linux, macOS and Windows; free-threaded Python runs pure Python. See guide §30.
+- **`jongo._accel`** picks the implementation once, at import: not when `JONGO_PURE=1`, not on
+  a free-threaded interpreter (the extension isn't even loaded), and only when the extension's
+  version and interface number match and its start-up self-test agrees with Python.
+  `jongo._accel.status()` says what it chose and why.
+- **`jongo doctor` reports the accelerator**: active (and with which features), pure Python
+  (and why), or installed but unused, a warning with the new code **`J516`** (version or
+  interface mismatch, import error, failed self-test), also logged once at start-up.
+- `benchmarks/accel.py`: the in-process timings above, for your own hardware.
+
+### Changed (Rust accelerator)
+
+- **A route's handler signature is read once**, on its first request, instead of on every
+  request (`inspect.signature` was 8 µs of a 20 µs `/json`), and its annotations are resolved
+  only when a query parameter needs converting. A failure to resolve them isn't kept, so an
+  annotation naming something defined later still applies once it exists. Replacing
+  `route.handler` reads the new one.
+- **`to_json_data` builds an error's location only when it raises**, so dict keys are no
+  longer `repr()`'d unless an error message names them; results and messages are unchanged.
+- `jongo.__version__` is set before `jongo/__init__.py`'s imports (the accelerator check reads it).
+- CI runs Python 3.10 to 3.14 (3.14t allowed to fail: the suite has never run free-threaded),
+  the whole suite again with the accelerator on Linux, macOS and Windows, and `cargo fmt`,
+  `clippy -D warnings` and the Rust tests. `publish.yml` builds and publishes `jongo-speedups`
+  (sdist, three required wheels, three best-effort ones) before `jongo`, and checks every place
+  that names the version agrees.
+
+### Not in this release (Rust accelerator)
+
+- **A Rust multipart parser** was built and measured, and left out: 10.7x on 900 fields, but
+  only 2.8x on a 4 MB upload against a 4x target, because the part-count check that runs first
+  in Python is a third of the time there. Form parsing stays Python, as in 0.7.1.
+- Free-threaded wheels: none until the differential tests run on a free-threaded build.
+
+### Tests (Rust accelerator, as built)
+
+1,074 → 1,358 with the accelerator (1,344 passed; 14 skipped: the 13 PostgreSQL tests and one
+3.14-only check), forwards and in reversed file order; with `JONGO_PURE=1` the differential
+tests skip (1,149 passed, 209 skipped). New:
+`tests/test_fixes_080.py`, `test_accel_select.py` (every selection reason, with stub modules),
+`test_accel_render.py` and `test_accel_json.py` (seeded differential tests of every accelerated
+function against its Python twin, 2,000 cases x 5 seeds each, plus every trap named in the plan:
+trailing newlines that the name regexes accept, option/select, raw text, dangerous URLs, lone
+surrogates, float repr ties, colliding keys, dicts changed mid-walk) and
+`test_accel_security.py` (XSS, J111/J112 and the multipart caps and linear cost, under both
+implementations). Before release each differential function ran 1,000,000 cases without a
+difference. The Rust core has unit tests and proptest fuzzing (no panic on arbitrary bytes).
+
 ### Known limits
 
+- Agents: a budget is checked with the next call's input estimated at four characters a
+  token, so it can be passed by the difference between that estimate and the provider's
+  count; Jongo ships no prices; `approve=` must answer on the run's thread (there is no
+  approval queue); `max_steps` of a handoff target isn't applied.
 - Strict mode is a tripwire, not a sandbox: it doesn't limit reads, and ctypes, C extensions,
   functions captured before it was installed and permitted child processes can step around it. File roots on Windows are
   checked lexically and by real path, best effort. A marker on untrusted text is advice to the
@@ -448,71 +638,11 @@ Jongo:
 - Verified on macOS only, against the official `mcp` SDK 2.3.0 client; Linux and Windows are
   covered by CI.
 
-## 0.8.0 (2026-11-22)
-
-**An optional Rust accelerator.** `pip install "jongo[fast]"` adds `jongo-speedups`, a compiled
-extension that renders pages to HTML and encodes JSON in Rust. Its output is the Python
-output, byte for byte, with the same errors and the same calls into your code in the same
-order; Jongo checks that at start-up and falls back to Python whenever it can't be sure. Jongo
-itself is unchanged: still pure Python with zero dependencies and two files on PyPI, and
-without the extra nothing differs. Measured with `benchmarks/accel.py` (in-process, Python
-against Rust, interleaved): the 100-row list page 1.31x faster, a 1,400-node page 1.54x, a
-server call returning 100 rows 1.37x; rendering alone 3.5x and 4.4x, and the JSON for 100 rows
-4.0x. Small requests gain about 7%. Two pure-Python fixes found while profiling make every
-install faster too (`benchmarks/accel.py --pure`, 0.7.1 then 0.8.0: `/json` 23.6 → 17.9 µs,
-the 100-row server call 371 → 308 µs).
-
-### Added
-
-- **`jongo-speedups`** (`speedups/`, built with maturin; `jongo[fast]` pins it to Jongo's exact
-  version, CPython only): `render_to_string` and JSON encoding in Rust, for `json_response` (so
-  every server-call result), a page's embedded tree and navigation responses. Abi3 wheels for
-  Linux, macOS and Windows; free-threaded Python runs pure Python. See guide §28.
-- **`jongo._accel`** picks the implementation once, at import: not when `JONGO_PURE=1`, not on
-  a free-threaded interpreter (the extension isn't even loaded), and only when the extension's
-  version and interface number match and its start-up self-test agrees with Python.
-  `jongo._accel.status()` says what it chose and why.
-- **`jongo doctor` reports the accelerator**: active (and with which features), pure Python
-  (and why), or installed but unused, a warning with the new code **`J516`** (version or
-  interface mismatch, import error, failed self-test), also logged once at start-up.
-- `benchmarks/accel.py`: the in-process timings above, for your own hardware.
-
-### Changed
-
-- **A route's handler signature is read once**, on its first request, instead of on every
-  request (`inspect.signature` was 8 µs of a 20 µs `/json`), and its annotations are resolved
-  only when a query parameter needs converting. A failure to resolve them isn't kept, so an
-  annotation naming something defined later still applies once it exists. Replacing
-  `route.handler` reads the new one.
-- **`to_json_data` builds an error's location only when it raises**, so dict keys are no
-  longer `repr()`'d unless an error message names them; results and messages are unchanged.
-- `jongo.__version__` is set before `jongo/__init__.py`'s imports (the accelerator check reads it).
-- CI runs Python 3.10 to 3.14 (3.14t allowed to fail: the suite has never run free-threaded),
-  the whole suite again with the accelerator on Linux, macOS and Windows, and `cargo fmt`,
-  `clippy -D warnings` and the Rust tests. `publish.yml` builds and publishes `jongo-speedups`
-  (sdist, three required wheels, three best-effort ones) before `jongo`, and checks every place
-  that names the version agrees.
-
-### Not in this release
-
-- **A Rust multipart parser** was built and measured, and left out: 10.7x on 900 fields, but
-  only 2.8x on a 4 MB upload against a 4x target, because the part-count check that runs first
-  in Python is a third of the time there. Form parsing stays Python, as in 0.7.1.
-- Free-threaded wheels: none until the differential tests run on a free-threaded build.
-
 ### Tests
 
-1,074 → 1,358 with the accelerator (1,344 passed; 14 skipped: the 13 PostgreSQL tests and one
-3.14-only check), forwards and in reversed file order; with `JONGO_PURE=1` the differential
-tests skip (1,149 passed, 209 skipped). New:
-`tests/test_fixes_080.py`, `test_accel_select.py` (every selection reason, with stub modules),
-`test_accel_render.py` and `test_accel_json.py` (seeded differential tests of every accelerated
-function against its Python twin, 2,000 cases x 5 seeds each, plus every trap named in the plan:
-trailing newlines that the name regexes accept, option/select, raw text, dangerous URLs, lone
-surrogates, float repr ties, colliding keys, dicts changed mid-walk) and
-`test_accel_security.py` (XSS, J111/J112 and the multipart caps and linear cost, under both
-implementations). Before release each differential function ran 1,000,000 cases without a
-difference. The Rust core has unit tests and proptest fuzzing (no panic on arbitrary bytes).
+See the counts in the pull request for this release: the full suite runs with `JONGO_PURE=1`
+and with the accelerator, forwards and in reversed file order, and on Python 3.10.
+
 ## 0.8.0 (2026-12-16)
 
 **Agents and swarms inside the app.** Until now Jongo spoke to models from the outside: `jongo

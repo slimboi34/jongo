@@ -516,7 +516,8 @@ surprises in a browser. From Python: `jongo.describe(app)`, `jongo.context(app)`
 ## Agents and swarms
 
 The section above is about a model that writes the app. This one is a model that runs inside
-it. An agent is a model, its instructions, and the `@server` functions it may call:
+it, on your own AI API (your Anthropic, OpenAI or OpenRouter key, or a local model). An agent
+is a model, its instructions, and the `@app.tool` or `@server` functions it may call:
 
 ```python
 @server(login_required=True)
@@ -530,8 +531,10 @@ def cancel_order(request, order: Order) -> dict:
 support = app.agent(
     "support",
     instructions="Help the customer with their order. Be brief.",
-    tools=[find_order, cancel_order],
-    model="claude-opus-5-5",            # or "gpt-5.6-terra", "ollama/llama3.3"; unset reads JONGO_AGENT_MODEL
+    tools=[find_order, cancel_order],   # the allowlist
+    model="claude-sonnet-5-5",          # or "openai/...", "openrouter/...", "ollama/..."; unset reads JONGO_AGENT_MODEL
+    approve=lambda call: call["user"] is not None,   # destructive calls need this to say yes
+    token_budget=50_000, time_budget=60, rate_limit="20/hour",
 )
 
 
@@ -541,14 +544,19 @@ def ask(request, question: str) -> dict:
     return {"answer": result.output, "status": result.status}
 ```
 
-A tool call from the model goes through the door a browser call goes through: arguments are
-validated against the type hints, `login_required` and `admin_required` are enforced for the
-user the run acts as, rate limits are counted. A refused call goes back to the model as a tool
-error with its Jongo code and hint, so **an agent never has more authority than its user**,
-and a run with no user is anonymous.
+A tool call from the model goes through the pipeline an MCP or CLI call goes through: the
+agent's allowlist and scopes (never more than the MCP client that started it holds),
+`login_required` and `admin_required` for the user the run acts as, rate limits, typed
+arguments, time and output limits, redaction and the audit log. A refused call goes back to
+the model as a tool error with its Jongo code and hint, so **an agent never has more
+authority than its user**, and a run with no user is anonymous. What a tool reads from
+outside reaches the model marked as untrusted data, and nothing it says can add a tool or a
+scope.
 
-Every run is bounded (`max_steps`, `token_budget`, nesting depth) and returns a result that
-says how it ended: `completed`, `step_limit`, `budget_exhausted` or `failed`. Agents hand off
+Every run is bounded (`max_steps`, `max_tool_calls`, `token_budget`, `cost_budget`,
+`time_budget`, nesting depth, with reservations so concurrent workers can't overshoot) and
+returns a result that says how it ended: `completed`, `step_limit`, `budget_exhausted` or
+`failed`. Agents hand off
 to each other (`handoffs=["billing"]`) and call each other as tools (`tools=[researcher]`).
 
 A swarm runs several agents on one job under **one shared token budget** and a concurrency
@@ -562,14 +570,26 @@ crew.parallel([lawyer, engineer], question)             # several agents, one in
 crew.vote([a, b, c], question)                          # plurality, or judge=
 crew.refine(writer, critic, brief, max_rounds=3)        # draft, criticise, redraft
 crew.orchestrate(planner, worker, goal, reduce=editor)  # the planner writes the task list
+crew.route(triage, [billing, shipping], question)       # one agent picks who answers
+```
+
+Already running the loop with the official Anthropic or OpenAI SDK? Keep it, and hand the
+model the app's tools through the same checks:
+
+```python
+tools = app.tool_schemas(format="anthropic")                  # or "openai", "mcp"
+...
+result = app.execute_tool_call(block, request=request)        # a tool_use block -> a tool_result block
 ```
 
 Providers are the Anthropic Messages API and any OpenAI-compatible chat-completions endpoint
 (OpenAI, Ollama, vLLM, a gateway), spoken over the standard library: no SDK, still zero
-dependencies. Keys are read from the environment and never logged. `jongo.testing.FakeModel`
-scripts a model, so agent code is tested offline and deterministically.
+dependencies. Keys are read from the environment, never logged or shown, sent only over
+`https` (plain `http` only to this machine). `jongo.testing.FakeModel` scripts a model, so
+agent code is tested offline and deterministically.
 [Guide §28](docs/guide.md#28-agents-and-swarms-inside-the-app) is the full reference, with
-its limits; [the pattern](examples/patterns/17_agents_and_swarms.py) is a runnable help desk.
+its limits; [§29](docs/guide.md#29-secure-agents-with-your-own-ai-api) is the secure-setup
+walkthrough and checklist; [the pattern](examples/patterns/17_agents_and_swarms.py) is a runnable help desk.
 
 ## CLI
 

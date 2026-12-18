@@ -645,13 +645,25 @@ def context(app) -> str:
     if d["agents"] or d["swarms"]:
         lines += ["", f"## Agents ({len(d['agents'])}) and swarms ({len(d['swarms'])})", "",
                   "Declared with `app.agent()` / `app.swarm()`; they run inside the server, calling the "
-                  "`@server` functions listed as their tools with the checks a browser call gets. "
+                  "`@app.tool`/`@server` functions listed as their tools through the pipeline an MCP call "
+                  "goes through (scopes, guards, rate limit, typed arguments, limits, audit). "
                   "`agent.run(input, request=request)` returns `output`, `status`, `steps` and `usage`. "
-                  "Test them offline with `jongo.testing.FakeModel`.", ""]
+                  "Give each one only the tools it needs, `approve=` for destructive ones, and budgets "
+                  "(`token_budget`/`cost_budget`/`time_budget`); test them offline with `jongo.testing.FakeModel`. "
+                  "Your own SDK loop: `app.tool_schemas()` + `app.execute_tool_call()`.", ""]
         for ag in d["agents"]:
             tools = ", ".join(f"`{t['name']}`" for t in ag["tools"]) or "none"
             limits = f"max_steps {ag['max_steps']}" + (f", budget {ag['token_budget']} tokens"
                                                        if ag["token_budget"] else "")
+            limits += (f", ${ag['cost_budget']:g}" if ag.get("cost_budget") else "") + (
+                f", {ag['time_budget']:g} s" if ag.get("time_budget") else "")
+            if ag.get("scopes"):
+                limits += f"; scopes {', '.join(ag['scopes'])}"
+            if ag.get("read_only"):
+                limits += "; read-only"
+            if ag.get("needs_approval"):
+                limits += "; approval for " + (ag["needs_approval"] if isinstance(ag["needs_approval"], str)
+                                               else ", ".join(ag["needs_approval"]))
             model = f"`{ag['model']}`" if ag["model"] else "`$JONGO_AGENT_MODEL`"
             lines.append(f"- **{ag['name']}** — model {model}; tools: {tools}; {limits}"
                          + (f" — {ag['description']}" if ag["description"] else ""))
