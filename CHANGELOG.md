@@ -640,8 +640,11 @@ difference. The Rust core has unit tests and proptest fuzzing (no panic on arbit
 
 ### Tests
 
-See the counts in the pull request for this release: the full suite runs with `JONGO_PURE=1`
-and with the accelerator, forwards and in reversed file order, and on Python 3.10.
+0.8.0's 1,180 → 2,935 collected. With the accelerator: 2,919 passed and 16 skipped (13
+PostgreSQL), forwards and in reversed file order; with `JONGO_PURE=1`: 2,724 passed and 211
+skipped (the differential tests need the extension), both orders; on Python 3.10, pure: 2,716
+passed and 218 skipped. New for the agents work: `tests/test_agents_090.py` (47 tests,
+one per security fix and per new parameter) and the §29 guide examples, executed.
 
 ## 0.8.0 (2026-12-16)
 
