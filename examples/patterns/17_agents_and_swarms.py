@@ -21,8 +21,9 @@ What to notice
 * `assistant.run(...)` is an ordinary synchronous call inside a `@server` function, so the
   component just does `await ask(question)`. The result is a dict: `output`, `status`,
   `steps`, `usage`.
-* Every run is bounded: `max_steps` model calls, and for the swarm one `token_budget`
-  shared by all workers and the reducer. When a limit is reached you get what was produced
+* Every run is bounded: `max_steps` model calls, a `time_budget`, a per-user `rate_limit`,
+  and for the swarm one `token_budget` shared by all workers and the reducer. Guide §29 adds
+  scopes, `read_only=`, `approve=` for destructive tools and `cost_budget=`. When a limit is reached you get what was produced
   and a `status` that says which limit.
 * The swarm fans one worker out over every open ticket (`map`, four at a time) and hands
   the results to an editor (`reduce`). `on_error="skip"` reports a failed worker instead
@@ -101,6 +102,8 @@ assistant = app.agent(
     model=model(scripted_assistant),
     max_steps=6,
     token_budget=20_000,
+    time_budget=60,          # seconds for the whole run, model and tool calls included
+    rate_limit="30/hour",    # runs per signed-in user (or address)
 )
 
 summariser = app.agent(
@@ -117,7 +120,7 @@ editor = app.agent(
     max_steps=2,
 )
 
-digest_swarm = app.swarm("digest", token_budget=50_000, concurrency=4)
+digest_swarm = app.swarm("digest", token_budget=50_000, time_budget=120, concurrency=4)
 
 
 # -- calling them from the browser ----------------------------------------------------------

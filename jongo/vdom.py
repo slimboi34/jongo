@@ -14,11 +14,14 @@ import decimal
 import functools
 import html as _html
 import inspect
+import json
 import logging
 import math
 import re
+import sys
 import uuid
 
+from . import _accel
 from .errors import JongoError
 
 VOID_TAGS = frozenset("area base br col embed hr img input link meta source track wbr".split())
@@ -461,6 +464,18 @@ _ATTR_VERDICT: dict[str, int] = {}
 
 
 def render_to_string(node) -> str:
+    """HTML for a VNode tree, or for the data :func:`serialize` made from one.
+
+    With jongo-speedups active this runs in Rust (see :mod:`jongo._accel`); the result is
+    the same either way.
+    """
+    fast = _accel.render_html
+    if fast is not None:
+        return fast(node, HOOKS)
+    return _render_to_string_py(node)
+
+
+def _render_to_string_py(node) -> str:
     out: list[str] = []
     _render(node, out, None)
     return "".join(out)
@@ -485,14 +500,9 @@ def _render(node, out, select_value) -> int:
     elif isinstance(node, dict):
         component_id = node.get("C")
         if component_id is not None:
-            component = COMPONENTS.get(component_id)
-            if component is None:
-                raise JongoError(f"unknown component {component_id!r}", code="J113")
             # Component output is live UI (it can hold event handlers and refs, which
             # serialize() rejects), so it renders through the VNode path from here down.
-            return _render(render_component(component, revive(node.get("p") or {}),
-                                            [build(child) for child in node.get("c", ())]),
-                           out, select_value)
+            return _render(_component_from_data(component_id, node), out, select_value)
         tag, props, children = node["t"], node.get("p") or {}, node.get("c", ())
     elif isinstance(node, (list, tuple)):
         start = len(out)
@@ -505,25 +515,25 @@ def _render(node, out, select_value) -> int:
     parts = _VALIDATED_TAGS.get(tag)
     if parts is None:
         if not _VALID_TAG.match(tag):
-            raise JongoError(f"invalid tag name {tag!r}: tag names must be letters, digits and hyphens", code="J112")
+            _bad_tag(tag)
         parts = (tag.lower(), "<" + tag, "</" + tag + ">")   # once per distinct tag, not per node
         if len(_VALIDATED_TAGS) < _CACHE_MAX:
             _VALIDATED_TAGS[tag] = parts
     tl, open_tag, close_tag = parts
     if tl == "option" and select_value is not None and "selected" not in props:
-        props = {**props, "selected": str(props.get("value")) == str(select_value)}
+        props = {**props, "selected": _option_selected(props.get("value"), select_value)}
     out.append(open_tag)
     _render_attrs(tl, props, out)
     out.append(">")
     if tl in VOID_TAGS:
         return ELEMENT
     if "inner_html" in props:
-        out.append(str(props["inner_html"] or ""))
+        out.append(_inner_html(props["inner_html"]))
     elif tl == "textarea" and props.get("value") is not None:
-        out.append(_escape_text(str(props["value"])))
+        out.append(_textarea_text(props["value"]))
     elif tl in RAW_TEXT_TAGS:
         for child in children:
-            out.append(str(child).replace("</", "<\\/"))
+            out.append(_raw_text(child))
     else:
         child_select = props.get("value") if tl == "select" else select_value
         _render_children(children, out, child_select)
@@ -604,7 +614,8 @@ _SENTINEL_KEY = re.compile(r"^\$+v$")
 
 
 def _escape_key(k: str) -> str:
-    return "$" + k if _SENTINEL_KEY.match(k) else k
+    # The slice test first: almost no key starts with "$", and it is far cheaper than the regex.
+    return "$" + k if k[:1] == "$" and _SENTINEL_KEY.match(k) else k
 
 
 def _unescape_key(k: str) -> str:
@@ -647,6 +658,21 @@ def to_json_data(value, where: str = "value", *, browser: bool = False):
     ``browser=True`` (props and bundle constants, read by the browser runtime) keeps
     non-finite floats as a wrapped value instead of ``None``.
     """
+    return _to_json(value, where, None, browser)
+
+
+def _where_text(where: str, path) -> str:
+    """The place an error names, e.g. ``value['rows'][3]``, from the linked ``(parent, key)``
+    path. Built only when an error is raised: formatting it for every element was a third of
+    the cost of converting a list of rows."""
+    keys = []
+    while path is not None:
+        path, key = path
+        keys.append(key)
+    return where + "".join(f"[{key!r}]" for key in reversed(keys))
+
+
+def _to_json(value, where: str, path, browser: bool):
     kind = type(value)                       # exact-type fast path for the common scalars
     if kind is str or kind is int or kind is bool or value is None:
         return value
@@ -665,11 +691,11 @@ def to_json_data(value, where: str = "value", *, browser: bool = False):
         for k, v in value.items():
             key = _escape_key(str(k))
             if key in out:  # distinct keys must not silently collide as JSON strings
-                raise JongoError(f"{where}: dict keys collide as the JSON string {key!r}", code="J111")
-            out[key] = to_json_data(v, f"{where}[{k!r}]", browser=browser)
+                _key_collision(where, path, key)
+            out[key] = _to_json(v, where, (path, k), browser)
         return out
     if isinstance(value, (list, tuple, set, frozenset)):
-        return [to_json_data(v, f"{where}[{i}]", browser=browser) for i, v in enumerate(value)]
+        return [_to_json(v, where, (path, i), browser) for i, v in enumerate(value)]
     if isinstance(value, (datetime.datetime, datetime.date, datetime.time)):
         return value.isoformat()
     if isinstance(value, decimal.Decimal):
@@ -677,21 +703,41 @@ def to_json_data(value, where: str = "value", *, browser: bool = False):
     if isinstance(value, uuid.UUID):
         return str(value)
     if hasattr(value, "to_dict") and callable(value.to_dict):
-        return to_json_data(value.to_dict(), where, browser=browser)
+        return _to_json(value.to_dict(), where, path, browser)
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return to_json_data(dataclasses.asdict(value), where, browser=browser)
+        return _to_json(dataclasses.asdict(value), where, path, browser)
     if isinstance(value, State):
-        return to_json_data(value.value, where, browser=browser)
+        return _to_json(value.value, where, path, browser)
     if callable(value):
         raise JongoError(
-            f"{where} is a function ({getattr(value, '__name__', value)!r}). Functions can't be sent to the "
-            "browser as data; reference them inside a @component instead",
+            f"{_where_text(where, path)} is a function ({getattr(value, '__name__', value)!r}). Functions can't "
+            "be sent to the browser as data; reference them inside a @component instead",
             code="J111",
         )
     if hasattr(value, "__iter__") and not isinstance(value, (bytes, bytearray)):
-        return [to_json_data(v, f"{where}[{i}]", browser=browser) for i, v in enumerate(value)]
-    raise JongoError(f"{where} ({type(value).__name__}) can't be sent to the browser; convert it to dict/list/str",
-                     code="J111")
+        return [_to_json(v, where, (path, i), browser) for i, v in enumerate(value)]
+    raise JongoError(f"{_where_text(where, path)} ({type(value).__name__}) can't be sent to the browser; convert "
+                     "it to dict/list/str", code="J111")
+
+
+def to_json_text(value, where: str = "value", *, browser: bool = False) -> str:
+    """``json.dumps(to_json_data(value, where, browser=browser), separators=(",", ":"))``.
+
+    With jongo-speedups active the conversion and the encoding are one walk in Rust; the text,
+    and any error, are the same either way.
+    """
+    fast = _accel.encode_json
+    if fast is not None:
+        return fast(value, where, browser, HOOKS)
+    return json.dumps(to_json_data(value, where, browser=browser), separators=(",", ":"))
+
+
+def compact_json(data) -> str:
+    """``json.dumps(data, separators=(",", ":"))``, in Rust when jongo-speedups is active."""
+    fast = _accel.dumps
+    if fast is not None:
+        return fast(data, _dumps_fallback)
+    return json.dumps(data, separators=(",", ":"))
 
 
 def serialize(node):
@@ -756,3 +802,103 @@ def revive(value):
     if isinstance(value, list):
         return [revive(v) for v in value]
     return value
+
+
+# ---------------------------------------------------------------------------
+# Pieces of the renderer the Rust accelerator calls back into (see jongo/_accel.py). The
+# Python renderer uses the same functions, so each rule has one copy.
+
+
+def _component_from_data(component_id, node):
+    """The output of a serialised component node (``{"C": id, "p": props, "c": children}``)."""
+    component = COMPONENTS.get(component_id)
+    if component is None:
+        raise JongoError(f"unknown component {component_id!r}", code="J113")
+    return render_component(component, revive(node.get("p") or {}), [build(child) for child in node.get("c", ())])
+
+
+def _bad_tag(tag):
+    raise JongoError(f"invalid tag name {tag!r}: tag names must be letters, digits and hyphens", code="J112")
+
+
+def _option_selected(value, select_value):
+    return str(value) == str(select_value)
+
+
+def _inner_html(value) -> str:
+    return str(value or "")
+
+
+def _textarea_text(value) -> str:
+    return _escape_text(str(value))
+
+
+def _raw_text(child) -> str:
+    return str(child).replace("</", "<\\/")
+
+
+def _render_py(node, select_value):
+    """``(html, emitted)`` for one node by the Python renderer: the Rust renderer hands over
+    any node it doesn't model exactly (a subclass, an unusual child), or nested past its
+    depth cap."""
+    out: list[str] = []
+    emitted = _render(node, out, select_value)
+    return "".join(out), emitted
+
+
+def _render_attr(tag, name, value) -> str:
+    """One attribute, by the Python renderer, for a value the Rust renderer doesn't model."""
+    out: list[str] = []
+    _render_attrs(tag, {name: value}, out)
+    return "".join(out)
+
+
+def _dict_changed(what):
+    raise RuntimeError(f"dictionary {what} during iteration")
+
+
+def _key_text(key) -> str:
+    return _escape_key(str(key))
+
+
+def _key_collision(where, path, key):
+    raise JongoError(f"{_where_text(where, path)}: dict keys collide as the JSON string {key!r}", code="J111")
+
+
+def _json_notes(exc, steps):
+    """The notes Python 3.14's json encoder adds to an error as it unwinds (``when serializing
+    dict item 'a'``), for an error the Rust encoder held until the conversion finished.
+    ``steps`` run from the innermost container out."""
+    if sys.version_info >= (3, 14):
+        for kind, key in steps:
+            exc.add_note(f"when serializing {kind} item {key!r}")
+
+
+def _dumps_fallback(value) -> str:
+    """Compact JSON for one value the Rust encoder doesn't model (a dict subclass, a non-str
+    key, an int subclass...): the standard library's answer, spliced into the output."""
+    return json.dumps(value, separators=(",", ":"))
+
+
+class _Hooks:
+    """What the Rust functions call back: Python's own types, and the Python functions they
+    hand over to for anything they don't model exactly. Errors are raised by these functions,
+    never built in Rust, so a J-code and its message have one source."""
+
+    __slots__ = ("VNode", "Component", "AttrDict", "render_component", "component_from_data", "flatten",
+                 "render_py", "render_attr", "option_selected", "inner_html", "textarea_text", "raw_text",
+                 "escape_text", "bad_tag", "dict_changed", "to_json_at", "key_text", "key_collision",
+                 "json_notes", "dumps_fallback")
+
+    def __init__(self, **hooks):
+        for name, value in hooks.items():
+            setattr(self, name, value)
+
+
+HOOKS = _Hooks(
+    VNode=VNode, Component=Component, AttrDict=AttrDict, render_component=render_component,
+    component_from_data=_component_from_data, flatten=flatten, render_py=_render_py, render_attr=_render_attr,
+    option_selected=_option_selected, inner_html=_inner_html, textarea_text=_textarea_text, raw_text=_raw_text,
+    escape_text=_escape_text, bad_tag=_bad_tag, dict_changed=_dict_changed, to_json_at=_to_json,
+    key_text=_key_text, key_collision=_key_collision, json_notes=_json_notes, dumps_fallback=_dumps_fallback,
+)

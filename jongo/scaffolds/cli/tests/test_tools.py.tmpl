@@ -1,0 +1,31 @@
+"""{{name}}'s command line, used the way an agent uses it: JSON on stdout, exit statuses, --dry-run."""
+import app
+from jongo.testing import run_cli
+
+
+def test_commands_print_one_json_envelope():
+    added = run_cli(app.app, ["add-bookmark", "--link", "https://example.com", "--title", "Example"])
+    assert added.exit_code == 0 and added.json["result"]["title"] == "Example"
+    listed = run_cli(app.app, ["list-bookmarks"])
+    assert listed.json == {"ok": True, "tool": "list_bookmarks", "result": [added.json["result"]]}
+
+
+def test_exit_statuses_say_what_went_wrong():
+    assert run_cli(app.app, ["list-bookmarks", "--colour", "red"]).exit_code == 2       # unknown flag
+    assert run_cli(app.app, ["add-bookmark", "--link", "nope", "--title", "x"]).exit_code == 2   # invalid
+    assert run_cli(app.app, ["delete-bookmark", "--bookmark", "99", "--yes"]).exit_code == 3    # not found
+    saved = run_cli(app.app, ["add-bookmark", "--link", "https://example.com", "--title", "x"]).json["result"]
+    assert run_cli(app.app, ["delete-bookmark", "--bookmark", str(saved["id"])]).exit_code == 5   # needs --yes
+
+
+def test_dry_run_checks_without_running():
+    saved = run_cli(app.app, ["add-bookmark", "--link", "https://example.com", "--title", "x"]).json["result"]
+    dry = run_cli(app.app, ["delete-bookmark", "--bookmark", str(saved["id"]), "--dry-run"])
+    assert dry.exit_code == 0 and dry.json["would_run"] is True
+    assert len(run_cli(app.app, ["list-bookmarks"]).json["result"]) == 1, "nothing was deleted"
+
+
+def test_the_manifest_lists_every_command():
+    manifest = run_cli(app.app, ["manifest"]).json["result"]
+    assert [c["name"] for c in manifest["commands"]] == ["add-bookmark", "delete-bookmark", "list-bookmarks"]
+    assert manifest["name"] == "{{name}}"

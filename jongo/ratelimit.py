@@ -315,7 +315,7 @@ def _scaled(limit: RateLimit, factor: float) -> RateLimit:
     return RateLimit(max(1, math.ceil(limit.count * factor)), limit.seconds)
 
 
-def check(request, limit, scope: str, *, key: str | None = None) -> None:
+def check(request, limit, scope: str, *, key: str | None = None, identities=None, peek: bool = False) -> None:
     """Count this request against ``limit`` and raise :class:`TooManyRequests` if it is over.
 
     This is what ``rate_limit=`` on ``@server``, ``@app.page`` and ``@app.route`` calls; use
@@ -331,6 +331,11 @@ def check(request, limit, scope: str, *, key: str | None = None) -> None:
         scope: what is being limited, so two functions with the same rate don't share a
             counter, e.g. ``"reset-password"``.
         key: count against this alone instead of the address and user.
+        identities: count against each of these keys (all at ``limit``) instead of the
+            address and user; an MCP token with no user is counted as ``token:<name>`` and
+            by address this way.
+        peek: only say whether the request would be refused, recording nothing (a tool's
+            ``--dry-run`` uses it, so trying a call doesn't spend the caller's budget).
 
     Raises:
         TooManyRequests: 429, code ``J213``, with ``retry_after`` seconds.
@@ -347,6 +352,8 @@ def check(request, limit, scope: str, *, key: str | None = None) -> None:
         return
     if key is not None:
         targets = [(str(key), parsed)]
+    elif identities is not None:
+        targets = [(str(who), parsed) for who in identities]
     else:
         uid = _user_id(request)
         if uid is None:
@@ -359,10 +366,11 @@ def check(request, limit, scope: str, *, key: str | None = None) -> None:
                 targets.append((f"ip:{_address(request)}", _scaled(parsed, ADDRESS_FACTOR)))
     counted = []
     for who, rate in targets:
-        allowed, retry_after = limiter.hit(f"{scope}|{who}", rate)
+        allowed, retry_after = (limiter.peek if peek else limiter.hit)(f"{scope}|{who}", rate)
         if not allowed:
             for earlier in counted:  # a refused request isn't charged to the other identity either
                 limiter.refund(earlier)
             raise TooManyRequests(f"Too many requests (limit {parsed}). Try again in {retry_after}s.",
                                   retry_after=retry_after)
-        counted.append(f"{scope}|{who}")
+        if not peek:
+            counted.append(f"{scope}|{who}")

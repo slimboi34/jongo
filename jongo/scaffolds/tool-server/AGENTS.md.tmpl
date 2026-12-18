@@ -1,0 +1,15 @@
+# {{name}}: rules for a coding agent working on this server
+
+This package is an MCP server and agent CLI built with Jongo (`src/{{pkg}}/server.py`).
+
+- Reach other systems only through the declared helpers: `api` (an `app.upstream`), `notes`
+  (an `app.files` root), `app.program(...)` for a program, `app.secret(...)` for a credential.
+  Never `urllib`, `requests`, `open()`, `subprocess` or `os.environ` in a tool: `jongo check`
+  flags them (J520-J526) and strict mode refuses them at run time (J459).
+- Need a new host, folder or program? Declare it at module level, next to the others. Never
+  widen a declaration from an argument, and never pass a user value as a URL or a path.
+- Every tool says `read_only=True` or `destructive=...`; tools that return text from users
+  are `open_world=True` (their results are marked untrusted).
+- After a change: `jongo check {{pkg}}.server`, `pytest`, then `{{name}} mcp pin --write` if a
+  tool's name, description, schema or annotations changed (commit `tools.lock`).
+- `{{name}} doctor` checks the setup; `jongo explain CODE` explains any error code.

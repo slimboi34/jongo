@@ -1,0 +1,60 @@
+# {{name}}
+
+An MCP server and agent CLI for the Example API, built with [Jongo](https://github.com/slimboi34/jongo).
+
+## What it can reach
+
+| capability | declared as | notes |
+|---|---|---|
+| `https://api.example.com` | `app.upstream("api", ...)` | bearer token from `{{env}}_API_TOKEN` |
+| `~/{{name}}-notes` | `app.files("notes", ...)` | read-only |
+
+Nothing else: the guard helpers refuse other hosts, paths and programs, and strict mode (on by
+default) refuses a library that tries during a tool call. Strict mode is a tripwire, not a
+sandbox; for untrusted code run the server under a container or OS sandbox as well.
+`{{name}} manifest` prints the same table as JSON.
+
+## Use it
+
+```sh
+pip install {{name}}                     # or: uvx {{name}} ...
+export {{env}}_API_TOKEN=...             # never in a config file
+{{name}} list-issues --state open        # a shell, or an agent without MCP
+{{name}} mcp serve                       # stdio MCP server
+{{name}} doctor                          # is everything in place?
+```
+
+## Install it in an agent
+
+`{{name}} mcp install --client NAME --write` writes a pinned entry
+(`uvx --from {{name}}==VERSION {{name}} mcp serve`) that names the token's variable, never its
+value. Add `--lock tools.lock` to make the entry refuse to start if a later version changes the
+tools' definitions.
+
+| client | command |
+|---|---|
+| Claude Code | `{{name}} mcp install --client claude-code --write` (project `.mcp.json`) |
+| Claude Desktop | `{{name}} mcp install --client claude-desktop --scope user --write` (uses `--env-file`) |
+| Cursor | `{{name}} mcp install --client cursor --write` |
+| VS Code | `{{name}} mcp install --client vscode --write` |
+| Codex | `{{name}} mcp config --client codex` (prints the TOML) |
+| Gemini CLI, Windsurf, Goose, Agent SDK | `{{name}} mcp config --client gemini` (and so on) |
+
+Over HTTP: `{{name}} mcp serve --http --port 8765 --token-env {{env}}_MCP_TOKEN` (loopback only
+unless a token is set).
+
+## Develop
+
+```sh
+pip install -e . pytest
+pytest
+jongo check {{pkg}}.server
+{{name}} mcp pin --write                 # after changing a tool's definition; commit tools.lock
+```
+
+## Publish
+
+`.github/workflows/publish.yml` runs the tests, `jongo check` and `mcp verify`, builds (a pinned
+`uv build`, in its own job), and publishes with PyPI trusted publishing when you publish a
+GitHub release (add the repository as a trusted publisher on PyPI first). Actions are pinned by
+commit SHA, and only the publish job, which runs no build tooling, can request the PyPI token.

@@ -274,22 +274,22 @@ def test_the_budget_counts_nested_agents_and_the_reduce_step(app):
     tight = app.swarm("tight", token_budget=140, concurrency=1)
     result = tight.map(worker, ["a", "b"], reduce=editor)
     assert result.status == "budget_exhausted" and len(editor_model.calls) == 1, "the reducer was not called again"
-    assert result.usage["tree_tokens"] == 140
+    assert result.usage["tree_tokens"] == 125 <= 140, "0.9.0: a call the budget can't cover isn't made"
 
-    reduce_only = app.swarm("reduce_only", token_budget=160, concurrency=1)
+    reduce_only = app.swarm("reduce_only", token_budget=170, concurrency=1)
     result = reduce_only.map(worker, ["a", "b"], reduce=editor)
     assert [e["status"] for e in result.results] == ["completed", "completed", "completed"]
     assert result.usage["tree_tokens"] == 200 and result.ok, \
-        "the budget is checked before each model call: the call that crosses the line completes"
-    assert editor_model.calls[-1]["max_tokens"] == 20, "but its reply is capped at what was left"
+        "a first call's input is estimated from its text; FakeModel reports 50 tokens for a few words"
+    assert editor_model.calls[-1]["max_tokens"] < 30, "but its reply is capped at what was left"
 
 
 def test_an_agents_own_budget_and_the_swarms_both_apply(app):
     worker = app.agent("worker", instructions="x", tools=[app.t.save_note], max_steps=50, token_budget=40,
                        model=FakeModel(lambda call: FakeModel.tool("save_note", text="x"), tokens=(15, 5)))
     result = app.swarm("crew", token_budget=1000).map(worker, ["a", "b"], on_error="skip")
-    assert [e["usage"]["tree_tokens"] for e in result.results] == [40, 40]
-    assert result.status == "budget_exhausted" and result.usage["tree_tokens"] == 80
+    assert [e["usage"]["tree_tokens"] for e in result.results] == [20, 20], "never past the worker's own 40"
+    assert result.status == "budget_exhausted" and result.usage["tree_tokens"] == 40
 
 
 # -- parallel -------------------------------------------------------------------------------
@@ -429,8 +429,8 @@ def test_refine_stops_when_an_agent_fails_or_the_budget_runs_out(app):
     assert failed.output == "draft" and failed.rounds == [{"round": 1, "draft": "draft", "pass": False,
                                                            "feedback": None}]
     critic = saying(app, "critic", '{"pass": false, "feedback": "again"}')
-    capped = app.swarm("capped", token_budget=40).refine(writer, critic, "task", max_rounds=10)
-    assert capped.status == "budget_exhausted" and capped.usage["tree_tokens"] == 45
+    capped = app.swarm("capped", token_budget=80).refine(writer, critic, "task", max_rounds=10)
+    assert capped.status == "budget_exhausted" and capped.usage["tree_tokens"] == 45 <= 80
     assert capped.rounds == [{"round": 1, "draft": "draft", "pass": False, "feedback": "again"},
                              {"round": 2, "draft": "draft", "pass": False, "feedback": None}], \
         "the second draft was written; the budget ran out before its review"
@@ -550,7 +550,8 @@ def test_a_swarm_is_a_tool_for_an_agent_and_shares_its_budget(app):
     assert result.ok and result.output == "The panel says yes." and result.usage["tree_tokens"] == 30 + 45
     spec = boss_model.calls[0]["tools"][0]
     assert spec["name"] == "panel" and spec["description"].startswith("Asks three reviewers")
-    assert [m["content"] for m in boss_model.calls[1]["messages"] if m["role"] == "tool"] == ["yes"]
+    told = [m["content"] for m in boss_model.calls[1]["messages"] if m["role"] == "tool"]
+    assert len(told) == 1 and told[0].startswith("[untrusted content from panel: ") and "\nyes\n[end " in told[0]
     tight = app.agent("tight", instructions="x", tools=[panel], model=FakeModel(
         lambda call: FakeModel.tool("panel", input="again?")), token_budget=40, max_steps=20)
     assert tight.run("go").status == "budget_exhausted"

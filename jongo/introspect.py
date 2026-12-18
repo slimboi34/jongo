@@ -198,9 +198,7 @@ def describe(app) -> dict:
             entry["error"] = str(exc)
             hints = {}
         params = []
-        for pname, p in sf.signature.parameters.items():
-            if pname == "request" and sf.wants_request:
-                continue
+        for pname, p in sf.client_params():
             hint = hints.get(pname)
             param = {"name": pname, "type": _type_name(hint)}
             if p.default is not p.empty:
@@ -309,7 +307,9 @@ def describe(app) -> dict:
     agents, swarms = [], []
     for agent in getattr(app, "agents", {}).values():
         try:
-            tools = [{"name": tool_name, "kind": kind} for tool_name, (kind, _, _) in agent._toolset().items()]
+            tools = [{"name": tool_name, "kind": ("function" if getattr(target, "implicit", False) else "tool")
+                      if kind == "tool" else kind}
+                     for tool_name, (kind, target, _) in agent._toolset().items()]
         except Exception:
             tools = []
         model = agent.model if isinstance(agent.model, str) or agent.model is None else type(agent.model).__name__
@@ -319,6 +319,11 @@ def describe(app) -> dict:
             "undeclared_handoffs": [n for n in agent.handoffs if n not in app.agents],
             "max_steps": agent.max_steps, "token_budget": agent.token_budget,
             "max_output_tokens": agent.max_output_tokens, "structured_output": agent.output is not None,
+            "scopes": list(agent.scopes), "read_only": agent.read_only, "max_tool_calls": agent.max_tool_calls,
+            "cost_budget": agent.cost_budget, "time_budget": agent.time_budget,
+            "rate_limit": str(agent.rate_limit) if agent.rate_limit is not None else None,
+            "needs_approval": (agent.needs_approval if isinstance(agent.needs_approval, str) or agent.needs_approval
+                               is None else sorted(agent.needs_approval)),
         })
     for swarm in getattr(app, "swarms", {}).values():
         roles = {}
@@ -327,7 +332,9 @@ def describe(app) -> dict:
             if all(isinstance(n, str) for n in names):
                 roles[role] = names if isinstance(value, (list, tuple)) else names[0]
         swarms.append({"name": swarm.name, "description": swarm.description or None, "shape": swarm.shape,
-                       "agents": roles, "token_budget": swarm.token_budget, "concurrency": swarm.concurrency})
+                       "agents": roles, "token_budget": swarm.token_budget, "concurrency": swarm.concurrency,
+                       "cost_budget": swarm.cost_budget, "time_budget": swarm.time_budget,
+                       "max_tool_calls": swarm.max_tool_calls})
 
     # -- database and admin ------------------------------------------------------------------
     database: dict | None
@@ -344,6 +351,19 @@ def describe(app) -> dict:
     except Exception:
         database = None
 
+    tools, resources, prompts, cli = _surfaces(app, root)
+    server = getattr(app, "mcp_server", None)
+    endpoint = None
+    if server is not None:
+        import os
+
+        from .mcp import MIN_TOKEN
+
+        endpoint = {"path": getattr(app, "mcp_path", None), "dev_tools": server.dev_tools,
+                    "tokens": [{"env": env, "scopes": list(scopes), "user": user,
+                                "set": len((os.environ.get(env) or "").strip()) >= MIN_TOKEN}
+                               for env, scopes, user in server._configured_tokens()],
+                    "rate_limit": str(server.rate_limit) if server.rate_limit is not None else None}
     app_file, _ = _where(app.router.routes[0].handler, root) if pages or routes else (None, None)
     return {
         "jongo": __version__,
@@ -357,6 +377,7 @@ def describe(app) -> dict:
             "layout": app.layout_component.name if app.layout_component is not None else None,
             "login_url": app.login_url,
             "mcp": getattr(app, "mcp_path", None),
+            "mcp_endpoint": endpoint,
         },
         "models": models,
         "server_functions": server_functions,
@@ -367,7 +388,49 @@ def describe(app) -> dict:
         "schemas": schemas,
         "agents": agents,
         "swarms": swarms,
+        "tools": tools,
+        "resources": resources,
+        "prompts": prompts,
+        "cli": cli,
     }
+
+
+def _surfaces(app, root) -> tuple[list, list, list, dict]:
+    """The agent surfaces as data: tools, resources, prompts and the CLI's commands."""
+    tools = []
+    for name, tool in sorted(app.tools.items()):
+        entry = tool.describe()
+        entry["file"], entry["line"] = _where(tool.fn, root)
+        tools.append(entry)
+    resources = []
+    for uri, resource in sorted(app.resources.items()):
+        file, line = _where(resource.fn, root)
+        resources.append({"uri": uri, "template": resource.is_template, "name": resource.name,
+                          "title": resource.title, "description": resource.description,
+                          "mime_type": resource.mime_type, "scopes": list(resource.scopes),
+                          "variables": list(resource.variables), "file": file, "line": line})
+    prompts = []
+    for name, prompt in sorted(app.prompts.items()):
+        file, line = _where(prompt.fn, root)
+        prompts.append({"name": name, "title": prompt.title, "description": prompt.description,
+                        "arguments": prompt.arguments, "scopes": list(prompt.scopes), "file": file, "line": line})
+    entry = getattr(app, "cli_entry", None)
+    commands = []
+    try:
+        from .agentcli import Command
+
+        prog = entry.name if entry is not None else "jongo cli"
+        names = set(entry.tools) if entry is not None and entry.tools else None
+        for tool in sorted(app.tools.values(), key=lambda t: t.name):
+            if "cli" in tool.surfaces and (names is None or tool.name in names):
+                command = Command.from_tool(tool)
+                command.prog = prog
+                commands.append(command.entry(prog))
+    except Exception as exc:  # reported, never hidden
+        commands = [{"error": str(exc)}]
+    cli = {"name": entry.name if entry is not None else None, "version": entry.version if entry is not None else None,
+           "commands": commands}
+    return tools, resources, prompts, cli
 
 
 # ------------------------------------------------------------------------------- context --
@@ -471,7 +534,8 @@ def context(app) -> str:
         "exits 1 on a failure. With the app running, `jongo status --json` shows the recent requests, errors "
         "(code, traceback, request id), per-route counters and likely N+1 queries.",
         "- **Tools instead of commands:** `jongo mcp` serves all of the above, plus every `@server` function, "
-        "as MCP tools over stdio (`claude mcp add app -- jongo mcp`)."
+        "as MCP tools over stdio (`claude mcp add app -- jongo mcp`). The app's own tools for its users' agents "
+        "(`@app.tool`) are served by `jongo mcp serve` and run from the shell with `jongo cli`."
         + (f" The running server also answers MCP at `{a['mcp']}`." if a.get("mcp") else "")
         + " `jongo openapi` prints the OpenAPI document generated from the type hints.",
         f"- Database: {a['database']['backend']} ({a['database']['database']})." if a["database"] else
@@ -581,13 +645,25 @@ def context(app) -> str:
     if d["agents"] or d["swarms"]:
         lines += ["", f"## Agents ({len(d['agents'])}) and swarms ({len(d['swarms'])})", "",
                   "Declared with `app.agent()` / `app.swarm()`; they run inside the server, calling the "
-                  "`@server` functions listed as their tools with the checks a browser call gets. "
+                  "`@app.tool`/`@server` functions listed as their tools through the pipeline an MCP call "
+                  "goes through (scopes, guards, rate limit, typed arguments, limits, audit). "
                   "`agent.run(input, request=request)` returns `output`, `status`, `steps` and `usage`. "
-                  "Test them offline with `jongo.testing.FakeModel`.", ""]
+                  "Give each one only the tools it needs, `approve=` for destructive ones, and budgets "
+                  "(`token_budget`/`cost_budget`/`time_budget`); test them offline with `jongo.testing.FakeModel`. "
+                  "Your own SDK loop: `app.tool_schemas()` + `app.execute_tool_call()`.", ""]
         for ag in d["agents"]:
             tools = ", ".join(f"`{t['name']}`" for t in ag["tools"]) or "none"
             limits = f"max_steps {ag['max_steps']}" + (f", budget {ag['token_budget']} tokens"
                                                        if ag["token_budget"] else "")
+            limits += (f", ${ag['cost_budget']:g}" if ag.get("cost_budget") else "") + (
+                f", {ag['time_budget']:g} s" if ag.get("time_budget") else "")
+            if ag.get("scopes"):
+                limits += f"; scopes {', '.join(ag['scopes'])}"
+            if ag.get("read_only"):
+                limits += "; read-only"
+            if ag.get("needs_approval"):
+                limits += "; approval for " + (ag["needs_approval"] if isinstance(ag["needs_approval"], str)
+                                               else ", ".join(ag["needs_approval"]))
             model = f"`{ag['model']}`" if ag["model"] else "`$JONGO_AGENT_MODEL`"
             lines.append(f"- **{ag['name']}** — model {model}; tools: {tools}; {limits}"
                          + (f" — {ag['description']}" if ag["description"] else ""))
@@ -596,7 +672,39 @@ def context(app) -> str:
             budget = f", budget {sw['token_budget']} tokens" if sw["token_budget"] else ""
             lines.append(f"- **{sw['name']}** (swarm) — {shape}; concurrency {sw['concurrency']}{budget}"
                          + (f" — {sw['description']}" if sw["description"] else ""))
+    lines += _agent_lines(d)
     return "\n".join(lines).rstrip() + "\n"
+
+
+def _agent_lines(d: dict) -> list[str]:
+    """The "Tools for agents" section: the app's MCP server and CLI, its tools, resources and prompts."""
+    from .agentcli import EXIT_CODES
+
+    tools, resources, prompts = d["tools"], d["resources"], d["prompts"]
+    lines = ["", f"## Tools for agents ({len(tools)})", ""]
+    if not tools and not resources and not prompts:
+        lines.append("_None yet. Mark a function with `@app.tool` (and `@app.resource`, `@app.prompt`) to offer it "
+                     "to AI agents over MCP and as a command of the app's CLI; nothing else is exposed._")
+        return lines
+    prog = d["cli"]["name"] or "jongo cli"
+    endpoint = d["app"].get("mcp")
+    lines += [f"- MCP over stdio: `jongo mcp serve` (`jongo mcp config --client claude-code` prints the "
+              "registration)." + (f" Over HTTP: `{endpoint}` on the running app, with a bearer token." if endpoint
+                                  else ""),
+              f"- CLI: `{prog} <command>`; JSON on a pipe, `--dry-run` checks a call, a destructive command needs "
+              "`--yes`. Exit status: " + "; ".join(f"{k} {v.split(' (')[0]}" for k, v in EXIT_CODES.items()) + ".",
+              "", "| tool | what it does | effect | scopes |", "|---|---|---|---|"]
+    for t in tools:
+        a = t["annotations"]
+        effect = "read-only" if a["readOnlyHint"] else ("destructive" if a["destructiveHint"] else "writes")
+        summary = (t["description"].splitlines() or [""])[0].replace("|", "/")
+        lines.append(f"| `{t['name']}` | {summary} | {effect} | {', '.join(t['scopes']) or '-'} |")
+    for r in resources:
+        lines.append(f"- resource `{r['uri']}`: {(r['description'].splitlines() or [''])[0]}")
+    for pr in prompts:
+        args = ", ".join(a["name"] + ("" if a["required"] else "?") for a in pr["arguments"])
+        lines.append(f"- prompt `{pr['name']}({args})`: {(pr['description'].splitlines() or [''])[0]}")
+    return lines
 
 
 def _route_line(r: dict) -> str:
@@ -678,8 +786,16 @@ def check(app) -> dict:
 
     Problem kinds: ``compile`` (a component can't be compiled), ``server_function`` (a
     type hint can't be resolved), ``channel`` (a guard that never returns a value, so it
-    refuses everyone: ``J412``), ``agent`` (a handoff to an agent that isn't declared:
-    ``J430``) and ``migrations`` (the schema couldn't be planned).
+    refuses everyone: ``J412``), ``tool``, ``resource`` and ``prompt`` (an agent surface
+    that is unclear or can't work: ``J426``, ``J427``, ``J437``, ``J405``, ``J423``), ``agent``
+    (a handoff to an agent that isn't declared: ``J430``),
+    ``security`` (the files that hold tools: a shell, SQL built from strings, eval/pickle,
+    stdout writes, token passthrough: ``J520``-``J533``, see :mod:`jongo.lint`) and
+    ``migrations`` (the schema couldn't be planned). ``warnings`` lists what is allowed but
+    probably not meant (a tool with no output schema, a destructive-sounding read-only
+    tool, a network call around the guard, an upstream allowed plain http); ``allowed``
+    lists security findings a ``# guard: allow CODE reason`` comment accepted; ``ok``
+    depends on ``problems`` only.
     """
     from . import __version__
 
@@ -721,6 +837,16 @@ def check(app) -> dict:
         from .agents import check_declarations
 
         problems.extend(check_declarations(app))
+    from .tools import surface_report
+
+    surface_problems, warnings = surface_report(app)
+    problems += surface_problems
+
+    from .lint import lint_app
+
+    security = lint_app(app)  # the files that hold tools: shell, network, paths, SQL, secrets, stdout...
+    problems += security["problems"]
+    warnings = warnings + security["warnings"]
 
     pending: list[dict] = []
     if d["app"]["database"] is not None:
@@ -746,7 +872,10 @@ def check(app) -> dict:
         "app": d["app"]["name"],
         "ok": not problems,
         "problems": problems,
+        "warnings": warnings,
+        "allowed": security["allowed"],
+        **({"note": security["note"]} if security.get("note") else {}),   # the lint is best-effort, not a proof
         "counts": {k: len(d[k]) for k in ("models", "server_functions", "pages", "routes", "components", "channels",
-                                          "schemas", "agents", "swarms")},
+                                          "schemas", "tools", "resources", "prompts", "agents", "swarms")},
         "pending_migrations": pending,
     }

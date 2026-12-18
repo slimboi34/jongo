@@ -301,3 +301,190 @@ class FakeModel:
             reply.setdefault("input_tokens", self.tokens[0])
             reply.setdefault("output_tokens", self.tokens[1])
         return reply
+# ------------------------------------------------------------------------- agent surfaces --
+
+from . import mcp_client as _mcp_client  # noqa: E402 - after TestClient, which the HTTP transport uses
+
+
+class McpClient(_mcp_client.McpClient):
+    """An MCP client wired to an app, for tests: in-process, or over HTTP through :class:`TestClient`.
+
+    ``transport="memory"`` calls the app's MCP server directly as a caller holding ``scopes``
+    and signed in as ``user`` (a user or a username). ``transport="http"`` posts to the
+    endpoint ``app.mcp()`` mounted, so the real headers, authentication and event streams run
+    (pass ``token=`` outside dev mode). ``era`` is ``"modern"`` (2026-07-28) or ``"legacy"``.
+
+    Example::
+
+        mcp = McpClient(app, user=ann, scopes=["notes:read", "notes:write"])
+        note = mcp.call("add_note", data={"title": "Buy milk"})
+        with pytest.raises(McpClient.ToolError):
+            mcp.call("add_note", data={"title": ""})
+    """
+
+    def __init__(self, app, *, transport: str = "memory", era: str = "modern", user=None, scopes=("*",),
+                 token: str | None = None, dev_tools: bool | None = None):
+        self.app = app
+        if transport == "memory":
+            from .mcp import McpServer
+            from .tools import Principal
+
+            principal = Principal("test", scopes, user=user, kind="local" if "*" in scopes else "token")
+            server = app.mcp_server if app.mcp_server is not None and dev_tools is None else None
+            server = server or McpServer(app, tools=None, principal=principal, dev_tools=dev_tools)
+
+            def send(message, headers, on_note):
+                return server.handle(message, principal=principal, emit=on_note)
+
+            super().__init__(send, era=era)
+            self.server = server
+            return
+        if transport != "http":
+            raise ValueError("transport is 'memory' or 'http'")
+        if app.mcp_path is None:
+            raise ValueError("transport='http' needs the endpoint: call app.mcp() first")
+        client = TestClient(app)
+
+        def post(body, headers):
+            hdrs = {"Host": "localhost", **headers}
+            environ = client._environ("POST", app.mcp_path, data=body, headers=hdrs)
+            environ["CONTENT_TYPE"] = "application/json"
+            seen = {}
+
+            def start_response(status, response_headers, exc_info=None):
+                seen["status"], seen["headers"] = int(status.split()[0]), dict(response_headers)
+
+            chunks = app(environ, start_response)
+            return seen["status"], seen["headers"], iter(chunks)
+
+        http = _mcp_client.McpClient.http("http://localhost" + app.mcp_path, token=token, era=era, post=post)
+        super().__init__(http._send, era=era)
+
+
+class CliResult:
+    """What :func:`run_cli` saw: ``exit_code``, ``stdout``, ``stderr`` and ``json`` (stdout parsed, or None)."""
+
+    def __init__(self, exit_code: int, stdout: str, stderr: str):
+        self.exit_code, self.stdout, self.stderr = exit_code, stdout, stderr
+        try:
+            self.json = _json.loads(stdout) if stdout.strip() else None
+        except ValueError:
+            self.json = None
+
+    def __repr__(self):
+        return f"<CliResult exit {self.exit_code}>"
+
+
+def run_cli(app, argv, *, input: str | None = None, tty: bool = False, env: dict | None = None) -> CliResult:  # noqa: A002
+    """Run the app's agent CLI in this process, as an agent would: stdout is a pipe unless ``tty=True``.
+
+    Uses ``app.cli()``'s name and version when the app made one. ``input`` is what stdin holds
+    (read only for ``--input -``); ``env`` sets environment variables for the run.
+
+    Example::
+
+        result = run_cli(app, ["delete-note", "--note", "1"])     # not a terminal
+        assert result.exit_code == 5 and result.json["error"]["code"] == "J429"
+    """
+    from .agentcli import run_cli as _run
+
+    code, out, err = _run(app, argv, input=input, tty=tty, env=env)
+    return CliResult(code, out, err)
+
+
+class FakeUpstream:
+    """A stand-in for the API a tool server wraps: a 127.0.0.1 HTTP server with canned routes.
+
+    ``routes`` maps ``"METHOD /path"`` (relative to the upstream's base URL) to a JSON value
+    (200), a ``(status, body)`` or ``(status, body, headers)`` tuple, or ``fn(request) -> one of
+    those``. ``requests`` records each request: method, path, query, headers, body.
+    :meth:`attach` points a declared upstream at the fake for the ``with`` block (tests only:
+    refused outside pytest unless ``JONGO_TESTING=1``).
+
+    Example::
+
+        with FakeUpstream({"GET /issues/7": {"id": 7}}) as fake:
+            fake.attach(api)                      # api = app.upstream("api", "https://...")
+            assert run_cli(app, ["get-issue", "--issue-id", "7"]).json["result"] == {"id": 7}
+            fake.requests[0]["headers"]["Authorization"]   # "Bearer <the test token>"
+    """
+
+    def __init__(self, routes: dict | None = None):
+        self.routes = dict(routes or {})
+        self.requests: list = []
+        self._server = None
+        self._attached: list = []
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self._server.server_port}"
+
+    def __enter__(self):
+        import http.server
+        import threading
+        import urllib.parse
+
+        fake = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def _any(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length) if length else b""
+                path, _, query = self.path.partition("?")
+                request = {"method": self.command, "path": path, "query": urllib.parse.parse_qs(query),
+                           "headers": dict(self.headers.items()), "body": body}
+                fake.requests.append(request)
+                answer = fake.routes.get(f"{self.command} {path}")
+                if callable(answer):
+                    answer = answer(request)
+                if answer is None and f"{self.command} {path}" not in fake.routes:
+                    status, payload, headers = 404, {"error": f"no fake route {self.command} {path}"}, {}
+                elif isinstance(answer, tuple):
+                    status, payload, headers = (answer + ({},))[:3] if len(answer) == 2 else answer
+                else:
+                    status, payload, headers = 200, answer, {}
+                data = b"" if payload is None else (payload if isinstance(payload, bytes) else _json.dumps(
+                    payload).encode("utf-8"))
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                for key, value in (headers or {}).items():
+                    self.send_header(key, value)
+                self.end_headers()
+                self.wfile.write(data)
+
+            do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = _any
+
+        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._server.daemon_threads = True
+        threading.Thread(target=self._server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        return self
+
+    def attach(self, upstream) -> None:
+        """Point ``upstream`` (an ``app.upstream(...)``) at this fake until the block ends."""
+        import os as _os
+        import sys as _sys
+
+        from .errors import JongoError
+        from .guard import Origin
+
+        if "pytest" not in _sys.modules and _os.environ.get("JONGO_TESTING") != "1":
+            raise JongoError("FakeUpstream.attach() is for tests: it points a declared upstream at 127.0.0.1",
+                             code="J440", hint="run it under pytest, or set JONGO_TESTING=1")
+        origin = Origin.parse(self.url, allow_private=True)
+        self._attached.append((upstream, upstream.origin, upstream.base_path, upstream.policy.net))
+        upstream.policy.add_origin(origin)
+        upstream.origin, upstream.base_path = origin, ""
+
+    def __exit__(self, *exc):
+        for upstream, origin, base_path, net in reversed(self._attached):
+            upstream.origin, upstream.base_path, upstream.policy.net = origin, base_path, net
+        self._attached.clear()
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()

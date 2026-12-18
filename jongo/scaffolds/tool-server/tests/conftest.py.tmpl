@@ -1,0 +1,4 @@
+import os
+
+# The server reads its secret when it is imported: the tests use a stand-in, never a real token.
+os.environ["{{env}}_API_TOKEN"] = "test-token-0123456789abcdef"

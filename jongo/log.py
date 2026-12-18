@@ -37,12 +37,15 @@ Zero third-party dependencies: just ``logging``, ``contextvars`` and ANSI.
 """
 from __future__ import annotations
 
+import atexit
 import contextlib
 import contextvars
 import json
 import logging
 import os
+import queue
 import sys
+import threading
 import time
 import traceback as _tb
 from typing import Any, Iterator
@@ -293,6 +296,106 @@ class _ContextFilter(logging.Filter):
         return True
 
 
+# ── never block on the log stream ──────────────────────────────────────────────
+
+
+class _RefusalLimit(logging.Filter):
+    """Rate-limits the lines a stranger can cause: warnings and errors, and 4xx request lines.
+
+    Per kind (logger, level, code or status): a burst of :data:`BURST`, then one line per
+    second; the next line that passes says how many like it were suppressed. Ordinary
+    request lines (2xx/3xx) and debug output are never limited.
+    """
+
+    BURST = 20
+
+    def __init__(self):
+        super().__init__()
+        self._lock = threading.Lock()
+        self._kinds: dict = {}
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        kv = getattr(record, "_kv", None) or {}
+        status = kv.get("status")
+        refused = record.levelno >= logging.WARNING or (isinstance(status, int) and 400 <= status < 500)
+        if not refused:
+            return True
+        key = (record.name, record.levelno, kv.get("code") or (status if isinstance(status, int) else None))
+        now = time.monotonic()
+        with self._lock:
+            if len(self._kinds) > 1000:  # bounded: a flood of distinct kinds can't grow it
+                self._kinds.clear()
+            tokens, last, suppressed = self._kinds.get(key, (float(self.BURST), now, 0))
+            tokens = min(float(self.BURST), tokens + (now - last))  # one line per second refills
+            if tokens < 1.0:
+                self._kinds[key] = (tokens, now, suppressed + 1)
+                return False
+            self._kinds[key] = (tokens - 1.0, now, 0)
+        if suppressed:
+            record.msg = f"{record.getMessage()} ({suppressed} similar line{'s' if suppressed != 1 else ''} " \
+                         "suppressed)"
+            record.args = None
+        return True
+
+
+class _Backlog(logging.Handler):
+    """Hands each record to a writer thread through a bounded queue, so a request thread never
+    blocks on the log stream. When the stream isn't being read (stderr a pipe nobody drains),
+    the queue fills and further records are dropped and counted, and a line says how many
+    once the writer gets through again. Flushed (up to a second) when the process exits."""
+
+    def __init__(self, target: logging.Handler, capacity: int = 10_000):
+        super().__init__()
+        self.target = target
+        self.queue: queue.Queue = queue.Queue(capacity)
+        self.dropped = 0
+        self._count_lock = threading.Lock()
+        self._writer = threading.Thread(target=self._drain, daemon=True, name="jongo-log-writer")
+        self._writer.start()
+        atexit.register(self.flush_for_exit)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            record.msg, record.args = record.getMessage(), None  # args are formatted now, in the caller
+            if record.exc_info and not record.exc_text:
+                record.exc_text = logging.Formatter().formatException(record.exc_info)
+            record.exc_info = None
+            self.queue.put_nowait(record)
+        except queue.Full:
+            with self._count_lock:
+                self.dropped += 1
+        except Exception:  # noqa: BLE001 - logging never raises into the caller
+            self.handleError(record)
+
+    def _drain(self) -> None:
+        while True:
+            record = self.queue.get()
+            if record is None:
+                self.queue.task_done()
+                return
+            try:
+                self.target.handle(record)
+            finally:
+                self.queue.task_done()
+            with self._count_lock:
+                dropped, self.dropped = self.dropped, 0
+            if dropped:
+                note = logging.makeLogRecord({"name": "jongo", "levelno": logging.WARNING, "levelname": "WARNING",
+                                              "msg": f"{dropped} log line(s) dropped: the log stream wasn't being "
+                                                     "read", "_rid": None})
+                self.target.handle(note)
+
+    def flush_for_exit(self, timeout: float = 1.0) -> None:
+        """Write what is queued, waiting at most ``timeout`` seconds (a blocked stream can't hold exit)."""
+        deadline = time.monotonic() + timeout
+        while not self.queue.empty() and time.monotonic() < deadline and self._writer.is_alive():
+            time.sleep(0.01)
+        try:
+            self.target.flush()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 # ── configuration ─────────────────────────────────────────────────────────────
 _configured = False
 
@@ -323,6 +426,7 @@ def configure(dev: bool | None = None, *, level: int | str | None = None,
     for h in list(root.handlers):
         root.removeHandler(h)
 
+    own_stream = stream is None  # the process's stderr: never let it block a request
     stream = stream or sys.stderr
     mode = os.environ.get("JONGO_LOG", "").lower()
     if mode not in ("pretty", "json", "plain"):
@@ -331,7 +435,16 @@ def configure(dev: bool | None = None, *, level: int | str | None = None,
     handler = logging.StreamHandler(stream)
     handler.setFormatter(JsonFormatter() if mode == "json"
                          else PrettyFormatter(color=_use_color(stream, mode)))
-    handler.addFilter(_ContextFilter())
+    if own_stream:
+        # A stderr nobody reads (a pipe a harness never drains) fills up, and a blocking write
+        # would stall every request that logs. Records go through a bounded queue to a writer
+        # thread instead, and lines a stranger can cause (refusals, 4xx) are rate-limited.
+        backlog = _Backlog(handler)
+        backlog.addFilter(_ContextFilter())  # in the caller's thread: it reads the request id
+        backlog.addFilter(_RefusalLimit())
+        handler = backlog
+    else:
+        handler.addFilter(_ContextFilter())
     root.addHandler(handler)
     root.propagate = False
 

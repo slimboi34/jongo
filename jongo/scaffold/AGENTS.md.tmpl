@@ -17,6 +17,8 @@ the whole thing. The table, the server functions, the reactive UI and the pages 
 | `jongo status --json` | with the app running: recent requests, errors with code + traceback + request id, per-route counters, likely N+1 queries |
 | `jongo mcp` | all of the above as MCP tools over stdio, plus one tool per `@server` function, so you can call the app instead of reading it: `claude mcp add {{name}} -- jongo mcp`. Tool errors carry the same codes. |
 | `jongo openapi` | the OpenAPI 3.1 document, generated from the type hints |
+| `@app.tool` | marks a function as a tool for the app's users' AI agents: `jongo mcp serve` offers it over MCP and `jongo cli` runs it as a command (JSON out, exit statuses, `--dry-run`, `--yes`). Say `read_only=True` or `destructive=...`. `jongo new NAME --template mcp` (or `cli`) starts an app built around them. |
+| `app.agent(...)` | an AI agent inside the app, driven by your own model key (`ANTHROPIC_API_KEY`/`OPENAI_API_KEY` + `JONGO_AGENT_MODEL`, never in code): give it only the `@app.tool` functions it needs, `approve=` for destructive ones, `token_budget`/`time_budget`, and test it with `jongo.testing.FakeModel`. With your own SDK loop: `app.tool_schemas()` and `app.execute_tool_call()`. Guide §29. |
 | `jongo sessions --json` | the active sign-ins; `--revoke ID` / `--revoke-user NAME` end them |
 | `pytest` | the tests in `tests/` (`from jongo.testing import TestClient` goes through the real HTTP stack; `tests/conftest.py` gives every test a fresh in-memory database) |
 

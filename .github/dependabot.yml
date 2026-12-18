@@ -19,3 +19,25 @@ updates:
     groups:
       python:
         patterns: ["*"]
+
+  # The optional Rust accelerator: speedups/Cargo.toml + Cargo.lock (pyo3, memchr, proptest)...
+  - package-ecosystem: cargo
+    directory: /speedups
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      rust:
+        patterns: ["*"]
+
+  # ...and its build requirement in speedups/pyproject.toml (maturin).
+  - package-ecosystem: pip
+    directory: /speedups
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      speedups:
+        patterns: ["*"]

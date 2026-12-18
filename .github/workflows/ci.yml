@@ -12,21 +12,29 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# Every action is pinned to a full commit SHA with the tag in the trailing comment;
+# Dependabot (.github/dependabot.yml) proposes the bumps.
+
 jobs:
+  # Jongo as `pip install jongo` gives it: pure Python, no accelerator.
   test:
     name: Python ${{ matrix.python }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # The suite has never run free-threaded; 3.14t reports without blocking until it does.
+    continue-on-error: ${{ matrix.python == '3.14t' }}
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.10", "3.13"]
+        python: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.14t"]
+    env:
+      JONGO_EXPECT_ACCEL: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
 
@@ -35,3 +43,155 @@ jobs:
 
       - name: Run tests
         run: python -m pytest -q
+
+  # The official MCP SDK client against Jongo's MCP server (tests/test_mcp_interop.py): stdio and
+  # Streamable HTTP, in legacy, auto and 2026-07-28 modes. The SDK pulls in pydantic, starlette,
+  # httpx2 and more, so it is installed here only; the main job keeps CI's "only pytest" rule and
+  # skips that file. Nothing under jongo/ imports it.
+  interop:
+    name: MCP SDK interop
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      JONGO_EXPECT_ACCEL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: python -m pip install --upgrade pytest "mcp>=2.3,<3" -e .
+
+      - name: Run the interop tests
+        run: python -m pytest -q -rs tests/test_mcp_interop.py
+
+  # Jongo with the Rust accelerator (speedups/, the jongo-speedups distribution): the wheel is
+  # built from this commit and installed beside jongo. The whole suite runs accelerated
+  # (tests/test_accel_select.py fails if the extension isn't really in use) and again with
+  # JONGO_PURE=1. The extension is its own distribution, so the editable source tree can't
+  # shadow it.
+  test-accel:
+    name: Accelerated (${{ matrix.os }}, py${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    # macOS runners are slow enough that the two whole-suite passes can pass 30 minutes.
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 60 || 30 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+        include:
+          - { os: macos-latest, python: "3.10" }
+          - { os: macos-latest, python: "3.14" }
+          - { os: windows-latest, python: "3.10" }
+          - { os: windows-latest, python: "3.14" }
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+
+      - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: speedups
+          # Keyed on the interpreter as well as the manifests: pyo3's build script configures
+          # itself against the Python it builds with, and cargo's fingerprint doesn't include it.
+          key: py${{ matrix.python }}-${{ hashFiles('speedups/**/Cargo.toml', 'speedups/Cargo.lock') }}
+
+      - name: Build the jongo-speedups wheel
+        working-directory: speedups
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip maturin
+          maturin build --release --out dist
+
+      - name: Install jongo, the wheel and pytest
+        run: |
+          set -euo pipefail
+          python -m pip install pytest -e . speedups/dist/*.whl
+
+      - name: Accelerator tests, accelerated (required everywhere)
+        env:
+          JONGO_EXPECT_ACCEL: "1"
+        run: python -m pytest -q tests/test_accel_select.py tests/test_accel_render.py tests/test_accel_json.py tests/test_accel_security.py
+
+      - name: Accelerator tests, pure (required everywhere)
+        env:
+          JONGO_PURE: "1"
+          JONGO_EXPECT_ACCEL: "0"
+        run: python -m pytest -q tests/test_accel_select.py tests/test_accel_security.py
+
+      # The full suite has only ever run on Linux in CI: on macOS and Windows it reports any
+      # existing platform failures without blocking, until they are known.
+      - name: Whole suite, accelerated
+        continue-on-error: ${{ matrix.os != 'ubuntu-latest' }}
+        env:
+          JONGO_EXPECT_ACCEL: "1"
+        run: python -m pytest -q
+
+      - name: Whole suite, pure (JONGO_PURE=1)
+        continue-on-error: ${{ matrix.os != 'ubuntu-latest' }}
+        env:
+          JONGO_PURE: "1"
+          JONGO_EXPECT_ACCEL: "0"
+        run: python -m pytest -q
+
+  # The optional Rust accelerator (speedups/) on its own: formatting, clippy with warnings as
+  # errors, and the core crate's tests, which need no Python.
+  rust:
+    name: Rust (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # pyo3's build script needs an interpreter to configure against, even for clippy.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: speedups
+          key: rust-${{ hashFiles('speedups/**/Cargo.toml', 'speedups/Cargo.lock') }}
+
+      - name: Formatting
+        run: cargo fmt --manifest-path speedups/Cargo.toml --all --check
+
+      # Warnings are errors: a warning nobody fails on is a warning nobody reads.
+      - name: Clippy
+        run: cargo clippy --manifest-path speedups/Cargo.toml --workspace --all-targets -- -D warnings
+
+      - name: Unit and property tests (jongo-speedups-core)
+        run: cargo test --manifest-path speedups/Cargo.toml -p jongo-speedups-core

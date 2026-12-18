@@ -1,0 +1,45 @@
+[build-system]
+# Building from source needs a Rust toolchain (https://rustup.rs). The published wheels
+# need nothing: one abi3 wheel per platform covers CPython 3.10 and later.
+requires = ["maturin>=1.10,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "jongo-speedups"
+# Always jongo's version (jongo uses the extension only when they are equal).
+version = "0.9.0"
+description = "Optional Rust accelerator for the Jongo web framework: install it with jongo[fast]."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "AGPL-3.0-or-later"
+license-files = ["LICENSE"]
+authors = [{ name = "Joshua Harty" }]
+keywords = ["jongo", "web", "framework", "accelerator", "rust"]
+dependencies = []
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Web Environment",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Programming Language :: Rust",
+    "Topic :: Internet :: WWW/HTTP :: Dynamic Content",
+]
+
+[project.urls]
+Homepage = "https://github.com/slimboi34/jongo"
+Repository = "https://github.com/slimboi34/jongo"
+Issues = "https://github.com/slimboi34/jongo/issues"
+
+[tool.maturin]
+# The bindings crate; its library is the extension module jongo_speedups.
+manifest-path = "python/Cargo.toml"
+module-name = "jongo_speedups"
+# Release builds strip debug symbols from the extension.
+strip = true

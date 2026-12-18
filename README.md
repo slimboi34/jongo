@@ -54,16 +54,49 @@ def home():
 jongo dev    # → http://localhost:8000, reloads when you save
 ```
 
+**And a framework for tool servers.** The same tools you give your app's users, as a package of
+their own: an MCP server and an agent CLI for another system, where Jongo does the dangerous
+parts (the HTTP client, files, programs, secrets, limits, the audit log) and refuses by default.
+
+```python
+from jongo import ToolServer
+
+app = ToolServer("acme", instructions="Acme tracker tools.")
+token = app.secret("ACME_API_TOKEN")                                  # never printed, scrubbed everywhere
+acme = app.upstream("acme", "https://api.acme.com/v1", bearer=token)  # the only host the tools reach
+data = app.files("data", "~/acme-data")                               # read-only, no .., no links
+
+
+@app.tool(read_only=True, open_world=True)                            # results marked untrusted
+def get_issue(issue_id: int) -> dict:
+    """One issue by id."""
+    return acme.get("/issues/{id}", id=issue_id).json()
+
+
+main = app.main                                     # [project.scripts] acme = "acme_tools.server:main"
+```
+
+```bash
+uvx acme-tools==1.2.0 mcp serve                     # what an agent harness starts
+acme get-issue --issue-id 7                         # the same tool from a shell
+acme mcp install --client claude-code --write       # a pinned entry with no secret in it
+jongo new acme-tools --template tool-server         # the whole package, tests and CI included
+```
+
+See [guide §26](docs/guide.md#26-tool-servers-mcp-servers-and-clis-for-other-systems).
+
 ## Documentation
 
 - **[The guide](docs/guide.md)** — the long version: the request model, routing, components,
   every hook, server functions, the ORM, migrations, PostgreSQL, channels, auth, security,
   testing, deployment, exactly what compiles to the browser, a troubleshooting table, form
-  schemas, rate limits and sessions, OpenAPI, the MCP server, and agents and swarms.
-- **[Patterns](examples/patterns/)** — seventeen complete, runnable apps: CRUD, auth, search
+  schemas, rate limits and sessions, OpenAPI, MCP servers and agent CLIs, standalone tool
+  servers, agents and swarms driven by your own AI API, and the Rust accelerator.
+- **[Patterns](examples/patterns/)** — nineteen complete, runnable apps: CRUD, auth, search
   as you type, pagination, optimistic UI, live chat, a live dashboard, modals with server
   validation, master-detail, uploads, background work, testing, deployment, shared
-  validation, agent tools, sessions and rate limits, agents and swarms.
+  validation, agent tools, sessions and rate limits, agents and swarms, an MCP server with an
+  agent CLI, and a standalone tool server.
 - **[Benchmarks](benchmarks/)** — against Django and FastAPI, with the harness and the
   caveats.
 - The docs site is itself a Jongo app: `jongo dev docs/docs_site.py --port 8790`.
@@ -457,7 +490,20 @@ app.mcp(tools=[add_todo, list_todos])   # or serve it from the running app, at P
 ```
 
 The HTTP endpoint exists only if you mount it, answers this machine only under `jongo dev`,
-and needs `Authorization: Bearer $JONGO_MCP_TOKEN` in production.
+and needs a bearer token in production.
+
+**Your app, for your users' agents.** Mark a function with `@app.tool` (and data with
+`@app.resource`, templates with `@app.prompt`) and the app becomes an MCP server and a
+command-line tool from that one definition: `jongo mcp serve` over stdio, `app.mcp(tokens=...)`
+over HTTP (2026-07-28 and the older handshake revisions, scoped bearer tokens, progress and
+cancellation), and `jongo cli` or `cli = app.cli(name="notes")` as a console script that
+prints one line of JSON on a pipe, exits with a documented status (0 success … 5 confirmation
+required … 8 the app didn't load), refuses a destructive command without `--yes` and checks a
+call without running it under `--dry-run`. Nothing is exposed unless it is marked, every
+surface runs the same checks (scopes, guards, rate limit, typed arguments, the declared
+output), and `jongo check` flags a tool that doesn't say whether it is destructive. See
+[guide §27](docs/guide.md#27-tools-inside-a-web-app) and
+[pattern 18](examples/patterns/18_mcp_and_cli.py).
 
 `jongo new` writes an `AGENTS.md` for the project (the convention Codex, Cursor and most
 agents read) and a `CLAUDE.md` that imports it, so Claude Code knows the rules the moment it
@@ -470,7 +516,8 @@ surprises in a browser. From Python: `jongo.describe(app)`, `jongo.context(app)`
 ## Agents and swarms
 
 The section above is about a model that writes the app. This one is a model that runs inside
-it. An agent is a model, its instructions, and the `@server` functions it may call:
+it, on your own AI API (your Anthropic, OpenAI or OpenRouter key, or a local model). An agent
+is a model, its instructions, and the `@app.tool` or `@server` functions it may call:
 
 ```python
 @server(login_required=True)
@@ -484,8 +531,10 @@ def cancel_order(request, order: Order) -> dict:
 support = app.agent(
     "support",
     instructions="Help the customer with their order. Be brief.",
-    tools=[find_order, cancel_order],
-    model="claude-opus-5-5",            # or "gpt-5.6-terra", "ollama/llama3.3"; unset reads JONGO_AGENT_MODEL
+    tools=[find_order, cancel_order],   # the allowlist
+    model="claude-sonnet-5-5",          # or "openai/...", "openrouter/...", "ollama/..."; unset reads JONGO_AGENT_MODEL
+    approve=lambda call: call["user"] is not None,   # destructive calls need this to say yes
+    token_budget=50_000, time_budget=60, rate_limit="20/hour",
 )
 
 
@@ -495,14 +544,19 @@ def ask(request, question: str) -> dict:
     return {"answer": result.output, "status": result.status}
 ```
 
-A tool call from the model goes through the door a browser call goes through: arguments are
-validated against the type hints, `login_required` and `admin_required` are enforced for the
-user the run acts as, rate limits are counted. A refused call goes back to the model as a tool
-error with its Jongo code and hint, so **an agent never has more authority than its user**,
-and a run with no user is anonymous.
+A tool call from the model goes through the pipeline an MCP or CLI call goes through: the
+agent's allowlist and scopes (never more than the MCP client that started it holds),
+`login_required` and `admin_required` for the user the run acts as, rate limits, typed
+arguments, time and output limits, redaction and the audit log. A refused call goes back to
+the model as a tool error with its Jongo code and hint, so **an agent never has more
+authority than its user**, and a run with no user is anonymous. What a tool reads from
+outside reaches the model marked as untrusted data, and nothing it says can add a tool or a
+scope.
 
-Every run is bounded (`max_steps`, `token_budget`, nesting depth) and returns a result that
-says how it ended: `completed`, `step_limit`, `budget_exhausted` or `failed`. Agents hand off
+Every run is bounded (`max_steps`, `max_tool_calls`, `token_budget`, `cost_budget`,
+`time_budget`, nesting depth, with reservations so concurrent workers can't overshoot) and
+returns a result that says how it ended: `completed`, `step_limit`, `budget_exhausted` or
+`failed`. Agents hand off
 to each other (`handoffs=["billing"]`) and call each other as tools (`tools=[researcher]`).
 
 A swarm runs several agents on one job under **one shared token budget** and a concurrency
@@ -516,20 +570,32 @@ crew.parallel([lawyer, engineer], question)             # several agents, one in
 crew.vote([a, b, c], question)                          # plurality, or judge=
 crew.refine(writer, critic, brief, max_rounds=3)        # draft, criticise, redraft
 crew.orchestrate(planner, worker, goal, reduce=editor)  # the planner writes the task list
+crew.route(triage, [billing, shipping], question)       # one agent picks who answers
+```
+
+Already running the loop with the official Anthropic or OpenAI SDK? Keep it, and hand the
+model the app's tools through the same checks:
+
+```python
+tools = app.tool_schemas(format="anthropic")                  # or "openai", "mcp"
+...
+result = app.execute_tool_call(block, request=request)        # a tool_use block -> a tool_result block
 ```
 
 Providers are the Anthropic Messages API and any OpenAI-compatible chat-completions endpoint
 (OpenAI, Ollama, vLLM, a gateway), spoken over the standard library: no SDK, still zero
-dependencies. Keys are read from the environment and never logged. `jongo.testing.FakeModel`
-scripts a model, so agent code is tested offline and deterministically.
-[Guide §27](docs/guide.md#27-agents-and-swarms-inside-the-app) is the full reference, with
-its limits; [the pattern](examples/patterns/17_agents_and_swarms.py) is a runnable help desk.
+dependencies. Keys are read from the environment, never logged or shown, sent only over
+`https` (plain `http` only to this machine). `jongo.testing.FakeModel` scripts a model, so
+agent code is tested offline and deterministically.
+[Guide §28](docs/guide.md#28-agents-and-swarms-inside-the-app) is the full reference, with
+its limits; [§29](docs/guide.md#29-secure-agents-with-your-own-ai-api) is the secure-setup
+walkthrough and checklist; [the pattern](examples/patterns/17_agents_and_swarms.py) is a runnable help desk.
 
 ## CLI
 
 | Command | |
 |---|---|
-| `jongo new NAME` | create a project |
+| `jongo new NAME [--template app\|mcp\|cli]` | create a project (a web app, an MCP server, or an agent CLI) |
 | `jongo dev [app.py] [--port]` | dev server: auto-reload, live browser reload, error overlay, debug pages |
 | `jongo run [--host --port --migrate]` | production server (threaded) |
 | `jongo migrate [--plan] [--allow-destructive]` | sync the schema |
@@ -544,6 +610,8 @@ its limits; [the pattern](examples/patterns/17_agents_and_swarms.py) is a runnab
 | `jongo status [--url URL] [--json]` | what a running server is doing: requests, errors, routes, channels |
 | `jongo openapi [-o FILE]` | the OpenAPI 3.1 document, generated from the type hints |
 | `jongo mcp [--list] [--read-only] [--user NAME]` | serve the app to a coding agent over MCP (stdio) |
+| `jongo mcp serve\|list\|call\|read\|prompt\|config\|install` | the app's own MCP server, and testing or registering it |
+| `jongo cli [--app app.py] COMMAND` | the app's agent CLI: every `@app.tool` as a command |
 | `jongo sessions [--user NAME] [--revoke ID] [--revoke-user NAME]` | list or revoke sign-ins |
 
 With `--json`, a command prints JSON even when it fails: `{"ok": false, "error": {"code", "message", "hint", "file", "line"}}`, exit 1.
@@ -559,6 +627,21 @@ JONGO_SECRET_KEY=... gunicorn app:app        # or: jongo run --port 8000 --migra
 Run `jongo doctor --production` first: it fails on a weak secret key or dev mode left on, and
 warns when the key only lives in `.jongo/secret` (set `JONGO_SECRET_KEY` instead). `/_jongo/status` is never open in production; set `JONGO_STATUS_TOKEN` to read it
 with `jongo status --url ... --token ...`, or sign in as an admin.
+
+## Optional speed-ups
+
+```bash
+pip install "jongo[fast]"    # adds jongo-speedups, a compiled extension (Rust)
+```
+
+Rendering pages to HTML and encoding JSON then run in Rust, with output identical to the
+Python's: the same bytes, the same errors, the same calls into your code. Jongo itself stays
+pure Python with no dependencies, uses the extension only when its version matches and a
+start-up self-test agrees, and `jongo doctor` says whether it's active (`JONGO_PURE=1` turns
+it off). Measured in-process with [benchmarks/accel.py](benchmarks/accel.py): a 100-row list
+page 1.31x faster, a 1,400-node page 1.54x, a server call returning 100 rows 1.37x; small
+requests barely change, and the HTTP server in front isn't touched. See the
+[guide](docs/guide.md#30-optional-speed-ups).
 
 ## How it works
 
@@ -583,13 +666,23 @@ python3 -m venv .venv && .venv/bin/pip install -e . pytest
 cd examples/todo && ../../.venv/bin/jongo dev
 ```
 
+The accelerator lives in `speedups/` (a Rust workspace, built with maturin; needs a Rust
+toolchain). Build it into the same virtualenv and run the suite both ways:
+
+```bash
+.venv/bin/pip install maturin && (cd speedups && ../.venv/bin/maturin develop --release)
+JONGO_EXPECT_ACCEL=1 .venv/bin/python -m pytest                 # accelerated
+JONGO_PURE=1 JONGO_EXPECT_ACCEL=0 .venv/bin/python -m pytest    # pure Python
+cargo clippy --manifest-path speedups/Cargo.toml --workspace --all-targets -- -D warnings
+```
+
 ## Status
 
-Version 0.8 (see `CHANGELOG.md`). Known limits:
-- Agents and swarms: a run is one synchronous call in the server process (no streaming of model output, no background queue, no resuming after a restart), a conversation lasts as long as the `session` list you keep, token budgets are counted from what providers report (estimated when they report nothing), and swarm workers are threads. Guide §27 has the full list.
+Version 0.9 (see `CHANGELOG.md`). Known limits:
+- Agents and swarms: a run is one synchronous call in the server process (no streaming of model output, no background queue, no resuming after a restart), a conversation lasts as long as the `session` list you keep, token budgets are counted from what providers report (estimated when they report nothing), and swarm workers are threads. Guide §28 has the full list.
 - Rate limits and the login throttle count in each process's memory: exact with one worker, per worker with several, cleared by a restart.
 - Form schemas validate flat fields (no nested objects or lists).
-- The MCP server offers tools and resources over stdio and plain JSON-over-HTTP; it doesn't push (no server-sent stream, no prompts, no sampling).
+- The MCP server offers tools, resources and prompts with progress and cancellation; no OAuth (static bearer tokens with scopes, or your own `auth=`), no resource subscriptions or `listChanged`, no sampling, elicitation or tasks. Cancelling over HTTP with a separate message reaches only the process that runs the call.
 - No WebSockets: real-time channels run over server-sent events, and the hub is per process.
 - No classes in browser code.
 - Components re-render their subtree without memoisation.

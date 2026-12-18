@@ -22,6 +22,41 @@ from http import HTTPStatus
 
 from .errors import HTTPError
 
+#: The deepest JSON a request may nest. CPython's own limit depends on the version and the C stack
+#: (about 1,000 on 3.10-3.13, far deeper on 3.14 on Linux), so it is stated here instead.
+MAX_JSON_DEPTH = 512
+
+
+def loads_bounded(data, limit: int = MAX_JSON_DEPTH):
+    """``json.loads`` that raises RecursionError for JSON nested deeper than ``limit``, on every Python."""
+    if isinstance(data, (bytes, bytearray)):
+        opens = data.count(b"[") + data.count(b"{")
+    else:
+        opens = data.count("[") + data.count("{")
+    if opens > limit:
+        _check_depth(data if isinstance(data, str) else bytes(data).decode("utf-8", "replace"), limit)
+    return json.loads(data)
+
+
+def _check_depth(text: str, limit: int) -> None:
+    depth, quoted, escaped = 0, False, False
+    for char in text:
+        if quoted:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                quoted = False
+        elif char == '"':
+            quoted = True
+        elif char in "[{":
+            depth += 1
+            if depth > limit:
+                raise RecursionError(f"JSON nested deeper than {limit}")
+        elif char in "]}":
+            depth -= 1
+
 CSRF_COOKIE = "jongo_csrf"
 CSRF_HEADER = "X-CSRF-Token"
 CSRF_FIELD = "csrf_token"
@@ -300,7 +335,7 @@ class Request:
         if not self.body:
             return None
         try:
-            return json.loads(self.body)
+            return loads_bounded(self.body)
         except ValueError:
             raise HTTPError(400, "Request body is not valid JSON", code="J212") from None
         except RecursionError:  # json's C decoder recurses once per [ or {
@@ -799,15 +834,39 @@ class Response:
         return f"<Response {self.status}>"
 
 
-def _encoded_chunks(body):
+class _encoded_chunks:  # noqa: N801 - it was a generator function; the name stays
     """A streaming body's chunks as bytes; closing this closes the body too (the WSGI server
-    closes what it was given when the client goes, and the body's cleanup must run then)."""
-    iterator = iter(body)
-    try:
-        for chunk in iterator:
-            yield chunk.encode("utf-8") if isinstance(chunk, str) else chunk
-    finally:
-        close = getattr(iterator, "close", None)
+    closes what it was given when the client goes, and the body's cleanup must run then).
+
+    A class rather than a generator so that closing it before the first chunk still closes
+    the body (a generator that never started skips its ``finally``)."""
+
+    def __init__(self, body):
+        self._body = body
+        self._iterator = None
+        self._closed = False
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self._closed:
+            raise StopIteration
+        if self._iterator is None:
+            self._iterator = iter(self._body)
+        try:
+            chunk = next(self._iterator)
+        except BaseException:
+            self.close()
+            raise
+        return chunk.encode("utf-8") if isinstance(chunk, str) else chunk
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        target = self._iterator if self._iterator is not None else self._body
+        close = getattr(target, "close", None)
         if close is not None:
             close()
 
@@ -835,9 +894,9 @@ def _header_value(name: str, value) -> str:
 
 
 def json_response(data, status: int = 200, headers=None) -> Response:
-    from .vdom import to_json_data
+    from .vdom import to_json_text
 
-    text = json.dumps(to_json_data(data), separators=(",", ":"))
+    text = to_json_text(data)
     return Response(text, status, headers, content_type="application/json")
 
 

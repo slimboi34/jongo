@@ -3,6 +3,14 @@ name: Publish to PyPI
 # Publishes when you create a GitHub release (or run this workflow by hand).
 # Uses PyPI trusted publishing over OIDC, so no API token is stored anywhere.
 # PyPI trusts this file name and the "pypi" environment: don't rename either.
+#
+# Two distributions go out, in this order:
+#   1. jongo-speedups (speedups/): the optional Rust accelerator, an sdist and abi3 wheels;
+#   2. jongo: the same two pure-Python files as always.
+# jongo's "fast" extra pins jongo-speedups to its own version, so the accelerator is uploaded
+# first and `pip install "jongo[fast]"` never points at a version that isn't there.
+# jongo-speedups needs its own trusted publisher on PyPI (this repository, this workflow, the
+# "pypi" environment).
 
 on:
   release:
@@ -26,7 +34,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
@@ -34,6 +42,8 @@ jobs:
         run: python -m pip install --upgrade build pytest -e .
 
       - name: Run tests
+        env:
+          JONGO_EXPECT_ACCEL: "0"
         run: python -m pytest -q
 
       - name: Check the version matches the tag
@@ -45,8 +55,39 @@ jobs:
             echo "jongo.__version__ ($version) doesn't match the tag ($tag)"; exit 1;
           }
 
+      # jongo uses jongo-speedups only when the versions are equal: every place that names the
+      # version must agree before anything is built.
+      - name: Check jongo-speedups and the fast extra carry the same version
+        run: |
+          python - <<'PY'
+          import re, sys, tomllib
+          import jongo
+          version = jongo.__version__
+          cargo = tomllib.load(open("speedups/Cargo.toml", "rb"))["workspace"]["package"]["version"]
+          speedups = tomllib.load(open("speedups/pyproject.toml", "rb"))["project"]["version"]
+          fast = tomllib.load(open("pyproject.toml", "rb"))["project"]["optional-dependencies"]["fast"]
+          pins = [m.group(1) for spec in fast for m in [re.match(r"jongo-speedups==([^;\s]+)", spec)] if m]
+          problems = [f"{where} is {found}" for where, found in
+                      (("speedups/Cargo.toml", cargo), ("speedups/pyproject.toml", speedups),
+                       ("the fast extra's pin", pins[0] if pins else None)) if found != version]
+          if problems:
+              sys.exit(f"jongo is {version} but " + "; ".join(problems))
+          print("jongo, jongo-speedups and the fast extra are all", version)
+          PY
+
       - name: Build the wheel and sdist
         run: python -m build
+
+      # The same two files as every release: a pure wheel and an sdist with no Rust in it.
+      - name: Check jongo is still two pure-Python files
+        run: |
+          set -euo pipefail
+          ls dist
+          test "$(ls dist | wc -l)" -eq 2
+          ls dist/*-py3-none-any.whl
+          if tar -tzf dist/*.tar.gz | grep -E '(^|/)speedups/|\.rs$|Cargo\.(toml|lock)$'; then
+            echo "::error::Rust files in jongo's sdist"; exit 1
+          fi
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -54,9 +95,190 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  # ---------------------------------------------------------------------------------------
+  # jongo-speedups. A broken sdist is the classic "works in CI, breaks for users on ARM"
+  # bug, so build it and then install from it.
+  speedups-sdist:
+    name: jongo-speedups sdist
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Build the sdist
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          command: sdist
+          args: --out dist
+          working-directory: speedups
+
+      - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
+        with:
+          toolchain: stable
+
+      # Installing from the sdist compiles the extension, as pip does where no wheel matches.
+      - name: Install from the sdist and check jongo uses it
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install . speedups/dist/*.tar.gz
+          cd "$RUNNER_TEMP"
+          python -c "import jongo, jongo._accel as a; s = a.status(); print(s); assert s['active'], s"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: speedups-sdist
+          path: speedups/dist/*.tar.gz
+          if-no-files-found: error
+
+  # Required wheels: a failure here blocks the release. One abi3 wheel per platform
+  # (cp310-abi3) covers CPython 3.10 and every later version (not free-threaded builds,
+  # which run Jongo's pure Python).
+  speedups-wheels:
+    name: jongo-speedups wheel ${{ matrix.label }}
+    needs: build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64, label: "linux/x86_64" }
+          - { os: macos-latest, target: aarch64, label: "macos/arm64" }
+          - { os: windows-latest, target: x64, label: "windows/AMD64" }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Build the wheel
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        with:
+          target: ${{ matrix.target }}
+          args: --release --out dist
+          manylinux: auto
+          working-directory: speedups
+          # No build cache: these are the files that get published, built from source alone.
+          sccache: "false"
+
+      # The published file, installed beside jongo, must be the one jongo uses.
+      - name: Install jongo and the wheel, and run the accelerator tests
+        env:
+          JONGO_EXPECT_ACCEL: "1"
+        run: |
+          set -euo pipefail
+          python -m pip install pytest -e . speedups/dist/*.whl
+          python -c "import jongo._accel as a; s = a.status(); print(s); assert s['active'] and s['build'] == 'release', s"
+          python -m pytest -q tests/test_accel_select.py tests/test_accel_render.py tests/test_accel_json.py tests/test_accel_security.py
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: speedups-wheels-${{ matrix.target }}-${{ matrix.os }}
+          path: speedups/dist/*.whl
+          if-no-files-found: error
+
+  # Extra platforms, best effort: a bonus for users, not a reason to hold back a release.
+  # linux/aarch64 builds natively on an ARM runner; macOS x86_64 is cross-compiled on the ARM
+  # runner (a cross-compiled wheel can't be tested where it was built); musllinux for Alpine.
+  speedups-wheels-extra:
+    name: jongo-speedups wheel ${{ matrix.label }} (best effort)
+    needs: build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04-arm, target: aarch64, manylinux: auto, label: "linux/aarch64", test: true }
+          - { os: macos-latest, target: x86_64, manylinux: auto, label: "macos/x86_64 (cross)", test: false }
+          - { os: ubuntu-latest, target: x86_64, manylinux: musllinux_1_2, label: "musllinux/x86_64", test: false }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Build the wheel
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        with:
+          target: ${{ matrix.target }}
+          args: --release --out dist
+          manylinux: ${{ matrix.manylinux }}
+          working-directory: speedups
+          sccache: "false"
+
+      - name: Install jongo and the wheel, and run the accelerator tests
+        if: ${{ matrix.test }}
+        env:
+          JONGO_EXPECT_ACCEL: "1"
+        run: |
+          set -euo pipefail
+          python -m pip install pytest -e . speedups/dist/*.whl
+          python -m pytest -q tests/test_accel_select.py tests/test_accel_render.py tests/test_accel_json.py tests/test_accel_security.py
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: speedups-wheels-${{ matrix.target }}-${{ matrix.os }}-${{ matrix.manylinux }}
+          path: speedups/dist/*.whl
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------------------
+  # Uploads. Nothing is installed in a job that holds the OIDC token.
+  publish-speedups:
+    name: Publish jongo-speedups to PyPI
+    # Wait for the best-effort wheels too, so a finished one isn't left out of the upload.
+    needs: [build, speedups-sdist, speedups-wheels, speedups-wheels-extra]
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.speedups-sdist.result == 'success' && needs.speedups-wheels.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: pypi
+    permissions:
+      id-token: write # required for trusted publishing (and its attestations)
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: speedups-*
+          path: dist-speedups/
+          merge-multiple: true
+
+      - name: List the files
+        run: |
+          set -euo pipefail
+          ls -l dist-speedups/
+          test -n "$(find dist-speedups -name '*.tar.gz' -print -quit)"
+          test "$(find dist-speedups -name '*.whl' | wc -l)" -ge 3
+
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist-speedups/
+          skip-existing: true
+
   publish:
     name: Publish to PyPI
-    needs: build
+    needs: [build, publish-speedups]
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.publish-speedups.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: pypi
@@ -68,4 +290,4 @@ jobs:
           name: dist
           path: dist/
 
-      - uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

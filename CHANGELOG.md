@@ -1,5 +1,665 @@
 # Changelog
 
+## 0.9.0 (2026-12-18)
+
+**Drive your app with your own AI API, securely.** 0.8.0 put agents and swarms inside the
+app; 0.9.0 puts them on the same pipeline every other caller of a tool goes through, and
+adds what you need to run them on your own Anthropic, OpenAI, OpenRouter or local model
+without handing a model the keys to the app. An agent's tools are an explicit allowlist of
+`@app.tool` and `@server` functions, called with the scopes the agent needs (never more than
+the MCP client that started it holds), the user it acts as, the rate limit, typed arguments,
+time and output limits, redaction and the audit log. Destructive calls can wait for
+`approve=`; every run has bounds in tokens, dollars, seconds and tool calls that hold under
+concurrency; tool output is marked as untrusted data; model calls and tool calls are
+audited without their content. If you already run the loop with the official Anthropic or
+OpenAI SDK, `app.tool_schemas()` and `app.execute_tool_call()` give the model the app's tools
+through the same checks. The 0.8.0 agent code had its first security review here (two
+adversarial passes, every finding with a regression test). See guide §28 and §29.
+
+This release also ships three lines of work built after 0.7.1 and never published on their
+own (their notes follow, under their own headings): **agent surfaces** (one `@app.tool`
+definition is an MCP tool, an agent CLI command and a browser call), **standalone tool
+servers** (`ToolServer`, secure by default) and **an optional Rust accelerator**
+(`jongo[fast]`). The two lines numbered some things the same way, so the never-published
+ones moved: the branch's error codes J430-J432 are **J437-J439** (0.8.0's J430-J436 keep
+their numbers), its patterns 17 and 18 are **18 and 19**, and the guide is now §26 tool
+servers, §27 tools inside a web app, §28 agents and swarms, §29 secure agents, §30 the
+accelerator.
+
+### Read before upgrading (from 0.8.0)
+
+- **An agent's tool call goes through the tool pipeline** (`jongo.tools.run_tool`, surface
+  `"agent"`), not straight to the function: it is bounded by the app's tool limits (60 s,
+  1 MiB of output, 8 calls at once: `Jongo(tool_timeout=, tool_max_output=,
+  tool_max_concurrent=)`, `None` for none), its text is stripped of invisible characters and
+  credential-shaped text is masked, it is written to the audit log when that is on, and a
+  marked tool's `scopes=` must be held by the agent. Unmarked `@server` functions behave as
+  before otherwise.
+- **What a sub-agent or a swarm answers reaches the calling model marked as untrusted data**
+  (between `[untrusted content from NAME: begin <nonce>]` and `[end <nonce>]`), as does the
+  result of an `open_world=True` or `untrusted=True` tool. MCP results of an agent carry
+  `"untrusted": true`.
+- **Budgets no longer overshoot by a call.** Before each model call a run reserves the
+  call's input (the last count plus what was added since, estimated at four characters a
+  token) and its output cap, so it stops *before* a call the budget can't cover; runs under a
+  tight `token_budget` make fewer calls than in 0.8.0. Concurrent workers reserve too.
+- **`max_tool_calls` defaults to 32 per run**; calls past it are answered `J434` unrun.
+- **`rate_limit=` on an agent counts every run** (nested, swarm workers, handoff targets).
+- **The Anthropic provider sends `anthropic-version: 2023-06-01`**, the version the API
+  documents (0.8.0 sent `2026-10-21`). Override it with `extra_headers=` if you need another.
+- **`OpenAIProvider(base_url=<this machine>)` no longer sends `OPENAI_API_KEY`** unless
+  `key_env=` names it; plain `http` to this machine bypasses any proxy; a base URL with a user
+  name or password is refused (`J432`).
+- **`session=` lists are checked**: an entry a run couldn't have written (a `system` role, a
+  tool result without its call id, malformed tool calls) is refused (`J430`).
+- **`describe(app)` agent entries gain** `scopes`, `read_only`, `max_tool_calls`,
+  `cost_budget`, `time_budget`, `rate_limit` and `needs_approval`; tool kinds are `tool`
+  (an `@app.tool`), `function` (an unmarked `@server`), `agent`, `swarm`, `handoff`. Swarm
+  entries gain `cost_budget`, `time_budget`, `max_tool_calls`. `usage` gains `cost_usd` once
+  `app.agent_prices` has prices.
+- **Request JSON nested deeper than 512 levels is refused** (`J212` on a request body, a JSON-RPC
+  parse error on the MCP endpoint and stdio) on every Python; before, the limit was whatever
+  the interpreter's recursion allowed, which on Python 3.14 on Linux is far deeper.
+- **`@app.tool` surfaces default to `("mcp", "cli", "agent")`**; a tool declared with
+  `surfaces=` that leaves out `"agent"` can't be given to an agent (`J430`).
+- From the agent-surfaces and tool-server lines (new to anyone on 0.8.0): the MCP endpoint
+  answers a missing or wrong token with 401 (was 403), `app.mcp()` with no `tools=` serves the
+  `@app.tool` tools, stdio calls run concurrently, the CLI prints no tracebacks, and every
+  `@app.tool` call has the limits above. Details under "Changed (agent surfaces and tool
+  servers)".
+
+### Added (secure agents with your own AI API)
+
+- **Least privilege on `app.agent()`**: `tools=` takes `@app.tool` functions as well as
+  `@server` ones; `scopes=` (default: what its marked tools need), cut down to the caller's
+  when an MCP client or `execute_tool_call(scopes=)` starts the run; `read_only=True`, which
+  refuses a tool, sub-agent or handoff that can change data.
+- **Approval**: `approve=fn(call)` and `needs_approval="destructive"|"all"|[names]`. The hook
+  sees the validated arguments and the user; anything but `True` refuses the call (new code
+  **`J476`**), a raising hook refuses, and a rule follows the call into sub-agents, swarms and
+  handoffs.
+- **Budgets**: `cost_budget=` (dollars, priced from the new `app.agent_prices`, which ships
+  empty; a model with no price fails closed), `time_budget=` (seconds, model and tool calls),
+  `max_tool_calls=`, and `rate_limit=` on agents; `cost_budget`, `time_budget` and
+  `max_tool_calls` on swarms. Results say which bound stopped them in `limit`.
+- **The `route` swarm shape**: a router agent picks one of the agents given; a reply naming
+  any other fails (`J436`).
+- **`app.tool_schemas(tools=None, *, format="anthropic"|"openai"|"mcp", scopes=None)`** and
+  **`app.execute_tool_call(call, *, tools=None, user=None, request=None, scopes=None,
+  approve=None, needs_approval=None, format=None)`** (also `jongo.agents.tool_schemas` /
+  `execute_tool_call`): bring your own client. A call may be a dict or an SDK object; the
+  answer is the provider's tool-result shape, and a mistake is an error result, never an
+  exception.
+- **`agent.as_tool()` / `swarm.as_tool()`** (`jongo.agents.AgentTool`): an agent as one tool;
+  `app.mcp(tools=[agent])` lists it in the same table as the app's tools.
+- **`openrouter/<vendor>/<model>`** model strings (`OPENROUTER_API_KEY`).
+- **Model calls in the audit log**: one `"agent_audit": 1` line per call (agent, model,
+  tokens, cost, stop, outcome, duration; never a prompt, a reply or a key). Tool calls are the
+  contract's ordinary records with `"principal": "agent:<name>"`.
+- Guide §29, "Secure agents with your own AI API", whose examples run as tests; `jongo
+  context` and the scaffold's `AGENTS.md` describe the agent rules.
+
+### Security (the first review of 0.8.0's agents and swarms)
+
+Two adversarial passes with running repros; each fix has a regression test in
+`tests/test_agents_090.py`.
+
+- **High: an agent offered over MCP ignored the caller's token scopes**, and a `read_only`
+  agent could hand off to one that writes (also listed as read-only over MCP). Fixed by the
+  scope ceiling and the read-only checks above.
+- **Medium: budgets could be blown through**: one tool result billed ~150k input tokens on a
+  2,000-token budget; sixteen workers spent sixteen times a cost budget; a negative usage
+  count from a provider refunded a budget. Fixed by reservations and by ignoring counts that
+  aren't non-negative integers.
+- **Medium: approval and rate limits had holes**: handoffs skipped approval, an outer
+  approval rule didn't follow a tool into a sub-agent or past a handoff, and an agent's rate
+  limit counted only direct runs.
+- **Medium: keys in `extra_headers=` were shown if a gateway echoed them.** Header values
+  that look like credentials (by name or length, bytes included, the token after a scheme on
+  its own) are registered with the redactor; a key read from the environment is too.
+- **Low**: a loopback provider was sent `OPENAI_API_KEY`; plain `http` to localhost honoured
+  `HTTP_PROXY` (the key went to the proxy); `time_budget` didn't bound tool calls; a handoff
+  target's own caps were dropped; a slow-dripping provider could outlast `timeout`; base URLs
+  with credentials or a query were shown in errors; untrusted markers were lost through a
+  sub-agent and cut off on a handoff.
+
+### Fixed in CI before release
+
+- **Strict mode refused a declared program on Linux with Python 3.13+**, where
+  `subprocess.Popen` starts the child with `os.posix_spawn` and the tripwire saw a second,
+  undeclared start. A `posix_spawn` from inside `Popen` for the declared program is now the same
+  call. This is a change to the shared `jongo/guard/_core.py` (its sha256 in
+  `tests/agent_security_vectors.json` is updated); WebCortex takes the same file.
+- Agents in a swarm wait for room when the budget is held by calls still in flight, instead
+  of stopping early (seen on free-threaded Python), and releasing a reservation is atomic with
+  its spend.
+
+### Agent surfaces and standalone tool servers
+
+**Agent surfaces: your app as an MCP server and an agent CLI, from one definition.** Mark a
+function with `@app.tool` (data with `@app.resource`, message templates with `@app.prompt`)
+and it is an MCP tool over stdio (`jongo mcp serve`) and HTTP (`app.mcp(...)`), a command of a
+generated CLI (`jongo cli`, or `cli = app.cli(name="notes")` as a console script), and, with
+`@server` under it, still a function the browser calls. Every surface runs one pipeline: the
+caller's scopes, the guards, the rate limit (one budget across surfaces), typed arguments, then
+the result checked against the declared output. Nothing is exposed unless it is marked. The
+MCP server speaks the stateless 2026-07-28 revision and, for clients that still open with
+`initialize`, 2025-11-25 back to 2024-11-05, and it passes the official `mcp` SDK client in
+both eras over stdio and Streamable HTTP. The CLI follows a contract shared with WebCortex: one
+line of JSON on a pipe, fixed exit statuses, `--yes` for destructive commands, `--dry-run`,
+and `--url` to run the same command on a deployed app. See guide §27 and
+`examples/patterns/18_mcp_and_cli.py`.
+
+**Standalone tool servers, secure by default.** `ToolServer("acme")` is an MCP server and an
+agent CLI for another system (an API, a folder, a program), packaged as its own command:
+`uvx acme-tools==1.2.0 mcp serve` for any harness, `acme get-issue --issue-id 7` from a shell,
+`acme mcp install --client claude-code --write` for a pinned, secret-free entry. The framework,
+not the developer, does the dangerous parts, and they refuse by default: an HTTP client that
+reaches declared origins only (resolved once, every address checked, no redirects, credentials
+injected by name), file roots opened component by component without following links, declared
+programs run without a shell, secrets that never print and are scrubbed from every output,
+per-tool time, output and concurrency limits, untrusted-content marking, an audit log, a
+strict mode that watches each tool call (a tripwire, not a sandbox), security lints in
+`jongo check`, a definitions digest that stops a changed server from starting under a pinned
+entry, and `jongo new --template tool-server`. The guard core is shared byte for byte with
+WebCortex. See guide §26 and `examples/patterns/19_tool_server.py`.
+
+### Added (standalone tool servers)
+
+- **`jongo.ToolServer`** (a standalone MCP server and agent CLI: no database, pages or key file;
+  serverInfo is its package's name and version; `app.main` is the console-script entry) and the
+  generated CLI's built-ins **`mcp serve|config|install|pin|verify`**, **`doctor`**,
+  **`resource list|read`** and **`prompt list|get`**. `mcp serve` takes `--stdio|--http`,
+  `--host` (127.0.0.1), `--port`, `--token-env`, `--no-token` (loopback only), `--read-only`,
+  `--tools`, `--scopes`, `--audit-log`, `--env-file` (refused if others can read it) and
+  `--expect-digest`; `--http` serves only the MCP endpoint, checks `Host` on loopback (`J471`)
+  and refuses a non-loopback bind without a token (`J470`). `jongo mcp serve` takes the same.
+- **`jongo.guard`**: `app.capabilities(strict=)`, `app.secret()`, `app.upstream()`,
+  `app.files()`, `app.program()`, and the helpers they return (`Upstream`, `Root`, `Program`,
+  `Secret`), `strip_invisible`, `redact`, `sqlite_readonly`, `untrusted`, `after_options`.
+  Refusals are `J440`-`J460`, each with a hint naming the declaration to add, and carry
+  `capability` and `retryable` in the error.
+- **Limits** on every tool call: `Jongo(tool_timeout=60.0, tool_max_output=1_048_576,
+  tool_max_concurrent=8)`, `@app.tool(timeout=, max_output=, on_overflow=)`,
+  `@app.resource(timeout=, max_output=)`; `ctx.deadline`, `ctx.remaining()`,
+  `ctx.run_in_thread()`; a 4 MiB stdio line cap.
+- **Untrusted results**: `@app.tool(untrusted=True|False|"wrap")` (default: `open_world`),
+  resources untrusted by default, `_meta["jongo/untrusted"]` and the CLI's `"untrusted": true`;
+  ESC and other controls shown as `\xNN` on a terminal.
+- **The audit log** (`jongo.audit`): `mcp serve --audit-log`, `JONGO_AUDIT_LOG`,
+  `ToolServer(audit=)`, `app.set_audit_log()`; `@app.tool(audit_args="digest"|"redacted")`.
+- **The manifest** gains `package`, `capabilities`, `limits`, `definitions`, `mcp.launchers`
+  and per command `untrusted`, `timeout`, `max_output`; help and agents-md say the same.
+- **Install** for ten clients (`claude-code`, `claude-desktop`, `cursor`, `codex`, `vscode`,
+  `gemini`, `windsurf`, `goose`, `agent-sdk`, `json`) with pinned `uvx`/`pipx` launchers,
+  secrets by name in each client's syntax, `--lock`, `--force`, `--dry-run` (`J473`-`J475`).
+- **The definitions lock**: `mcp pin [--write]`, `mcp verify` (names the changed field),
+  serverInfo `_meta["jongo/definitions"]`, `jongo.lockfile`, `jongo.mcp.definitions()`.
+- **Security lints in `jongo check`** (`J520`-`J533`, `# guard: allow CODE reason`) and a
+  tool-server `doctor` (secrets, roots, programs, upstreams, strict mode, audit log, lock, pin;
+  `J534`).
+- **`jongo new NAME --template tool-server`** and **`jongo.testing.FakeUpstream`**;
+  `examples/patterns/19_tool_server.py`; guide §26; `benchmarks/tripwire.py`.
+- **`tests/agent_security_vectors.json`**: conformance vectors shared with WebCortex, with the
+  sha256 of the three shared guard files.
+
+### Added (agent surfaces)
+
+- **`@app.tool`** with `read_only`, `destructive`, `idempotent`, `open_world` (all four MCP
+  annotations are always sent; a tool that isn't read-only and doesn't state `destructive=` is
+  treated as destructive), `scopes`, `surfaces`, `confirm`, `examples` and `output`. On a
+  `@server` function it shares the browser's guards; on a plain function it has no browser
+  route, stub or OpenAPI entry. A parameter named `ctx` receives a `ToolContext`: progress,
+  log messages, cancellation, `dry_run`. The return annotation becomes the tool's
+  `outputSchema`, and results are checked against it (`J425`) with `jongo.schema.conforms`, a
+  small validator checked against `jsonschema` on seeded cases.
+- **`@app.resource`** (fixed URIs and `{name}` templates, one typed path segment per variable)
+  and **`@app.prompt`** (string arguments; a string or a list of messages).
+- **The MCP server** (`jongo/mcp.py`): 2026-07-28 (`server/discover`, `resultType`, `ttlMs` and
+  `cacheScope`, the `MCP-Protocol-Version`/`Mcp-Method`/`Mcp-Name` header checks with `-32020`,
+  `-32022` with the supported list) alongside the handshake revisions; lists in a fixed order,
+  filtered by scope and paged with fingerprinted cursors; progress notifications (at most ten a
+  second, only increasing), log messages on request, and cooperative cancellation. Over stdio,
+  tool calls run on a worker pool so a cancel reaches them; over HTTP a call that asks for
+  progress gets an event stream (at most 32 per process), and closing it cancels the call.
+- **Authorization for the HTTP endpoint**: `app.mcp(tokens={ENV_VAR_NAME: {"scopes", "user"}})`
+  (the key names the variable, never the secret), `auth=` for tokens kept elsewhere,
+  `dev_tools=`, an endpoint `rate_limit=`, `page_size=`, `instructions=`. Every token is
+  compared on every request in constant time; tokens under 16 characters are never accepted.
+- **The agent CLI** (`jongo/agentcli.py`): commands generated from the tools' input schemas
+  (typed flags, `--x`/`--no-x`, choices, repeated or JSON lists, JSON objects, `@file`, `-`),
+  `--input '{...}'|@file|-`, `--json`/`--text`/`--raw`, the envelope `{"ok", "tool", "result"}`
+  or `{"ok": false, "error"}`, exit statuses 0–8 and 130 (9 and 10 reserved), `--yes`,
+  `--dry-run`, `--user`/`JONGO_CLI_USER`, `--url`/`--token-env`, and the built-ins `list`,
+  `describe` (bare: the manifest), `schema`, `manifest`, `call`, `agents-md`, `help`, `version`.
+- **`jongo mcp serve|dev|list|call|read|prompt|config|install`**: the app's own server over
+  stdio, trying it locally or with `--url`, and client configuration for Claude Code, Claude
+  Desktop, Cursor and Codex (printed; `install --write` merges into the project's file and keeps
+  a `.bak`; Codex is print-only). Bare `jongo mcp` is still the developer server.
+- **`jongo cli`**, **`app.cli()`**, and **`jongo new NAME --template app|mcp|cli`**.
+- **`jongo.mcp_client`**: a dependency-free MCP client (in-process, Streamable HTTP with SSE,
+  stdio), used by `--url` and the tests. **`jongo.testing.McpClient`** and
+  **`jongo.testing.run_cli`** for an app's own tests.
+- **Introspection**: `describe(app)` gains `tools`, `resources`, `prompts`, `cli` and
+  `app.mcp_endpoint`; `context(app)` gains "Tools for agents"; `jongo context --update
+  AGENTS.md` and `<cli> agents-md --write` rewrite only the marked agent-surfaces block.
+  `jongo check` reports tools that don't say whether they are destructive (`J426`), missing
+  descriptions (`J427`), unserialisable return annotations (`J437`), examples that don't
+  validate (`J423`), and warnings; `jongo doctor` checks each token variable.
+- New error codes: `J423` tool definition invalid, `J424` token lacks the scope, `J425` result
+  doesn't match the declared output, `J426` tool doesn't say whether it is destructive, `J427`
+  no description, `J428` resource or prompt definition invalid, `J429` confirmation required,
+  `J437` return value can't be serialised, `J438` call cancelled, `J439` protocol version or
+  request headers refused, `J517` CLI usage error, `J518` can't reach the MCP endpoint.
+
+### Changed (agent surfaces and tool servers)
+
+- **New refusals for every app with tools.** Each `@app.tool` call now has a 60 s timeout
+  (`J455`), a 1 MiB cap on its encoded result (`J456`) and the app runs at most 8 at once
+  (`J457`); set `tool_timeout=`, `tool_max_output=`, `tool_max_concurrent=` on the app (None
+  for no limit) or `timeout=`/`max_output=` on the tool. Every text leaving a tool, resource or
+  prompt loses invisible characters (Unicode tag block, bidi controls, zero-width characters)
+  and has credential-shaped text (`Authorization` values, bearer tokens, `api_key=`/`token=`
+  parameters, registered secrets) masked.
+- **The CLI no longer prints tracebacks**: an unexpected exception is `"<Type>: <message>"`,
+  redacted and cut to 500 characters, in the envelope; `--debug` on a terminal sends the
+  redacted traceback to stderr. A failing tool is logged on stderr (stdio and HTTP).
+- **stdio claims file descriptors 0 and 1**: a C extension or child process that writes to
+  fd 1 can't corrupt the protocol, and a tool that reads stdin sees end of file.
+- **The MCP endpoint never sets a cookie** (the 401 used to set `jongo_csrf`).
+- `RESERVED_COMMANDS` and the CLI's built-ins gain `mcp`, `doctor`, `resource` and `prompt`
+  (a tool with one of those names is reachable as `call NAME`).
+- `monitor.redact` uses the guard's redactor (registered secrets and the credential patterns).
+- **A missing or wrong token on the MCP endpoint is now 401** with `WWW-Authenticate: Bearer
+  realm="jongo-mcp"` (it was 403), as the MCP specification requires. A browser `Origin` from
+  another site is still 403. Any `Authorization` header that matches no token is refused, also
+  on this machine under `jongo dev`.
+- **`app.mcp()` with no `tools=` now serves the marked tools** (it served none before). Unmarked
+  `@server` functions are offered only with `tools=[...]` or `tools="all"`, as before.
+- **The `jongo_*` tools need the scope `jongo:dev`** for a token named in `tokens=`;
+  `JONGO_MCP_TOKEN` holds every scope, so a single-token setup behaves as before.
+- **stdio calls run concurrently** on a pool of four worker threads, so a cancel can reach a
+  running tool. Replies to pipelined requests can arrive in a different order from the
+  requests (JSON-RPC matches them by id), and a request that depends on an earlier one should
+  wait for its reply: the 0.6.0 stdio test now reads the page in a second session.
+  `serve_stdio(..., workers=0)` keeps the old in-order behaviour.
+- **The stdio server reads and writes UTF-8 bytes** with `\n` line ends on every platform (it
+  used the console's text encoding before, which on Windows isn't UTF-8).
+- **`jongo check` reports gain `warnings`** (agent-surface advice; `ok` still depends on
+  `problems` only) and `counts` gains `tools`, `resources` and `prompts`.
+- **`jongo createadmin` refuses to prompt when stdin isn't a terminal** (`J517`, exit status
+  2) instead of hanging; pass `--username` and `--password` (or set `JONGO_ADMIN_PASSWORD`).
+- **A streaming response body closed before its first chunk now closes its source** (a
+  generator that never started used to skip its cleanup).
+- The MCP server's catch-all error no longer echoes the exception's text in production, and
+  long function names are no longer cut to 64 characters (which could make two tools collide).
+- `J420`, `J421`, `J422` and `J514` are reworded to cover tokens, scopes, resources, prompts
+  and cursors. `jongo mcp --read-only` now also keeps tools marked `read_only=True`.
+
+### Fixed (before release)
+
+- `--url` remote mode followed a redirect with the bearer token to another host; it now
+  refuses any redirect (`J518`, exit 7).
+- `jongo mcp install` wrote client files inside an installed app's site-packages directory,
+  and importing such an app created `.jongo/secret` there; the printed `claude mcp add
+  --header` double-quoted `${VAR}`, so the shell put the token in argv. Files now go in the
+  current directory (never site-packages, `J474`), the key stays in memory, the header is
+  single-quoted.
+- The manifest and agents-md named a file inside site-packages; they now name the module.
+- A server whose stderr is a pipe nobody reads stopped answering: `jongo dev` logs every
+  request, and once the pipe was full each logging request blocked. Jongo's log handler on
+  stderr now hands records to a writer thread through a bounded queue (dropped and counted,
+  never blocking, when the stream isn't read; flushed for up to a second at exit), and lines a
+  stranger can cause (warnings, errors, 4xx) are rate-limited per kind: a burst of 20, then
+  one a second, with a count of the lines suppressed.
+
+### Security review, round 1 (shared guard core)
+
+Four adversarial reviewers attacked the guard, Jongo and WebCortex; each finding below has a
+regression test that failed before the fix. The shared files (`jongo/guard/_core.py`, `_lint.py`,
+`_install.py` and the vectors) are byte-identical in WebCortex.
+
+- **`sqlite_readonly` is read-only for SQL a model writes.** It could run `PRAGMA query_only =
+  OFF`, `ATTACH` any file (reading it, or creating one with `mode=rwc`), update a database
+  outside the root and `VACUUM INTO` a copy anywhere. An authorizer now allows only SELECT,
+  reads, ordinary functions and read-only PRAGMAs; `trusted_schema` is off; and the file sqlite
+  opened is checked against the one the root's walk found.
+- **A declared program runs with its declared name as `argv[0]`** (`xzcat` ran as `xz` and
+  compressed the file, `rvim` ran unrestricted `vim`). A string `cwd=` is refused (`J451`) instead
+  of ignored; a `.bat`/`.cmd` is refused on Windows (cmd.exe is a shell). The docs say a
+  descendant that starts its own session escapes the group kill.
+- **Upstream path variables refuse dot segments** (`..`, `../x`, `%2e%2e`, `..;/x`, `．．`),
+  which a server that decodes then normalises followed out of the base path (`J447`).
+- **A redirect to another origin drops every header that carries a secret**, not only
+  Authorization and Cookie: a `headers=` value that is a Secret, or holds a registered secret
+  or a credential pattern.
+- **Root**: the root directory is opened once and held (a root replaced by a link elsewhere no
+  longer moves); a file with more than one hard link is refused (`J448`) unless the root says
+  `hardlinks=True`, and a refused `"w"` open no longer empties it; `max_bytes` caps `open()`
+  streams (writes, and reads of a file that grows); an overwrite keeps the file's mode (a 0600
+  file became 0644).
+- **HTTP client**: superscript digits in a port, `Content-Length` or `Retry-After` are refused
+  instead of raising `ValueError`; a header value outside Latin-1 is a `GuardError` that
+  doesn't echo the value; the Host header can't be set; `Response.text` decodes only UTF-8/16/32,
+  Latin-1 and ASCII (a `punycode` charset took 10 s of CPU per MB); the deadline holds when the
+  upstream answers `Connection: close` (it ran to 15 s on a 2 s timeout); `169.254.170.23`,
+  `169.254.0.23`, `169.254.42.42` and `fd20:ce::254` are metadata addresses.
+- **Redaction** also finds a registered secret lower- or upper-cased, in hex, percent-encoded in
+  any case or in part, JSON-escaped, and in base64 at any alignment (a Basic `user:secret`
+  header, an encoded JSON blob); interleaved with zero-width characters (invisible characters
+  are stripped first); and where two secrets overlap (neither tail shows). Masking JSON text
+  leaves valid JSON (`{"refresh_token": null}` stays JSON; a bare value's mask is quoted).
+- **One canonical invisible set** (in the shared vectors and checked against `unicodedata`):
+  every format character, the variation selectors (a payload hidden one byte per selector
+  survived), the Hangul fillers, U+061C, the soft hyphen and the rest; a zero-width joiner is
+  kept only alone between two emoji.
+- **The strict-mode tripwire** closed the bypasses found: a `dir_fd`-relative write is judged
+  against the directory's real path; `os.chdir` is refused; the temp directory is captured at
+  install (setting `tempfile.tempdir = "/"` exempted the disk); a bytecode cache is allowed only
+  when importlib writes it for a module on sys.path (a planted `.pyc` ran in a later process);
+  `sqlite3.connect`, `ATTACH`/`VACUUM INTO` and `os.mkfifo` outside the write roots,
+  multiprocessing's spawn path, a raw `fork_exec`, listening sockets off loopback and reverse
+  lookups are refused; threads started in a call (`threading.Thread`, executors, asyncio's
+  `run_in_executor`) carry the call's scope. Its docstrings and hints list exactly what it
+  covers and what it doesn't.
+- **Lint** (`jongo check`): follows aliases (`sp = subprocess`), `getattr(os, "system")`,
+  `__import__`, `**{"shell": True}`, `["sh", "-c", cmd]` and a declared sh/python program run
+  with `-c` (`J520`); comprehension variables, `.joinpath()` and linecache (`J522`); SQLAlchemy
+  `text(f"...")` (`J523`); runpy, `code.Interactive*` and non-literal timeit (`J524`); DNS
+  lookups and event-loop connections (`J521`). A `Literal` somewhere in an annotation no longer
+  marks a parameter safe, and a method named `eval` no longer hides a real `eval()`. New:
+  `J535` a model's value passed to a program before `"--"`, `J536` a file too deeply nested to
+  parse (it crashed `jongo check`). The Python 3.10 pyproject scan is linear (it was quadratic).
+- **`mcp install`** never writes through a symlinked directory anywhere in the target path (a
+  project's `.vscode` or `.cursor` linked elsewhere, `J474`); printed Goose YAML and Codex TOML
+  escape DEL, C1 controls and U+2028/2029; the JSON merge keeps every number byte-exact (1e999
+  was rewritten as Infinity); the `gemini mcp add` line ends gemini's options with `--` after
+  the server command, so the server's own `-e`/`-t`/`--trust` reach it.
+
+Jongo:
+
+- **The standalone HTTP server can't be exhausted by idle or slow clients.** Thousands of idle,
+  unauthenticated connections each held a thread until the process couldn't start one (and it
+  stayed unresponsive for 10-20 s after they let go). `mcp serve --http` now holds at most 64
+  connections (more are answered `503`, `J457`, at once and without a thread), the request line
+  and headers must arrive within 10 s and the body within 30 s (deadlines, not per-read
+  timeouts, so trickling a byte at a time doesn't extend them). Per server:
+  `app.http_max_connections`, `app.http_header_timeout`, `app.http_body_timeout`.
+- **`mcp serve --scopes` bounds every caller.** It narrowed stdio and `--no-token` callers, but a
+  `--token-env` (or `JONGO_MCP_TOKEN`, `tokens=`, `auth=`) caller kept every scope and could call
+  an admin tool. A token now keeps only the scopes it has among `--scopes`.
+- **`GET /health`** on the standalone server answers `{"ok": true}` (or `503 {"ok": false}` when
+  the app's `healthy()` says so) without a token, and nothing else: no name, version or tools.
+- Checked and kept (regression tests added): every loopback spelling (`127.0.0.1`, `localhost`,
+  `::1`, `[::1]`) starts and keeps the Host check; any other bind needs a token whatever the
+  entry point; `jongo run`/`app.run()` expose a ToolServer's tools on no route, and `app.mcp()`
+  needs a token except under `jongo dev` from this machine.
+- **`--url`** (the agent CLI and `jongo mcp ... --url`) ignores HTTP_PROXY, HTTPS_PROXY and
+  ALL_PROXY, so the bearer token goes only to the URL given; refuses plain http to another
+  machine (`J517`) unless `--insecure-http` is given (which warns) and a URL holding
+  `user:password@`; names only the origin in its errors, never the path or query; and refuses a
+  response over 64 MiB (`J518`).
+- **`--audit-log -` no longer blocks calls when stderr isn't read:** records go through a
+  bounded queue and a writer thread; dropped records are counted, noted on stderr and reported
+  by `doctor`. Use a file path for complete records.
+- **A tool can't forge the agent CLI's stdout envelope** by writing to descriptor 1
+  (`os.write(1, ...)`, a C extension, a child process): descriptor 1 points at stderr while a
+  command runs.
+- **The CLI marks an untrusted tool's errors as well as its results** (`"untrusted": true`,
+  locally and remotely); `--text` prints an `[untrusted: ...]` line and `--raw` writes a notice
+  to stderr.
+- **The tool-server scaffold's publish workflow** builds with a pinned `uv build` in a job of
+  its own; only the publish job, which runs no build tooling, has `id-token: write`.
+- **No tool call runs inline.** When a thread couldn't start (thousands of idle connections), a
+  tool ran on the caller's thread, outside strict mode, its deadline and its slot: an
+  out-of-root write succeeded. It is now refused (`J457`).
+- **Everything a tool hands back runs inside its call.** A generator, `to_dict()` and the
+  conversion to JSON ran after the deadline and outside strict mode (they wrote files; a 1 s
+  timeout answered after 6 s); an async generator's cleanup ran with strict mode off; prompts
+  and resource `list=` functions never went through the limits at all. All of them now run on
+  the call's thread, inside its deadline, slot and strict mode.
+- **Secrets that reached the agent:** `clean()` stopped at depth 200 (a secret at depth 205 went
+  out as written; the walk is now iterative); a resource's or prompt's error was sent as
+  `str(exc)`; `ctx.progress()` messages skipped the redactor. Every JSON-RPC error, progress
+  message and error message is now stripped, redacted and capped (2,000 characters; a tool's
+  60 MB error went out whole).
+- **The output cap measures what is sent:** the text an agent reads is indented JSON, so a deeply
+  nested 1 MB result became a 422 MB stdio line. The result is stripped and redacted, then
+  measured as UTF-8 JSON with the 2-space indent.
+- **An honest timeout:** a destructive call that timed out was reported retryable while it was
+  still running, so a retry did it twice. `J455` now says the call may still be running, is
+  retryable only for read-only or idempotent tools, and carries `still_running`; the audit log
+  records `timeout_still_running`, then `finished_after_timeout` with the real outcome. A tool
+  server whose slots have all been held by timed-out bodies for `stuck_grace` seconds (60) says
+  so on `/health` (503) and exits with status 7, so the harness restarts it.
+- **`list=` output is not in the definitions digest** (a content change tripped
+  `--expect-digest`, `J472`, exit 8), and list entries are stripped and redacted like results.
+- **Untrusted marking** covers error results, and an `"untrusted": true` field sits beside
+  `structuredContent` (which a client may show instead of the marked text).
+- **What tool code writes to stderr is redacted** on a tool server: `sys.stderr` scrubs each
+  line, and every logging record (message, traceback, extra fields) is scrubbed when it is made.
+  A C extension or child process writing to descriptor 2 directly isn't covered.
+
+### Security review, round 2 (shared guard core)
+
+The reviewers re-ran every repro against round 1; these closed what remained (each with a
+regression test that failed before):
+
+- **The tripwire's `ATTACH` check refused a literal file outside the write roots but let
+  `ATTACH '/outside/' || 'app.sqlite3'` through** (sqlite hands the authorizer no filename for an
+  expression). An expression is now refused, for `VACUUM INTO` too, and `_sqlite3.connect` is
+  guarded like `sqlite3.connect`.
+- **Every Unicode default-ignorable character is invisible** (from DerivedCoreProperties.txt:
+  the tag plane up to U+E0FFF, U+180B-180F, U+17B4/17B5, U+FFF0-FFF8 and the rest; 3,743 of them
+  still carried hidden payloads), in the redactor (a secret interleaved with any of them is
+  masked), in results and in the lint. U+2028/2029 and U+2800 stay.
+- **A redirect to another origin keeps only Accept, Accept-Language, Content-Type and
+  User-Agent** of the caller's headers: a runtime token in `X-Session` or an unregistered
+  `X-Api-Key` crossed origins, since a header's name doesn't say what it carries.
+- **Dot segments after trimming:** `.. `, `...`, `..%20`, `..\xad`, `. .` and `%u002e%u002e` are
+  refused (a server that trims trailing dots and spaces reads them as `..`).
+- **Root streams:** `seek()` past `max_bytes` then `write()` (a 10 GB sparse file) and
+  `truncate(100 GB)` are refused, and append mode is measured at the end of the file;
+  `exists()` is False for a FIFO, as the reads refuse it.
+- **Programs:** `argv[0]` is the path the program was found at (the declared basename, and no
+  PATH self-lookup by an interpreter); the process group is killed after a normal exit too, so
+  a background child doesn't outlive the program.
+- **Redaction** also finds a registered secret in line-wrapped base64 (MIME, PEM), in HTML
+  character references (decimal, hex, named) and double percent-encoded.
+- **Lint:** `q % name` into execute, a tool argument passed straight to `.execute()` (except on
+  `sqlite_readonly`), `from subprocess import *`, `functools.partial(..., shell=True)`,
+  `vars(os)[...]`, `os.__dict__[...]`, `operator.methodcaller`, folded `getattr` names,
+  `io.FileIO`, a same-file helper that passes a tool argument to a sink, and `print()` in the
+  same-package modules a tool imports (`J526`).
+- **Tripwire bypasses by developer code:** `posix.open`/`posix.mkfifo` are wrapped like their
+  `os` names; a fresh import of a wrapped module and a raw thread start are refused; a `.pyc`
+  written through `SourceFileLoader.set_data` must hold its source's own bytecode. The rest
+  (functions captured before install, threads started before the call) is listed in the docs.
+
+Jongo:
+
+- **One peer can't hold every connection:** the standalone HTTP server takes at most 8
+  connections per peer address beside its 64 in total; a connection over either cap is answered
+  503 and closed by the accept loop at once, and the pre-authentication header deadline is 5 s.
+  Round 1's total cap let one unauthenticated client hold every slot and starve a token holder.
+  Put a reverse proxy in front of any non-loopback bind.
+- **The agent CLI keeps descriptor 1 on stderr until the process exits**, so an `atexit` handler
+  can no longer print a second, forged envelope after the real one.
+- **A plain `print()` from a tool is redacted on every transport.** Round 1 wrapped stderr, but
+  stdio and the CLI had already pointed `sys.stdout` at the unwrapped stream (and HTTP's stdout
+  was never wrapped), so `print(secret)` went out as written. `sys.stdout`, `sys.stderr`,
+  `sys.__stdout__` and `sys.__stderr__` all scrub from the first tool call.
+- **The output cap measures the bytes each transport sends:** the text as a JSON string plus the
+  structured copy, UTF-8 on stdio, ASCII-escaped over HTTP (a 1 MiB cap let 6 MB of emoji
+  through), the compact envelope in the CLI.
+- **Coded errors:** a prompt's strict-mode refusal reaches the client as `J459` (it was "Server
+  error"), and a JSON-RPC error from an untrusted resource carries `"untrusted": true` in
+  `error.data`.
+
+### Security review, round 3 (shared guard core)
+
+- **The tripwire's `ATTACH` check no longer parses URIs** (it was fooled twice: SQLite ignores
+  what follows `#`, so `file:/outside/app.sqlite3?#&mode=ro` was judged read-only and opened
+  read-write). In a strict call an `ATTACH`, `VACUUM INTO` or `sqlite3.connect` target is
+  allowed only as `""`, `":memory:"` or a plain path (no `#`, `?` or NUL, not `file:` in any case)
+  inside a write root; every URI form is refused. Use `sqlite_readonly` to read elsewhere.
+- **A 307/308 redirect to another origin with a request body is refused** (it re-sent a
+  `client_secret` there); 301/302/303 still drop the body and switch to GET.
+- **The wrapped-base64 redaction pass is linear** (one 1 MB base64 line took 1.7 s; now 0.03 s).
+- **Lint:** model SQL passed by keyword (`db.execute(sql=p)`) and through an alias
+  (`run = db.execute; run(p)`) is `J523`; helpers are followed more than one level deep, lambda
+  helpers too; the report says the lint is a best-effort aid, not a proof.
+
+Jongo:
+
+- **The per-peer connection cap keys IPv6 peers by their /64** (one host holds a whole /64, so
+  per address it got millions of caps); IPv4-mapped addresses count as IPv4.
+- **A secret split by a `flush()` is still masked:** the redacting stdout/stderr hold a partial
+  line until its newline, 8 KiB or exit (an explicit flush doesn't release it), and drain at
+  exit and before the stuck-server exit.
+- **The docs list everything that isn't redacted:** `os.write(1/2, ...)`, `sys.stdout.buffer`
+  and `sys.stderr.buffer`, duplicated descriptors (`os.fdopen`, `os.dup`), C extensions, child
+  processes. `jongo check` carries the lint's "best-effort aid, not a proof" note.
+
+### Security review, round 4 (shared guard core)
+
+- **Masking never breaks JSON escapes:** a registered secret right after an escaped character
+  (`"line\nabcdef..."` with a secret starting `nabcdef`) left `\[secret:...]`, an invalid escape;
+  a mask now takes the escape's backslash (and a whole `\uXXXX`) with it.
+- **HTML numeric references without `;`** (`&#47`, `&#x2f`) are matched.
+- **A secret that holds an invisible character** is registered in its stripped form too (text is
+  stripped before matching, so the original form could never be found).
+- **The mixed-encoding pass runs only when an escape is present** (`%XX`, a JSON escape, an HTML
+  reference), so a stray `%` doesn't slow cleaning.
+
+Jongo:
+
+- **The redacting streams** are installed when a `ToolServer` is created (a module's
+  `ERR = sys.stderr` after that line is covered); logging `extra=` structures are scrubbed; `\r`
+  releases a held line, scrubbed segment by segment, so progress bars update live; at 8 KiB a held
+  line is cut at a blank before the last secret's length; on SIGTERM the held text is written,
+  masked (POSIX, when nothing else handles SIGTERM).
+- **A stuck tool server reports 503 on `/health` for 2 s** before it exits with status 7.
+- **Idle or half-sent connections can't lock out a real client**, even from the same address:
+  when a cap is full, a new connection evicts the oldest connection that hasn't authenticated
+  and hasn't sent its request; authenticated connections are never evicted.
+- **The agent CLI keeps its copy of stdout close-on-exec at fd 1024 or above**, so a tool writing
+  to descriptors 3-255 can't forge an envelope (code that scans every descriptor could still).
+- **A malformed `--url`** (an unclosed or invalid `[IPv6]`, a bad port, a control character such
+  as a tab or a line break anywhere in it) is `J517`, exit 2, not a traceback or `J518`.
+- The guide says what the built-in HTTP server doesn't withstand: a client that waits before
+  sending can still be starved by a flooding peer, 8+ attacker addresses can fill the global cap,
+  and a same-host process can always degrade loopback HTTP. Use stdio locally, a reverse proxy
+  otherwise.
+- Checked and kept as tests: lazy return values (`map`, generator expressions, `filter`, `zip`,
+  custom iterables, dict views) are already evaluated inside the call, and a timed-out call is
+  retryable only for read-only or idempotent tools.
+
+### The Rust accelerator
+
+**An optional Rust accelerator.** `pip install "jongo[fast]"` adds `jongo-speedups`, a compiled
+extension that renders pages to HTML and encodes JSON in Rust. Its output is the Python
+output, byte for byte, with the same errors and the same calls into your code in the same
+order; Jongo checks that at start-up and falls back to Python whenever it can't be sure. Jongo
+itself is unchanged: still pure Python with zero dependencies and two files on PyPI, and
+without the extra nothing differs. Measured with `benchmarks/accel.py` (in-process, Python
+against Rust, interleaved): the 100-row list page 1.31x faster, a 1,400-node page 1.54x, a
+server call returning 100 rows 1.37x; rendering alone 3.5x and 4.4x, and the JSON for 100 rows
+4.0x. Small requests gain about 7%. Two pure-Python fixes found while profiling make every
+install faster too (`benchmarks/accel.py --pure`, 0.7.1 then 0.8.0: `/json` 23.6 → 17.9 µs,
+the 100-row server call 371 → 308 µs).
+
+### Added (Rust accelerator)
+
+- **`jongo-speedups`** (`speedups/`, built with maturin; `jongo[fast]` pins it to Jongo's exact
+  version, CPython only): `render_to_string` and JSON encoding in Rust, for `json_response` (so
+  every server-call result), a page's embedded tree and navigation responses. Abi3 wheels for
+  Linux, macOS and Windows; free-threaded Python runs pure Python. See guide §30.
+- **`jongo._accel`** picks the implementation once, at import: not when `JONGO_PURE=1`, not on
+  a free-threaded interpreter (the extension isn't even loaded), and only when the extension's
+  version and interface number match and its start-up self-test agrees with Python.
+  `jongo._accel.status()` says what it chose and why.
+- **`jongo doctor` reports the accelerator**: active (and with which features), pure Python
+  (and why), or installed but unused, a warning with the new code **`J516`** (version or
+  interface mismatch, import error, failed self-test), also logged once at start-up.
+- `benchmarks/accel.py`: the in-process timings above, for your own hardware.
+
+### Changed (Rust accelerator)
+
+- **A route's handler signature is read once**, on its first request, instead of on every
+  request (`inspect.signature` was 8 µs of a 20 µs `/json`), and its annotations are resolved
+  only when a query parameter needs converting. A failure to resolve them isn't kept, so an
+  annotation naming something defined later still applies once it exists. Replacing
+  `route.handler` reads the new one.
+- **`to_json_data` builds an error's location only when it raises**, so dict keys are no
+  longer `repr()`'d unless an error message names them; results and messages are unchanged.
+- `jongo.__version__` is set before `jongo/__init__.py`'s imports (the accelerator check reads it).
+- CI runs Python 3.10 to 3.14 (3.14t allowed to fail: the suite has never run free-threaded),
+  the whole suite again with the accelerator on Linux, macOS and Windows, and `cargo fmt`,
+  `clippy -D warnings` and the Rust tests. `publish.yml` builds and publishes `jongo-speedups`
+  (sdist, three required wheels, three best-effort ones) before `jongo`, and checks every place
+  that names the version agrees.
+
+### Not in this release (Rust accelerator)
+
+- **A Rust multipart parser** was built and measured, and left out: 10.7x on 900 fields, but
+  only 2.8x on a 4 MB upload against a 4x target, because the part-count check that runs first
+  in Python is a third of the time there. Form parsing stays Python, as in 0.7.1.
+- Free-threaded wheels: none until the differential tests run on a free-threaded build.
+
+### Tests (Rust accelerator, as built)
+
+1,074 → 1,358 with the accelerator (1,344 passed; 14 skipped: the 13 PostgreSQL tests and one
+3.14-only check), forwards and in reversed file order; with `JONGO_PURE=1` the differential
+tests skip (1,149 passed, 209 skipped). New:
+`tests/test_fixes_080.py`, `test_accel_select.py` (every selection reason, with stub modules),
+`test_accel_render.py` and `test_accel_json.py` (seeded differential tests of every accelerated
+function against its Python twin, 2,000 cases x 5 seeds each, plus every trap named in the plan:
+trailing newlines that the name regexes accept, option/select, raw text, dangerous URLs, lone
+surrogates, float repr ties, colliding keys, dicts changed mid-walk) and
+`test_accel_security.py` (XSS, J111/J112 and the multipart caps and linear cost, under both
+implementations). Before release each differential function ran 1,000,000 cases without a
+difference. The Rust core has unit tests and proptest fuzzing (no panic on arbitrary bytes).
+
+### Known limits
+
+- Agents: a budget is checked with the next call's input estimated at four characters a
+  token, so it can be passed by the difference between that estimate and the provider's
+  count; Jongo ships no prices; `approve=` must answer on the run's thread (there is no
+  approval queue); `max_steps` of a handoff target isn't applied.
+- Strict mode is a tripwire, not a sandbox: it doesn't limit reads, and ctypes, C extensions,
+  functions captured before it was installed and permitted child processes can step around it. File roots on Windows are
+  checked lexically and by real path, best effort. A marker on untrusted text is advice to the
+  model. Run untrusted servers under a container or OS sandbox.
+- On Python 3.10 (no `tomllib`) `mcp install --client codex` prints the TOML table instead of
+  merging `~/.codex/config.toml`.
+- No OAuth: the endpoint is not an OAuth resource server. Static bearer tokens with scopes, or
+  `auth=` (which receives the raw token for your own check, e.g. RFC 7662 introspection).
+- No `subscriptions/listen` or `listChanged`, elicitation, sampling, roots, tasks or
+  `completion/complete`; tool results are text and structured content only.
+- Cancellation is cooperative: a tool stops where it checks `ctx.cancelled`. A legacy client's
+  separate `notifications/cancelled` request is matched per process, so behind several server
+  processes only closing the stream cancels.
+- The local CLI is one process per command, so a tool's rate limit doesn't count across runs
+  (`--url` mode is limited by the server). The CLI doesn't migrate the database.
+- A tool argument named like one of the CLI's own flags (`url`, `user`, `input`, `json`, `text`,
+  `output`, ...) gets the flag `--arg-NAME`; `jongo check` says so.
+- `jongo mcp config` prints Cursor's `${env:VAR}` header form and Codex's `[mcp_servers.NAME]`
+  table (`bearer_token_env_var` over HTTP) from their documentation; neither client was run
+  against it here, and `install` doesn't write Codex's files. The one-line `claude mcp add` and
+  `codex mcp add` commands it prints are quoted for a POSIX shell (the JSON and TOML it prints
+  are the same everywhere). The MCP Inspector wasn't run.
+- Verified on macOS only, against the official `mcp` SDK 2.3.0 client; Linux and Windows are
+  covered by CI.
+
+### Tests
+
+0.8.0's 1,180 → 2,937 collected. With the accelerator: 2,921 passed and 16 skipped (13
+PostgreSQL), forwards and in reversed file order; with `JONGO_PURE=1`: 2,726 passed and 211
+skipped (the differential tests need the extension), both orders; on Python 3.10, pure: 2,718
+passed and 218 skipped. New for the agents work: `tests/test_agents_090.py` (47 tests,
+one per security fix and per new parameter) and the §29 guide examples, executed.
+
 ## 0.8.0 (2026-12-16)
 
 **Agents and swarms inside the app.** Until now Jongo spoke to models from the outside: `jongo

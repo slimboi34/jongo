@@ -66,7 +66,8 @@ def test_cli_commands_exist():
     from jongo import cli
 
     source = Path(cli.__file__).read_text()
-    for command in ("new", "dev", "run", "migrate", "createadmin", "routes", "shell", "build"):
+    for command in ("new", "dev", "run", "migrate", "createadmin", "routes", "shell", "build", "cli", "serve",
+                    "call", "read", "prompt", "config", "install", "--template", "--update"):
         assert f'"{command}"' in source, f"jongo {command} is documented but not in the CLI"
 
 
@@ -343,23 +344,22 @@ def test_the_readme_and_guide_agree_on_the_css_api():
         assert not re.search(r"(?<!global_)css\(\s*\"\"\"", text), f"{path.name} shows css() taking a string"
 
 
-# -- §27: every example in the agents section runs, offline, and shows what it says ---------
+# -- §28: every example in the agents section runs, offline, and shows what it says ---------
 
 
 def _agents_section() -> str:
     text = GUIDE.read_text()
-    return text[text.index("## 27. Agents and swarms inside the app"):]
+    start = text.index("## 28. Agents and swarms inside the app")
+    return text[start:text.index("\n## ", start + 1)]
 
 
 def test_the_agents_section_examples_run_and_print_what_the_guide_says(monkeypatch):
-    """Each ```python block of §27 is executed in order, in one namespace.
+    """Each ```python block of §28 is executed in order, in one namespace.
 
     A top-level expression followed by ``# value`` is evaluated and compared with the
     value in the comment, so the outputs the guide shows are the outputs the code gives.
     """
-    import ast
-
-    from jongo import agents, rpc
+    from jongo import agents
 
     for name in ("JONGO_AGENT_MODEL", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "JONGO_ENV"):
         monkeypatch.delenv(name, raising=False)
@@ -368,10 +368,20 @@ def test_the_agents_section_examples_run_and_print_what_the_guide_says(monkeypat
         raise AssertionError(f"a guide example tried to reach {url}")
 
     monkeypatch.setattr(agents, "_http_post", refuse)
-    saved_functions = dict(rpc.SERVER_FUNCTIONS)
     blocks = re.findall(r"```python\n(.*?)```", _agents_section(), re.S)
     assert len(blocks) >= 20
-    namespace: dict = {"__name__": "guide_agents_section"}
+    checked = _run_blocks(blocks, "guide_agents_section")
+    assert checked >= 45, f"only {checked} shown values were checked"
+
+
+def _run_blocks(blocks: list, module: str) -> int:
+    """Run guide code blocks in order in one namespace; check every ``expr  # value``. Returns the count."""
+    import ast
+
+    from jongo import rpc
+
+    saved_functions = dict(rpc.SERVER_FUNCTIONS)
+    namespace: dict = {"__name__": module}
     checked = 0
     try:
         for block in blocks:
@@ -397,10 +407,34 @@ def test_the_agents_section_examples_run_and_print_what_the_guide_says(monkeypat
                 db.migrate()
                 if not namespace["Order"].all().exists():
                     namespace["Order"].create(item="lamp")  # "(Order 1 is a lamp.)"
+            elif "Note" in namespace:
+                db.migrate()
     finally:
         rpc.SERVER_FUNCTIONS.clear()
         rpc.SERVER_FUNCTIONS.update(saved_functions)
-    assert checked >= 45, f"only {checked} shown values were checked"
+    return checked
+
+
+def test_the_secure_agents_section_examples_run_and_print_what_the_guide_says(monkeypatch):
+    """§29 too: every ```python block runs offline and shows what it says (```py blocks need a real SDK)."""
+    from jongo import agents
+
+    for name in ("JONGO_AGENT_MODEL", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "JONGO_ENV", "JONGO_AUDIT_LOG"):
+        monkeypatch.delenv(name, raising=False)
+
+    def refuse(url, headers, body, timeout):
+        raise AssertionError(f"a guide example tried to reach {url}")
+
+    monkeypatch.setattr(agents, "_http_post", refuse)
+    text = GUIDE.read_text()
+    start = text.index("## 29. Secure agents with your own AI API")
+    section = text[start:text.index("\n## ", start + 1)]
+    blocks = re.findall(r"```python\n(.*?)```", section, re.S)
+    assert len(blocks) >= 6
+    assert _run_blocks(blocks, "guide_secure_agents") >= 13
+    for name in ("tool_schemas", "execute_tool_call", "approve", "needs_approval", "cost_budget", "time_budget",
+                 "max_tool_calls", "rate_limit", "agent_prices", "read_only", "scopes", "JONGO_AUDIT_LOG"):
+        assert name in section, name
 
 
 def test_the_agents_section_documents_every_parameter_and_limit():
@@ -412,11 +446,11 @@ def test_the_agents_section_documents_every_parameter_and_limit():
 
     section = _agents_section()
     for function in (Jongo.agent, Jongo.swarm, Agent.run, Swarm.map, Swarm.parallel, Swarm.vote, Swarm.refine,
-                     Swarm.orchestrate, FakeModel.__init__):
+                     Swarm.orchestrate, Swarm.route, FakeModel.__init__):
         for name in inspect.signature(function).parameters:
             if name in ("self", "options") or name.startswith("_"):
                 continue
-            assert re.search(rf"\b{name}\b", section), f"§27 never mentions {function.__qualname__}({name}=)"
+            assert re.search(rf"\b{name}\b", section), f"§28 never mentions {function.__qualname__}({name}=)"
     for constant in ("MAX_DEPTH", "MAX_CONCURRENCY", "MAX_ITEMS", "MAX_TOOL_RESULT", "MAX_RESPONSE"):
         value = getattr(agents, constant)
         shown = f"{value:,}" if constant == "MAX_TOOL_RESULT" else "4 MiB" if constant == "MAX_RESPONSE" else str(value)
@@ -425,7 +459,7 @@ def test_the_agents_section_documents_every_parameter_and_limit():
     for variable in ("JONGO_AGENT_MODEL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
                      "OPENAI_API_KEY", "OPENAI_BASE_URL", "OLLAMA_HOST"):
         assert variable in section and variable in Path(agents.__file__).read_text()
-    for code in ("J430", "J431", "J432", "J433", "J434", "J435", "J436"):
+    for code in ("J430", "J431", "J432", "J433", "J434", "J435", "J436", "J476"):
         assert code in section
 
 
@@ -459,5 +493,107 @@ def test_the_agents_section_signatures_match_the_code():
     assert shown("app.agent(") == f"app.agent({real(Jongo.agent)})"
     assert shown("app.swarm(") == f"app.swarm({real(Jongo.swarm)})"
     assert shown("agent.run(") == f"agent.run({real(Agent.run)})"
-    for shape in ("map", "parallel", "vote", "refine", "orchestrate"):
+    for shape in ("map", "parallel", "vote", "refine", "orchestrate", "route"):
         assert shown(f"swarm.{shape}(") == f"swarm.{shape}({real(getattr(Swarm, shape), everywhere)})"
+    text = GUIDE.read_text()
+    assert f"app.tool_schemas({real(Jongo.tool_schemas)})" in " ".join(text.split())
+    assert f"app.execute_tool_call({real(Jongo.execute_tool_call)})" in " ".join(text.split())
+# -- agent surfaces (§27) -------------------------------------------------------------------
+
+
+def _section(title: str) -> str:
+    text = GUIDE.read_text()
+    start = text.index(title)
+    return text[start:text.index("\n## ", start + 1)]
+
+
+def test_the_agent_surface_names_the_guide_uses_exist():
+    from jongo import mcp_client, testing, tools
+
+    for name in ("Tool", "Resource", "Prompt", "ToolContext", "Principal", "Outcome", "Cancelled", "run_tool"):
+        assert hasattr(tools, name), f"jongo.tools.{name} is documented but missing"
+    for name in ("McpClient", "run_cli", "CliResult"):
+        assert hasattr(testing, name), f"jongo.testing.{name} is documented but missing"
+    for name in ("McpClient", "McpError", "ToolError", "Unreachable"):
+        assert hasattr(mcp_client, name), f"jongo.mcp_client.{name} is documented but missing"
+    for method in ("tool", "resource", "prompt", "cli", "mcp"):
+        assert callable(getattr(Jongo, method)), f"app.{method}() is documented but missing"
+    for method in ("call", "list_tools", "tool_names", "list_resources", "list_templates", "list_prompts", "read",
+                   "get_prompt", "http", "stdio"):
+        assert hasattr(mcp_client.McpClient, method), f"McpClient.{method} is documented but missing"
+
+
+def test_the_guide_exit_status_table_is_the_cli_s():
+    from jongo.agentcli import EXIT_CODES
+
+    rows = dict(re.findall(r"^\| (\d+) \| (.+?) \|$", _section("## 27. Tools inside a web app"), re.M))
+    assert {int(k): v for k, v in rows.items()} == EXIT_CODES
+
+
+def test_the_guide_notes_app_runs_as_written():
+    """The first code block of §27, executed as a module: four tools, the CLI refuses an unconfirmed delete."""
+    import sys
+    import types
+
+    from jongo import auth, rpc
+    from jongo.testing import McpClient, run_cli
+
+    section = _section("## 27. Tools inside a web app")
+    source = re.search(r"```python\n(.*?)```", section, re.S).group(1)
+    module = types.ModuleType("guide_notes_app")
+    module.__file__ = str(GUIDE)
+    saved = dict(rpc.SERVER_FUNCTIONS)
+    sys.modules[module.__name__] = module
+    try:
+        exec(compile(source, "guide_notes_app", "exec"), module.__dict__)
+        app = module.app
+        db.migrate()
+        db.migrate([auth.User, auth.LoginSession])
+        assert sorted(app.tools) == ["add_note", "delete_note", "export_notes", "list_notes"]
+        assert sorted(app.resources) == ["notes://note/{note_id}", "notes://recent"] and list(app.prompts) == [
+            "summarise_notes"]
+        ann = auth.User.create_user("ann", "ann-password-1")
+        mcp = McpClient(app, user=ann, scopes=["notes:read", "notes:write"])
+        note = mcp.call("add_note", data={"title": "Pick up the parcel"})
+        assert mcp.read(f"notes://note/{note['id']}")["title"] == "Pick up the parcel"
+        result = run_cli(app, ["delete-note", "--note", str(note["id"])])
+        assert result.exit_code == 4 and result.json["error"]["code"] == "J208", "anonymous: signed-in admins only"
+        auth.User.create_user("root", "root-password-1", is_admin=True)
+        result = run_cli(app, ["delete-note", "--note", str(note["id"]), "--user", "root"])
+        assert result.exit_code == 5 and result.json["error"]["code"] == "J429"
+    finally:
+        sys.modules.pop(module.__name__, None)
+        rpc.SERVER_FUNCTIONS.clear()
+        rpc.SERVER_FUNCTIONS.update(saved)
+
+
+
+def test_the_guide_tool_server_runs_as_written(monkeypatch, tmp_path):
+    """The first code block of §26, as a module: a ToolServer whose tools reach only what it declares."""
+    import sys
+    import types
+
+    from jongo.testing import FakeUpstream, run_cli
+
+    monkeypatch.setenv("ACME_API_TOKEN", "sk-guide-0123456789abcdef")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / "acme-data").mkdir()
+    (tmp_path / "acme-data" / "n.md").write_text("note", encoding="utf-8")
+    section = _section("## 26. Tool servers: MCP servers and CLIs for other systems")
+    source = re.search(r"```python\n(.*?)```", section, re.S).group(1)
+    module = types.ModuleType("guide_tool_server")
+    module.__file__ = str(GUIDE)
+    sys.modules[module.__name__] = module
+    try:
+        exec(compile(source, "guide_tool_server", "exec"), module.__dict__)
+        app = module.app
+        assert app.tool_server and sorted(app.tools) == ["get_issue", "read_note"] and callable(module.main)
+        with FakeUpstream({"GET /issues/7": {"id": 7, "title": "x", "state": "open"}}) as fake:
+            fake.attach(module.acme)
+            assert run_cli(app, ["get-issue", "--issue-id", "7"]).json["result"]["id"] == 7
+        assert run_cli(app, ["read-note", "--name", "n.md"]).json["result"] == "note"
+        assert run_cli(app, ["read-note", "--name", "../x"]).exit_code == 4
+        capabilities = run_cli(app, ["manifest"]).json["result"]["capabilities"]
+        assert capabilities["net"] == [{"origin": "https://api.acme.com", "allow_private": False}]
+    finally:
+        sys.modules.pop(module.__name__, None)

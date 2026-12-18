@@ -42,3 +42,38 @@ def drop_all_tables() -> None:
 
 #: Tests that poke SQLite internals (PRAGMAs, sqlite3 types, trace callbacks).
 sqlite_only = pytest.mark.skipif(on_postgres(), reason="exercises SQLite-specific internals")
+
+
+@pytest.fixture(autouse=True)
+def _no_traceback_in_any_envelope(monkeypatch):
+    """Every failure envelope any test makes the agent CLI print is checked: stdout is the agent's
+    context, so it never carries a traceback (0.9.0, Tier 0)."""
+    from jongo import agentcli
+
+    original = agentcli._Io.out
+
+    def out(self, text):
+        if '"ok":false' in text.replace(" ", "")[:20]:
+            import json as _json
+
+            try:
+                envelope = _json.loads(text)
+            except ValueError:
+                envelope = None
+            if isinstance(envelope, dict) and isinstance(envelope.get("error"), dict):
+                assert "traceback" not in envelope["error"], f"a failure envelope carried a traceback: {text[:300]}"
+        return original(self, text)
+
+    monkeypatch.setattr(agentcli._Io, "out", out)
+
+
+@pytest.fixture(autouse=True)
+def _restore_redactor():
+    """The guard's redactor is process-wide: a secret a test registers is forgotten after it."""
+    from jongo.guard import REDACTOR
+
+    with REDACTOR._lock:
+        entries, names = list(REDACTOR._entries), {k: set(v) for k, v in REDACTOR._names.items()}
+    yield
+    with REDACTOR._lock:
+        REDACTOR._entries, REDACTOR._names = entries, names

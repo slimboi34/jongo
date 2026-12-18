@@ -285,6 +285,22 @@ def _safe_close(conn) -> None:
         pass
 
 
+def close_thread_connection() -> None:
+    """Close this thread's connection, if it has one (a worker thread calls it when its job ends).
+
+    Connections are kept per thread, so a thread that stops using the database must close its
+    own, or it stays open until :func:`close_connections`. The shared in-memory connection is
+    left alone.
+    """
+    conn = getattr(_local, "conn", None)
+    if conn is None:
+        return
+    with _config_lock:
+        _open_connections.discard(conn)
+        _local.conn = None
+    _safe_close(conn)
+
+
 def close_connections() -> None:
     """Close every connection Jongo has opened, in all threads."""
     global _memory_connection, _generation
