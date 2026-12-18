@@ -422,7 +422,7 @@ class AnthropicProvider(_HttpProvider):
     """The Anthropic Messages API, over ``urllib``.
 
     Reads ``ANTHROPIC_API_KEY`` (or ``ANTHROPIC_AUTH_TOKEN``, sent as a bearer token) and
-    ``ANTHROPIC_BASE_URL``. Sends ``anthropic-version: 2026-10-21``; it sets no sampling
+    ``ANTHROPIC_BASE_URL``. Sends ``anthropic-version`` as ``ANTHROPIC_VERSION`` (2023-06-01); it sets no sampling
     parameters and no ``thinking`` field, so each model runs with its own defaults. A reply
     is replayed to the same model exactly as it arrived (thinking blocks included).
 
