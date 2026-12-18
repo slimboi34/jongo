@@ -582,6 +582,32 @@ def test_keys_in_extra_headers_are_scrubbed_from_provider_errors(monkeypatch):
     assert secret not in str(caught.value) and secret not in redact(f"later: {secret}")
 
 
+def test_every_credential_shaped_header_value_is_scrubbed(monkeypatch):
+    echoes = {}
+    monkeypatch.setattr(agents, "_http_post", lambda url, headers, body, timeout:
+                        (401, {}, json.dumps({"error": {"message": echoes["text"]}}).encode()))
+    monkeypatch.setenv("GW_KEY", "sk-gw-0123456789")
+    for headers, secret in (({"Authorization": "Bearer gwtok-SECRET-123456"}, "gwtok-SECRET-123456"),
+                            ({"X-Gateway-Pass": "hunter2hunter2"}, "hunter2hunter2"),
+                            ({"X-Api-Key": b"bytes-secret-0123456"}, "bytes-secret-0123456"),
+                            ({"X-Opaque": "0123456789abcdefXYZ"}, "0123456789abcdefXYZ")):
+        echoes["text"] = f"rejected {secret}"
+        provider = OpenAIProvider(base_url="https://gw.example/v1", key_env="GW_KEY", extra_headers=headers)
+        with pytest.raises(JongoError) as caught:
+            provider.complete({"model": "m", "max_tokens": 5, "messages": []})
+        assert secret not in str(caught.value), headers
+
+
+def test_approval_follows_a_handoff(app):
+    target = app.agent("target2", instructions="x", tools=[app.t.delete_notes],
+                       model=FakeModel([FakeModel.tool("delete_notes"), "gone"]))
+    entry = app.agent("entry2", instructions="x", tools=[app.t.delete_notes], handoffs=[target],
+                      approve=lambda call: call["tool"] != "delete_notes",
+                      model=FakeModel([FakeModel.handoff("target2")]))
+    result = entry.run("go")
+    assert result.path == ["entry2", "target2"] and "delete_notes" not in app.t.ran
+
+
 def test_a_loopback_server_doesnt_get_openais_key_unless_asked(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-real-openai-0123456789")
     sent = {}

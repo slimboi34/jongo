@@ -359,9 +359,7 @@ def test_the_agents_section_examples_run_and_print_what_the_guide_says(monkeypat
     A top-level expression followed by ``# value`` is evaluated and compared with the
     value in the comment, so the outputs the guide shows are the outputs the code gives.
     """
-    import ast
-
-    from jongo import agents, rpc
+    from jongo import agents
 
     for name in ("JONGO_AGENT_MODEL", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "JONGO_ENV"):
         monkeypatch.delenv(name, raising=False)
@@ -370,10 +368,20 @@ def test_the_agents_section_examples_run_and_print_what_the_guide_says(monkeypat
         raise AssertionError(f"a guide example tried to reach {url}")
 
     monkeypatch.setattr(agents, "_http_post", refuse)
-    saved_functions = dict(rpc.SERVER_FUNCTIONS)
     blocks = re.findall(r"```python\n(.*?)```", _agents_section(), re.S)
     assert len(blocks) >= 20
-    namespace: dict = {"__name__": "guide_agents_section"}
+    checked = _run_blocks(blocks, "guide_agents_section")
+    assert checked >= 45, f"only {checked} shown values were checked"
+
+
+def _run_blocks(blocks: list, module: str) -> int:
+    """Run guide code blocks in order in one namespace; check every ``expr  # value``. Returns the count."""
+    import ast
+
+    from jongo import rpc
+
+    saved_functions = dict(rpc.SERVER_FUNCTIONS)
+    namespace: dict = {"__name__": module}
     checked = 0
     try:
         for block in blocks:
@@ -399,10 +407,34 @@ def test_the_agents_section_examples_run_and_print_what_the_guide_says(monkeypat
                 db.migrate()
                 if not namespace["Order"].all().exists():
                     namespace["Order"].create(item="lamp")  # "(Order 1 is a lamp.)"
+            elif "Note" in namespace:
+                db.migrate()
     finally:
         rpc.SERVER_FUNCTIONS.clear()
         rpc.SERVER_FUNCTIONS.update(saved_functions)
-    assert checked >= 45, f"only {checked} shown values were checked"
+    return checked
+
+
+def test_the_secure_agents_section_examples_run_and_print_what_the_guide_says(monkeypatch):
+    """§29 too: every ```python block runs offline and shows what it says (```py blocks need a real SDK)."""
+    from jongo import agents
+
+    for name in ("JONGO_AGENT_MODEL", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "JONGO_ENV", "JONGO_AUDIT_LOG"):
+        monkeypatch.delenv(name, raising=False)
+
+    def refuse(url, headers, body, timeout):
+        raise AssertionError(f"a guide example tried to reach {url}")
+
+    monkeypatch.setattr(agents, "_http_post", refuse)
+    text = GUIDE.read_text()
+    start = text.index("## 29. Secure agents with your own AI API")
+    section = text[start:text.index("\n## ", start + 1)]
+    blocks = re.findall(r"```python\n(.*?)```", section, re.S)
+    assert len(blocks) >= 6
+    assert _run_blocks(blocks, "guide_secure_agents") >= 13
+    for name in ("tool_schemas", "execute_tool_call", "approve", "needs_approval", "cost_budget", "time_budget",
+                 "max_tool_calls", "rate_limit", "agent_prices", "read_only", "scopes", "JONGO_AUDIT_LOG"):
+        assert name in section, name
 
 
 def test_the_agents_section_documents_every_parameter_and_limit():
@@ -414,7 +446,7 @@ def test_the_agents_section_documents_every_parameter_and_limit():
 
     section = _agents_section()
     for function in (Jongo.agent, Jongo.swarm, Agent.run, Swarm.map, Swarm.parallel, Swarm.vote, Swarm.refine,
-                     Swarm.orchestrate, FakeModel.__init__):
+                     Swarm.orchestrate, Swarm.route, FakeModel.__init__):
         for name in inspect.signature(function).parameters:
             if name in ("self", "options") or name.startswith("_"):
                 continue
@@ -427,7 +459,7 @@ def test_the_agents_section_documents_every_parameter_and_limit():
     for variable in ("JONGO_AGENT_MODEL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
                      "OPENAI_API_KEY", "OPENAI_BASE_URL", "OLLAMA_HOST"):
         assert variable in section and variable in Path(agents.__file__).read_text()
-    for code in ("J430", "J431", "J432", "J433", "J434", "J435", "J436"):
+    for code in ("J430", "J431", "J432", "J433", "J434", "J435", "J436", "J476"):
         assert code in section
 
 
@@ -461,8 +493,11 @@ def test_the_agents_section_signatures_match_the_code():
     assert shown("app.agent(") == f"app.agent({real(Jongo.agent)})"
     assert shown("app.swarm(") == f"app.swarm({real(Jongo.swarm)})"
     assert shown("agent.run(") == f"agent.run({real(Agent.run)})"
-    for shape in ("map", "parallel", "vote", "refine", "orchestrate"):
+    for shape in ("map", "parallel", "vote", "refine", "orchestrate", "route"):
         assert shown(f"swarm.{shape}(") == f"swarm.{shape}({real(getattr(Swarm, shape), everywhere)})"
+    text = GUIDE.read_text()
+    assert f"app.tool_schemas({real(Jongo.tool_schemas)})" in " ".join(text.split())
+    assert f"app.execute_tool_call({real(Jongo.execute_tool_call)})" in " ".join(text.split())
 # -- agent surfaces (§27) -------------------------------------------------------------------
 
 

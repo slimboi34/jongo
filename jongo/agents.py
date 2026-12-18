@@ -76,7 +76,7 @@ ANTHROPIC_VERSION = "2023-06-01"
 
 _NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,39}\Z")
 _STATUSES = ("completed", "step_limit", "budget_exhausted", "failed")
-_SECRET_HEADER = re.compile(r"auth|key|token|secret|password|cookie|signature|credential", re.I)
+_SECRET_HEADER = re.compile(r"auth|key|token|secret|pass|cookie|signature|credential|session", re.I)
 
 
 def _log():
@@ -243,12 +243,18 @@ class _HttpProvider:
         self.retries = max(0, min(int(retries), 5))
         self.extra_body = dict(extra_body or {})
         self.extra_headers = dict(extra_headers or {})
-        #: header values that carry a credential (by the header's name): scrubbed like the key
-        self._header_secrets = [str(v) for k, v in self.extra_headers.items()
-                                if _SECRET_HEADER.search(str(k)) and isinstance(v, str) and len(v) >= 8]
+        #: header values that may carry a credential (by name, or by length): scrubbed like the key,
+        #: and so is the token after a scheme ("Bearer abc" also masks "abc")
+        self._header_secrets: list[str] = []
         for k, v in self.extra_headers.items():
-            if str(v) in self._header_secrets:
-                _register_secret(str(k).upper().replace("-", "_"), str(v))
+            value = v.decode("latin-1") if isinstance(v, (bytes, bytearray)) else str(v)
+            if not (_SECRET_HEADER.search(str(k)) and len(value) >= 8) and len(value) < 16:
+                continue
+            for part in {value.strip(), value.strip().split()[-1] if value.strip() else ""}:
+                if len(part) >= 8:
+                    self._header_secrets.append(part)
+                    _register_secret(str(k).upper().replace("-", "_"), part)
+        self._header_secrets.sort(key=len, reverse=True)
 
     def _scrub(self, text: str, key: str | None) -> str:
         for value in self._header_secrets:
@@ -1490,6 +1496,7 @@ class Agent(_ToolCaller):
             if handoff is not None:
                 record({"type": "handoff", "agent": active.name, "to": handoff.name, "ms": 0.0})
                 _carry_over(messages, active.name, handoff.name)
+                context = context.under(active)  # the approval rule of whoever handed off keeps applying
                 active = handoff
                 path.append(handoff.name)
                 visited.append(handoff)
@@ -1708,6 +1715,8 @@ class AgentTool:
         self.description = spec["description"]
         self._schema = spec["input_schema"]
         self.read_only = bool(getattr(target, "read_only", False))
+        if self.read_only and isinstance(target, Agent):  # every agent a handoff can reach must be read-only too
+            self.read_only = all(agent.read_only for agent in target._reachable())
         self.scopes = tuple(getattr(target, "caller_scopes", ()) or ())
         self.examples: list = []
 
