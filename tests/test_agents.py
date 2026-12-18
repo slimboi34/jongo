@@ -678,7 +678,7 @@ def test_the_anthropic_provider_speaks_the_messages_api(app, monkeypatch):
     first, second = wire.requests
     assert first["url"] == "https://api.anthropic.com/v1/messages" and first["timeout"] == 120.0
     assert first["headers"]["x-api-key"] == "sk-ant-test-0123456789"
-    assert first["headers"]["anthropic-version"] == "2026-10-21"
+    assert first["headers"]["anthropic-version"] == "2023-06-01"
     assert first["headers"]["Content-Type"] == "application/json" and "Authorization" not in first["headers"]
     assert set(first["body"]) == {"model", "max_tokens", "messages", "system", "tools"}, \
         "no sampling parameters and no thinking field: each model keeps its defaults"
@@ -907,12 +907,15 @@ def test_describe_context_and_check_list_agents(app):
                      "tools": [{"name": "find_order", "kind": "function"}, {"name": "billing", "kind": "agent"},
                                {"name": "transfer_to_billing", "kind": "handoff"}],
                      "handoffs": ["billing"], "undeclared_handoffs": [], "max_steps": 4, "token_budget": 5000,
-                     "max_output_tokens": 16000, "structured_output": True}
+                     "max_output_tokens": 16000, "structured_output": True, "scopes": [], "read_only": False,
+                     "max_tool_calls": 32, "cost_budget": None, "time_budget": None, "rate_limit": None,
+                     "needs_approval": None}
     assert described["swarms"] == [
         {"name": "panel", "description": None, "shape": "vote", "agents": {"agents": ["billing", "front"],
                                                                             "judge": "billing"},
-         "token_budget": 9000, "concurrency": 2},
-        {"name": "loose", "description": None, "shape": None, "agents": {}, "token_budget": None, "concurrency": 4}]
+         "token_budget": 9000, "concurrency": 2, "cost_budget": None, "time_budget": None, "max_tool_calls": None},
+        {"name": "loose", "description": None, "shape": None, "agents": {}, "token_budget": None, "concurrency": 4,
+         "cost_budget": None, "time_budget": None, "max_tool_calls": None}]
     json.dumps(described)
     text = context(app)
     assert "## Agents (2) and swarms (2)" in text

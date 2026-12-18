@@ -1,0 +1,28 @@
+"""What an agent sees of {{name}} and what it can do, through the real MCP server."""
+import pytest
+
+import app
+from jongo.testing import McpClient, run_cli
+
+
+def test_an_agent_saves_and_reads_a_bookmark():
+    mcp = McpClient(app.app, scopes=["bookmarks:read", "bookmarks:write"])
+    assert mcp.tool_names() == ["add_bookmark", "list_bookmarks"]
+    saved = mcp.call("add_bookmark", link="https://example.com", title="Example", tag="reading")
+    assert mcp.read(f"bookmarks://bookmark/{saved['id']}")["title"] == "Example"
+    assert mcp.call("list_bookmarks", tag="reading")[0]["id"] == saved["id"]
+
+
+def test_bad_input_comes_back_as_a_coded_tool_error():
+    mcp = McpClient(app.app, scopes=["bookmarks:write"])
+    with pytest.raises(McpClient.ToolError) as failed:
+        mcp.call("add_bookmark", link="not a url", title="x")
+    assert failed.value.code == "J304" and "link" in failed.value.errors
+
+
+def test_deleting_needs_its_scope_and_yes_on_the_command_line():
+    assert "delete_bookmark" not in McpClient(app.app, scopes=["bookmarks:read"]).tool_names()
+    saved = McpClient(app.app).call("add_bookmark", link="https://example.com", title="Example")
+    refused = run_cli(app.app, ["delete-bookmark", "--bookmark", str(saved["id"])])
+    assert refused.exit_code == 5 and refused.json["error"]["code"] == "J429"
+    assert run_cli(app.app, ["delete-bookmark", "--bookmark", str(saved["id"]), "--yes"]).exit_code == 0

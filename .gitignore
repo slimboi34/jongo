@@ -12,3 +12,6 @@ build/
 # benchmark artefacts
 benchmarks/*.sqlite3
 examples/patterns/uploaded/
+
+# Rust build output (jongo-speedups)
+target/

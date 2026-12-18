@@ -42,7 +42,8 @@ SERVER_FUNCTIONS: dict[str, "ServerFunction"] = {}
 
 
 class ServerFunction:
-    def __init__(self, fn, *, login_required=False, admin_required=False, refresh=False, rate_limit=None):
+    def __init__(self, fn, *, login_required=False, admin_required=False, refresh=False, rate_limit=None,
+                 register=True):
         from .ratelimit import parse as _parse_rate
 
         functools.update_wrapper(self, fn)
@@ -53,21 +54,31 @@ class ServerFunction:
         self.login_required = login_required or admin_required
         self.admin_required = admin_required
         self.refresh = refresh
+        #: False for a function that is only an agent tool (``@app.tool`` without ``@server``):
+        #: it is validated the same way but has no ``/_jongo/rpc/`` route and no browser stub.
+        self.registered = bool(register)
+        #: The :class:`jongo.tools.Tool` once ``@app.tool`` marks this function, else None.
+        self.tool = None
         self.signature = inspect.signature(fn)
         params = list(self.signature.parameters.values())
         self.wants_request = bool(params) and params[0].name == "request"
+        #: The parameter that receives a :class:`jongo.tools.ToolContext`, or None. A parameter
+        #: annotated ``ToolContext`` always is one; one named ``ctx`` is one only on a function
+        #: passed through ``@app.tool`` (so an existing ``@server`` with a ``ctx`` is unaffected).
+        self.ctx_param = next((p.name for p in params if _is_context_annotation(p.annotation)), None)
         self._hints = None
         existing = SERVER_FUNCTIONS.get(self.id)
         # Factory/closure-built server functions share {module}.{qualname}; without this the
         # registry would silently keep only the last, so calling endpoint A would run B.
-        if existing is not None and existing.fn is not fn and "<locals>" in fn.__qualname__:
+        if register and existing is not None and existing.fn is not fn and "<locals>" in fn.__qualname__:
             raise JongoError(
                 f"two @server functions resolve to the same id {self.id!r}. They're built inside "
                 f"another function, so they collide — move them to module level or give them distinct names.",
                 code="J406", file=fn.__code__.co_filename, line=fn.__code__.co_firstlineno,
             )
         self._check_hints_now()
-        SERVER_FUNCTIONS[self.id] = self
+        if register:
+            SERVER_FUNCTIONS[self.id] = self
 
     def __call__(self, *args, **kwargs):
         return self.fn(*args, **kwargs)
@@ -100,7 +111,7 @@ class ServerFunction:
 
     def _require_checkable(self, hints: dict, *, deferred_ok: bool) -> None:
         for name in self.signature.parameters:
-            if name not in hints or (self.wants_request and name == "request"):
+            if name not in hints or (self.wants_request and name == "request") or name == self.ctx_param:
                 continue
             problem = _uncheckable(hints[name], deferred_ok=deferred_ok)
             if problem is None:
@@ -170,9 +181,7 @@ class ServerFunction:
     def _public_signature(self) -> str:
         """``(title: str, done: bool = False)`` — what the browser may send, for error hints."""
         parts = []
-        for name, p in self.signature.parameters.items():
-            if self.wants_request and name == "request":
-                continue
+        for name, p in self.client_params():
             prefix = "*" if p.kind is p.VAR_POSITIONAL else "**" if p.kind is p.VAR_KEYWORD else ""
             text = prefix + name
             if name in self.hints:
@@ -182,17 +191,26 @@ class ServerFunction:
             parts.append(text)
         return f"({', '.join(parts)})"
 
-    def invoke(self, request, args, kwargs):
-        """Validate browser-supplied arguments and call the function."""
+    def client_params(self) -> list:
+        """``(name, parameter)`` for the parameters a caller supplies: not ``request``, not the context."""
+        return [(name, p) for name, p in self.signature.parameters.items()
+                if not (self.wants_request and name == "request") and name != self.ctx_param]
+
+    def check_access(self, request) -> None:
+        """Refuse a caller ``login_required``/``admin_required`` keeps out (``J208``/``J209``)."""
         user = getattr(request, "user", None)
         if self.login_required and not user:
             raise HTTPError(401, "Please log in first", code="J208")
         if self.admin_required and not getattr(user, "is_admin", False):
             raise HTTPError(403, "Admins only", code="J209")
-        if self.rate_limit is not None:
-            from .ratelimit import check as _check_rate
 
-            _check_rate(request, self.rate_limit, f"@server {self.id}")
+    def bind(self, request, args, kwargs, ctx=None) -> inspect.BoundArguments:
+        """Check the caller's arguments against the signature and the hints; return them bound.
+
+        Unknown names are refused (``J404``), each value is coerced to its hint (``J403``), a
+        ``forms.Schema`` argument is cleaned and a model argument is loaded (``J411``). The
+        request and the tool context (``ctx``) are supplied here, never by the caller.
+        """
         if not isinstance(args, list) or not isinstance(kwargs, dict):
             raise HTTPError(400, 'malformed server function call: "args" must be a list and "kwargs" an object',
                             code="J402")
@@ -200,11 +218,21 @@ class ServerFunction:
         params = self.signature.parameters
         if not any(p.kind is p.VAR_KEYWORD for p in params.values()):
             unknown = [k for k in kwargs if k not in params or (self.wants_request and k == "request")
-                       or params[k].kind is inspect.Parameter.POSITIONAL_ONLY]
+                       or k == self.ctx_param or params[k].kind is inspect.Parameter.POSITIONAL_ONLY]
             if unknown:  # name the typo, rather than the "missing argument" bind() would report first
                 raise HTTPError(400, f"{self.fn.__name__}(): unexpected keyword argument(s) "
                                      f"{', '.join(map(repr, unknown))}", code="J404",
                                 hint=f"the signature is {self.fn.__name__}{self._public_signature()}")
+        elif self.ctx_param is not None and self.ctx_param in kwargs:
+            raise HTTPError(400, f"{self.fn.__name__}(): {self.ctx_param!r} is supplied by the server",
+                            code="J404", hint=f"the signature is {self.fn.__name__}{self._public_signature()}")
+        if self.ctx_param is not None:
+            kwargs = dict(kwargs)
+            positional = [p.name for p in params.values() if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+            if self.ctx_param in positional and len(call_args) >= positional.index(self.ctx_param):
+                call_args.insert(positional.index(self.ctx_param), ctx)
+            else:
+                kwargs[self.ctx_param] = ctx
         try:
             bound = self.signature.bind(*call_args, **kwargs)
         except TypeError as exc:
@@ -212,7 +240,7 @@ class ServerFunction:
                             hint=f"the signature is {self.fn.__name__}{self._public_signature()}") from None
 
         for name, value in list(bound.arguments.items()):
-            if self.wants_request and name == "request" or name not in self.hints:
+            if self.wants_request and name == "request" or name == self.ctx_param or name not in self.hints:
                 continue
             hint = self.hints[name]
             param = self.signature.parameters[name]
@@ -222,11 +250,42 @@ class ServerFunction:
                 bound.arguments[name] = {k: coerce(v, hint, k) for k, v in value.items()}
             else:
                 bound.arguments[name] = coerce(value, hint, name)
+        return bound
 
+    def call(self, bound: inspect.BoundArguments):
+        """Run the function with arguments from :meth:`bind`, awaiting it if it is async."""
         result = self.fn(*bound.args, **bound.kwargs)
         if inspect.isawaitable(result):
             result = _run_sync(result)
         return result
+
+    def call_raw(self, bound: inspect.BoundArguments):
+        """Run the function with arguments from :meth:`bind`; an async function's awaitable is returned."""
+        return self.fn(*bound.args, **bound.kwargs)
+
+    def invoke(self, request, args, kwargs):
+        """Validate browser-supplied arguments and call the function."""
+        self.check_access(request)
+        if self.rate_limit is not None:
+            from .ratelimit import check as _check_rate
+
+            _check_rate(request, self.rate_limit, f"@server {self.id}")
+        ctx = None
+        if self.ctx_param is not None:
+            from .tools import ToolContext
+
+            ctx = ToolContext(surface="rpc", request=request)
+        return self.call(self.bind(request, args, kwargs, ctx))
+
+
+def _is_context_annotation(annotation) -> bool:
+    """Whether a parameter annotation names :class:`jongo.tools.ToolContext` (also as a string)."""
+    if annotation is inspect.Parameter.empty:
+        return False
+    if isinstance(annotation, str):
+        return annotation == "ToolContext" or annotation.endswith(".ToolContext")
+    tools = sys.modules.get("jongo.tools")
+    return tools is not None and annotation is tools.ToolContext
 
 
 async def _await(awaitable):
@@ -271,6 +330,12 @@ def server(fn=None, *, login_required=False, admin_required=False, refresh=False
     """
 
     def wrap(f):
+        if isinstance(f, ServerFunction) and f.tool is not None:
+            raise JongoError(
+                f"@server is above @app.tool on {f.fn.__name__}(); the order matters",
+                code="J423", file=f.fn.__code__.co_filename, line=f.fn.__code__.co_firstlineno,
+                hint="put @app.tool on top: @app.tool(...) then @server(...) then def",
+            )
         return ServerFunction(f, login_required=login_required, admin_required=admin_required, refresh=refresh,
                               rate_limit=rate_limit)
 

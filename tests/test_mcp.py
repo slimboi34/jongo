@@ -289,7 +289,8 @@ def test_the_builtin_tools_return_the_same_reports_as_the_cli(app):
     assert list(mcp.call("jongo_describe", {"section": "models"})["structuredContent"]) == ["models"]
     assert mcp.call("jongo_describe", {"section": "nope"})["isError"]
     check = mcp.call("jongo_check")["structuredContent"]
-    assert set(check) == {"jongo", "app", "ok", "problems", "counts", "pending_migrations"}
+    assert set(check) == {"jongo", "app", "ok", "problems", "warnings", "allowed", "counts",
+                          "pending_migrations"}  # 0.9.0: warnings, allowed (security lints)
     doctor = mcp.call("jongo_doctor", {"production": True})["structuredContent"]
     assert doctor["production"] is True and "checks" in doctor
     explained = mcp.call("jongo_explain", {"code": "J302"})["structuredContent"]
@@ -405,17 +406,17 @@ def test_production_needs_the_bearer_token(app, monkeypatch):
     app.dev = False
     client = TestClient(app)
     refused = post(client, CALL)
-    assert refused.status == 403 and refused.json()["error"]["code"] == "J420"
+    assert refused.status == 401 and refused.json()["error"]["code"] == "J420"   # 403 before 0.9.0
     assert "JONGO_MCP_TOKEN" in refused.json()["error"]["hint"]
 
     monkeypatch.setenv("JONGO_MCP_TOKEN", "short")
-    assert post(client, CALL, Authorization="Bearer short").status == 403, "a toy token never opens it"
+    assert post(client, CALL, Authorization="Bearer short").status == 401, "a toy token never opens it"
 
     token = "t" * 32
     monkeypatch.setenv("JONGO_MCP_TOKEN", f" {token}\n")
     assert post(client, CALL, Authorization=f"Bearer {token}").status == 200
-    assert post(client, CALL, Authorization=f"Bearer {token}x").status == 403
-    assert post(client, CALL, Authorization=token).status == 403
+    assert post(client, CALL, Authorization=f"Bearer {token}x").status == 401
+    assert post(client, CALL, Authorization=token).status == 401
     assert post(client, CALL, Authorization=f"Bearer {token}", Origin="https://agent.example",
                 Host="notes.example.com").status == 200, "a caller holding the token may come from anywhere"
     assert app.t.Note.all().count() == 2
@@ -428,13 +429,13 @@ def test_dev_mode_answers_this_machine_only(app):
     environ["REMOTE_ADDR"] = "192.168.1.50"
     seen = {}
     b"".join(app(environ, lambda status, headers, exc=None: seen.update(status=status)))
-    assert seen["status"].startswith("403"), "jongo dev --host 0.0.0.0 must not hand the LAN a tool that writes"
+    assert seen["status"].startswith("401"), "jongo dev --host 0.0.0.0 must not hand the LAN a tool that writes"
 
 
 def test_jongo_env_production_keeps_it_locked_even_with_dev_on(app, monkeypatch):
     app.mcp(tools=[app.t.add_note])
     monkeypatch.setenv("JONGO_ENV", "production")
-    assert post(TestClient(app), CALL).status == 403
+    assert post(TestClient(app), CALL).status == 401
 
 
 def test_doctor_reports_the_mounted_endpoint(app, monkeypatch):
@@ -513,22 +514,32 @@ def cli(tmp_path, *args, stdin=None):
 def talk(tmp_path, messages, *args):
     done = cli(tmp_path, "mcp", *args, stdin="".join(json.dumps(m) + "\n" for m in messages))
     assert done.returncode == 0, done.stderr
-    return [json.loads(line) for line in done.stdout.splitlines()], done.stderr
+    # Since 0.9.0 tool calls run on a worker pool, so replies come in the order they finish
+    # (JSON-RPC matches them by id).
+    return sorted((json.loads(line) for line in done.stdout.splitlines()), key=lambda r: r.get("id") or 0), \
+        done.stderr
 
 
 def test_jongo_mcp_is_a_working_stdio_server(tmp_path):
     (tmp_path / "app.py").write_text(APP)
     assert cli(tmp_path, "migrate").returncode == 0
+    hello = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+             "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}}
     replies, stderr = talk(tmp_path, [
-        {"jsonrpc": "2.0", "id": 1, "method": "initialize",
-         "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}},
+        hello,
         {"jsonrpc": "2.0", "method": "notifications/initialized"},
         {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
         {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "add_note", "arguments": {"text": "a"}}},
+    ])
+    # Since 0.9.0 pipelined tool calls run concurrently, so the page is read in a second session,
+    # once the note is written (the database is a file).
+    later, _ = talk(tmp_path, [
+        hello,
         {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "jongo_get", "arguments": {"path": "/"}}},
         {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "add_note", "arguments": {"text": 1}}},
         {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "mine"}},
     ])
+    replies += later[1:]
     assert [r["id"] for r in replies] == [1, 2, 3, 4, 5, 6], "stdout holds protocol messages and nothing else"
     assert "booting the app" in stderr and "adding a" in stderr
     assert replies[0]["result"]["serverInfo"]["title"] == "Stdio notes"

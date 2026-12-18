@@ -54,6 +54,11 @@ def test_pattern_runs(path):
     module = load(path)
     app = getattr(module, "app", None)
     assert isinstance(app, Jongo), f"{path.name} defines no module-level `app = Jongo(__name__)`"
+    if getattr(app, "tool_server", False):  # no pages: its tools are what runs
+        from jongo.testing import run_cli
+
+        assert run_cli(app, ["list"]).exit_code == 0
+        return
 
     db.migrate()
     client = TestClient(app)
@@ -229,3 +234,51 @@ def test_the_agents_pattern_uses_the_configured_model_when_there_is_one(monkeypa
     with pytest.raises(JongoError) as caught:  # no key in the test environment: refused before any request
         module.assistant.run("hello")
     assert caught.value.code == "J432"
+def test_the_agent_pattern_serves_one_definition_to_mcp_and_the_cli():
+    """18_mcp_and_cli.py: marked tools only, scoped lists, a destructive command needs --yes."""
+    module = load(PATTERN_DIR / "18_mcp_and_cli.py")
+    migrate_with_auth()
+    from jongo import auth
+    from jongo.testing import McpClient, run_cli
+    from jongo.tools import surface_report
+
+    app = module.app
+    assert sorted(app.tools) == ["add_note", "delete_note", "export_notes", "list_notes"]
+    assert surface_report(app) == ([], []), "the pattern people copy must be clean under jongo check"
+    page = TestClient(app).get("/").text
+    assert "delete_note" in page and "destructive: needs --yes" in page
+
+    reader = McpClient(app, scopes=["notes:read"])
+    assert reader.tool_names() == ["export_notes", "list_notes"], "a token sees only its scopes"
+    assert module.delete_note.id not in rpc.SERVER_FUNCTIONS, "a plain tool has no browser route"
+
+    note = module.Note.create(title="Keep")
+    auth.User.create_user("root", "root-password-1", is_admin=True)
+    refused = run_cli(app, ["delete-note", "--note", str(note.id), "--user", "root"])
+    assert refused.exit_code == 5 and refused.json["error"]["code"] == "J429"
+    dry = run_cli(app, ["delete-note", "--note", str(note.id), "--user", "root", "--dry-run"])
+    assert dry.exit_code == 0 and dry.json["would_run"] is True
+    assert module.Note.all().count() == 1, "neither run deleted anything"
+    assert run_cli(app, ["delete-note", "--note", str(note.id), "--user", "root", "--yes"]).exit_code == 0
+    assert module.Note.all().count() == 0
+
+
+def test_the_tool_server_pattern(monkeypatch):
+    """19_tool_server.py: declared capabilities, an untrusted result, a scrubbed secret, a refused path."""
+    from jongo.testing import FakeUpstream, run_cli
+
+    monkeypatch.setenv("ACME_API_TOKEN", "sk-pattern-0123456789abcdef")
+    module = load(PATTERN_DIR / "19_tool_server.py")
+    app = module.app
+    assert app.policy.enforce == "strict" and app.version == "1.0.0"
+    with FakeUpstream({"GET /issues": [{"id": 1, "title": "Hi\U000E0041 sk-pattern-0123456789abcdef",
+                                         "state": "open"}]}) as fake:
+        fake.attach(module.acme)
+        result = run_cli(app, ["list-issues"])
+        assert result.json["untrusted"] is True
+        assert result.json["result"][0]["title"] == "Hi [secret:ACME_API_TOKEN]"
+    assert run_cli(app, ["read-note", "--name", "standup.md"]).json["result"].startswith("Stand-up")
+    refused = run_cli(app, ["read-note", "--name", "../19_tool_server.py"])
+    assert (refused.exit_code, refused.json["error"]["code"]) == (4, "J447")
+    manifest = run_cli(app, ["manifest"]).json["result"]
+    assert manifest["capabilities"]["net"] == [{"origin": "https://api.acme.example", "allow_private": False}]

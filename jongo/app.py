@@ -24,7 +24,7 @@ from pathlib import Path
 from . import live as live_module
 from . import vdom
 from . import log as jlog
-from .errors import CompileError, HTTPError, NotFound, app_location, classify, hint_for
+from .errors import CompileError, HTTPError, JongoError, NotFound, app_location, classify, hint_for
 from .http import (
     CSRF_COOKIE,
     IN_PROCESS_HOST,
@@ -44,7 +44,7 @@ from .ratelimit import parse as _parse_rate
 from .routing import Route, Router
 from .rpc import SERVER_FUNCTIONS, _label, coerce
 from .styles import collect_css
-from .vdom import VNode, render_to_string, serialize
+from .vdom import VNode, compact_json, render_to_string, serialize
 
 log = logging.getLogger("jongo")
 SAFE_METHODS = frozenset(("GET", "HEAD", "OPTIONS"))
@@ -137,6 +137,23 @@ def _query_argument(query, name: str, hint):
         return coerce(word, hint, name)
 
 
+def _handler_hints(route, handler) -> dict:
+    """A route handler's resolved annotations, worked out once and kept on the route.
+
+    A failure isn't kept: an annotation naming something defined later (a forward reference)
+    resolves on a later request, once that name exists.
+    """
+    cached = route.__dict__.get("_hints")
+    if cached is not None and cached[0] is handler:
+        return cached[1]
+    try:
+        hints = typing.get_type_hints(handler)
+    except Exception:
+        return {}
+    route._hints = (handler, hints)
+    return hints
+
+
 class _LiveWatch(typing.NamedTuple):
     ids: dict = {}  # login_session= and user= for hub.subscribe(); never mutated
     alive: typing.Callable[[], bool] | None = None
@@ -174,6 +191,10 @@ class Jongo:
             already has a ``Content-Security-Policy``, as ``frame-ancestors``.
         trust_proxy: trust ``X-Forwarded-Proto``/``X-Forwarded-For`` (only behind a proxy you
             control).
+        tool_timeout, tool_max_output, tool_max_concurrent: limits on every ``@app.tool`` call:
+            60 seconds, 1 MiB of encoded result and 8 calls at once by default (``J455``,
+            ``J456``, ``J457``). A tool may set its own ``timeout=`` and ``max_output=``; ``None``
+            here means no limit.
     """
 
     def __init__(
@@ -193,8 +214,22 @@ class Jongo:
         trust_proxy: bool = False,
         allowed_hosts=None,
         frame_options: str | None = "SAMEORIGIN",
+        tool_timeout: float | None = 60.0,
+        tool_max_output: int | None = 1_048_576,
+        tool_max_concurrent: int | None = 8,
     ):
         self.name = name or "app"
+        #: The module that defines the app (a ToolServer's ``name`` is the server's own name instead).
+        self.module_name = self.name
+        #: Limits on every @app.tool call (each tool may set its own timeout= and max_output=):
+        #: seconds, bytes of the encoded result, and calls at once (None: no limit).
+        for label, value in (("tool_timeout", tool_timeout), ("tool_max_output", tool_max_output),
+                             ("tool_max_concurrent", tool_max_concurrent)):
+            if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0):
+                raise ValueError(f"{label} is a number above 0, or None for no limit")
+        self.tool_timeout = float(tool_timeout) if tool_timeout is not None else None
+        self.tool_max_output = int(tool_max_output) if tool_max_output is not None else None
+        self.tool_max_concurrent = int(tool_max_concurrent) if tool_max_concurrent is not None else None
         module = sys.modules.get(name) if name else None
         if root is not None:
             self.root = Path(root).resolve()
@@ -236,6 +271,22 @@ class Jongo:
         self.agents: dict = {}
         self.swarms: dict = {}
         self.agent_providers: dict = {}
+        #: Prices for cost budgets: ``{model: (input, output)}`` in dollars per million tokens.
+        #: Jongo ships none (they change); a run with a cost budget refuses a model with no price.
+        self.agent_prices: dict = {}
+        #: Agent surfaces, per app: ``@app.tool`` functions by name, ``@app.resource`` by URI
+        #: (template), ``@app.prompt`` by name. See :mod:`jongo.tools`.
+        self.tools: dict = {}
+        self.resources: dict = {}
+        self.prompts: dict = {}
+        self.cli_entry = None
+        #: What the app's tools may reach (see :meth:`capabilities`): a jongo.guard.Policy, made on first use.
+        self._policy = None
+        self._capabilities_declared = False
+        #: ``app.upstream()`` / ``app.files()`` / ``app.program()`` declarations by name.
+        self.upstreams: dict = {}
+        self.file_roots: dict = {}
+        self.programs: dict = {}
         self._bundle: tuple[str, str] | None = None
         self._bundle_lock = threading.Lock()
         self.monitor = Monitor()
@@ -450,22 +501,29 @@ class Jongo:
 
     def call_handler(self, route: Route, request: Request, params: dict):
         handler = route.handler
-        signature = inspect.signature(handler)
-        try:
-            hints = typing.get_type_hints(handler)
-        except Exception:
-            hints = {}
+        # inspect.signature cost about 8 µs of a 20 µs request when it ran every time. The
+        # parameters only change if the handler does, so they are read once per handler.
+        plan = route.__dict__.get("_call_plan")
+        if plan is None or plan[0] is not handler:
+            parameters = inspect.signature(handler).parameters.values()
+            plan = (
+                handler,
+                tuple(p.name for p in parameters if p.kind not in (p.VAR_POSITIONAL, p.VAR_KEYWORD)),
+                any(p.kind is p.VAR_KEYWORD for p in parameters),
+            )
+            route._call_plan = plan
+        _, names, takes_kwargs = plan
+        hints = None
         kwargs = {}
-        takes_kwargs = any(p.kind is p.VAR_KEYWORD for p in signature.parameters.values())
-        for name, param in signature.parameters.items():
-            if param.kind in (param.VAR_POSITIONAL, param.VAR_KEYWORD):
-                continue
+        for name in names:
             if name == "request":
                 kwargs[name] = request
             elif name in params:
                 kwargs[name] = params[name]
             elif name in request.query:
                 raw = request.query[name]
+                if hints is None:
+                    hints = _handler_hints(route, handler)
                 try:
                     kwargs[name] = _query_argument(request.query, name, hints.get(name, typing.Any))
                 except HTTPError as exc:
@@ -507,12 +565,12 @@ class Jongo:
         # extra pass and an extra tree per request, and reading the data itself is the
         # stronger guarantee anyway.
         data = serialize(tree)
-        encoded = json.dumps(data, separators=(",", ":"))
+        encoded = compact_json(data)
         body_html = render_to_string(data)
         _, build_hash = self.bundle()
         headers = {"Vary": "X-Jongo-Nav", "Cache-Control": "no-store"}
         if request.is_navigation:
-            payload = json.dumps({"title": title, "tree": data, "build": build_hash}, separators=(",", ":"))
+            payload = compact_json({"title": title, "tree": data, "build": build_hash})
             return Response(payload, page.status, {**headers, "X-Jongo-Page": "1"}, content_type="application/json")
         return Response(self.document(request, title, body_html, encoded, page), page.status, headers)
 
@@ -568,7 +626,14 @@ class Jongo:
     # -- sessions and auth ---------------------------------------------------------------------
 
     def _local_secret(self) -> str:
+        from ._site import inside_site_packages
+
         path = self.root / ".jongo" / "secret"
+        if inside_site_packages(self.root):
+            # An installed package (site-packages/acme_tools): never write there. The key lives
+            # in memory, so sessions reset on restart, and `jongo doctor` says so (J501).
+            self.secret_source = "ephemeral"
+            return secrets.token_urlsafe(48)
         self.secret_source = "file"
         try:
             if path.exists():
@@ -631,7 +696,8 @@ class Jongo:
                 )
             else:
                 response.delete_cookie(SESSION_COOKIE)
-        if request.cookies.get(CSRF_COOKIE) != request.csrf_token:
+        mcp_endpoint = self.mcp_path is not None and request.path == self.mcp_path
+        if request.cookies.get(CSRF_COOKIE) != request.csrf_token and not mcp_endpoint:  # MCP: no cookies, ever
             response.set_cookie(
                 CSRF_COOKIE, request.csrf_token, max_age=365 * 24 * 3600, httponly=False,
                 secure=request.scheme == "https",
@@ -926,36 +992,374 @@ class Jongo:
 
         return Admin(self, path, models=models, title=title)
 
-    def mcp(self, path: str = "/_jongo/mcp", *, tools=None, act_as=None):
-        """Mount an MCP endpoint, so a coding agent can inspect and call the running app.
+    def tool(self, fn=None, *, name=None, title=None, description=None, read_only=False, destructive=None,
+             idempotent=False, open_world=False, scopes=(), login_required=False, admin_required=False,
+             rate_limit=None, surfaces=("mcp", "cli"), confirm=None, examples=(), output=True, timeout=None,
+             max_output=None, on_overflow="error", untrusted=None, audit_args="digest"):
+        """Mark a function as a tool for AI agents: an MCP tool and a command of the app's CLI.
 
-        Until this is called the app has no MCP endpoint. See :mod:`jongo.mcp` for the
-        protocol and the tools; ``jongo mcp`` serves the same thing over stdio without
-        touching the app's code.
+        Nothing is a tool unless it is marked. On a ``@server`` function (put ``@app.tool``
+        on top) the browser, MCP and the CLI share the one function and its guards; on a
+        plain function it is reachable by agents and the CLI only. Every call goes through
+        :func:`jongo.tools.run_tool`: scopes, guards, rate limit, argument checks, output check.
+
+        Parameters:
+            name: the tool's name (default: the function's): lowercase, digits and ``_``.
+            title, description: shown to agents (default description: the docstring). Both
+                must be text written in the source, never built from data.
+            read_only: the tool changes nothing (implies not destructive).
+            destructive: whether it destroys data. Unstated on a tool that isn't read-only
+                counts as destructive (MCP's own default) and ``jongo check`` reports ``J426``.
+                The CLI refuses a destructive command without ``--yes`` off a terminal.
+            idempotent, open_world: the other two MCP annotations.
+            scopes: what an MCP token must hold to see and call it (all of them).
+            login_required, admin_required, rate_limit: as on ``@server``, for a plain
+                function. On a ``@server`` function say them once, on ``@server`` (``J423``).
+            surfaces: ``"mcp"`` and/or ``"cli"``.
+            confirm: the CLI's question before a destructive call; ``{param}`` is filled in.
+            examples: argument dicts, shown in help and the manifest and checked by ``jongo check``.
+            output: True derives ``outputSchema`` from the return annotation, False omits it,
+                a dict is used as given. Results are checked against it (``J425``).
+            timeout: seconds the call may take (default: the app's ``tool_timeout``, 60). Past
+                it the caller gets ``J455`` and ``ctx.cancelled`` turns true.
+            max_output: bytes the encoded result may take (default: the app's
+                ``tool_max_output``, 1 MiB); more is ``J456``, or with ``on_overflow="truncate"``
+                a str is cut (a list loses its last items) and the result is marked truncated.
+            untrusted: whether results carry content from outside the server's control (an
+                issue's text, a web page): marked ``_meta["jongo/untrusted"]`` over MCP and
+                ``"untrusted": true`` in the CLI envelope, so a client can treat it as data, not
+                instructions. Default: True for ``open_world=True`` tools. ``"wrap"`` also puts
+                boundary lines around the text. ``jongo.guard.untrusted(value)`` marks one
+                result at run time. A marker is advice to the model, not a guarantee.
+            audit_args: what the audit log keeps of the arguments: ``"digest"`` (a sha256 and the
+                keys, the default) or ``"redacted"`` (the values too, redacted and cut to 500
+                characters each).
+
+        A parameter named ``ctx`` receives a :class:`jongo.tools.ToolContext` (progress,
+        logging, cancellation, ``dry_run``); one named ``request`` receives the request.
+
+        Example::
+
+            @app.tool(destructive=True, idempotent=True, scopes=["notes:delete"],
+                      confirm="Delete note {note}?")
+            def delete_note(note: Note) -> bool:
+                \"\"\"Delete a note permanently.\"\"\"
+                note.delete()
+                return True
+        """
+        from .tools import define_tool
+
+        def decorator(f):
+            return define_tool(self, f, name=name, title=title, description=description, read_only=read_only,
+                               destructive=destructive, idempotent=idempotent, open_world=open_world, scopes=scopes,
+                               login_required=login_required, admin_required=admin_required, rate_limit=rate_limit,
+                               surfaces=surfaces, confirm=confirm, examples=examples, output=output, timeout=timeout,
+                               max_output=max_output, on_overflow=on_overflow, untrusted=untrusted,
+                               audit_args=audit_args)
+
+        return decorator(fn) if fn is not None else decorator
+
+    def resource(self, uri: str, *, name=None, title=None, description=None, mime_type=None, scopes=(),
+                 login_required=False, admin_required=False, list=None, timeout=None,  # noqa: A002
+                 max_output=None, untrusted=True):
+        """Declare an MCP resource: app data an agent can read by URI.
+
+        A URI without braces is a fixed resource (``resources/list``); ``{name}`` variables
+        make a template (``resources/templates/list``), each variable one path segment,
+        percent-decoded and checked against the parameter's type hint. The function returns
+        text (``str``), bytes (sent as base64) or JSON-able data.
+
+        Parameters:
+            uri: e.g. ``"notes://recent"`` or ``"notes://note/{note_id}"``. The schemes
+                ``jongo``, ``file``, ``http`` and ``https`` are refused (``J428``).
+            mime_type: default ``application/json`` for data, ``text/plain`` for text.
+            scopes: what an MCP token must hold to see and read it.
+            list: for a template, a function returning the concrete resources (dicts with
+                ``uri``, ``name`` and optionally ``title``/``description``) to list.
+            timeout, max_output: as on ``@app.tool`` (default: the app's tool limits).
+            untrusted: resource contents are marked untrusted (``_meta["jongo/untrusted"]``)
+                unless this is False.
+
+        Example::
+
+            @app.resource("notes://note/{note_id}", scopes=["notes:read"])
+            def note_resource(note_id: int) -> dict:
+                \"\"\"One note by id.\"\"\"
+                return Note.get(id=note_id).to_dict()
+        """
+        from .tools import define_resource
+
+        def decorator(f):
+            return define_resource(self, f, uri, name=name, title=title, description=description,
+                                   mime_type=mime_type, scopes=scopes, login_required=login_required,
+                                   admin_required=admin_required, list=list, timeout=timeout, max_output=max_output,
+                                   untrusted=untrusted)
+
+        return decorator
+
+    def prompt(self, fn=None, *, name=None, title=None, description=None, scopes=()):
+        """Declare an MCP prompt: a message template an agent's user can pick.
+
+        Every parameter is a ``str`` (MCP prompt arguments are text), optionally with a
+        default. Return a ``str`` (one user message) or a list of ``{"role": "user" |
+        "assistant", "content": str}``.
+
+        Example::
+
+            @app.prompt
+            def summarise_notes(topic: str, tone: str = "neutral") -> str:
+                \"\"\"Summarise the notes about a topic.\"\"\"
+                return f"Read notes://recent, then summarise what they say about {topic}."
+        """
+        from .tools import define_prompt
+
+        def decorator(f):
+            return define_prompt(self, f, name=name, title=title, description=description, scopes=scopes)
+
+        return decorator(fn) if fn is not None else decorator
+
+    # -- capabilities: what tools may reach ------------------------------------------------------------
+
+    #: Strict mode by default: False on an ordinary app (its tools are not watched); True on a ToolServer.
+    default_strict = False
+    #: True on a :class:`jongo.ToolServer` (a standalone MCP server and CLI, no web app).
+    tool_server = False
+
+    @property
+    def policy(self):
+        """The :class:`jongo.guard.Policy` built from this app's declarations."""
+        if self._policy is None:
+            from .guard import Policy
+
+            self._policy = Policy(enforce="strict" if self.default_strict else "helpers")
+        return self._policy
+
+    def _declaring(self, what: str) -> None:
+        from .tools import in_tool_call
+
+        if in_tool_call():
+            raise JongoError(f"app.{what}() is a declaration: call it at module level, not inside a tool call",
+                             code="J440", hint="declare upstreams, files, programs and secrets once, when the module "
+                                               "loads, and use the returned helper inside the tool")
+
+    def capabilities(self, *, strict: bool | None = None) -> None:
+        """Say how the app's tools are held to their declarations.
+
+        ``strict=True`` installs the tripwire when a surface starts (an audit hook that refuses,
+        during a tool call, connections, programs and file writes nothing declares; a tripwire,
+        not a sandbox). ``strict=False`` relies on the guard helpers alone. The default is
+        strict on a :class:`jongo.ToolServer` and not on an ordinary app. Call it once (J423).
+
+        Example::
+
+            app.capabilities(strict=True)
+        """
+        self._declaring("capabilities")
+        if self._capabilities_declared:
+            raise JongoError("app.capabilities() was called twice", code="J423",
+                             hint="say it once, next to the other declarations")
+        self._capabilities_declared = True
+        if strict is not None:
+            self.policy.enforce = "strict" if strict else "helpers"
+
+    def secret(self, name: str, *, required: bool = True, min_length: int = 8):
+        """A secret the tools need, read from the environment variable ``name`` (or the file named
+        by ``NAME_FILE``). Returns a :class:`jongo.guard.Secret`: ``.reveal()`` gives the value;
+        it never prints, and its value is scrubbed from every result, error, log and audit
+        record (``[secret:NAME]``). The name (never the value) is listed in the manifest, so
+        ``mcp install`` and ``doctor`` know about it. A missing required secret is ``J453``.
+
+        Example::
+
+            token = app.secret("ACME_API_TOKEN")
+        """
+        from .guard import GuardError, Secret, to_error
+
+        self._declaring("secret")
+        try:
+            secret = Secret(name, required=required, min_length=min_length)
+        except GuardError as exc:
+            raise to_error(exc) from None
+        self.policy.secrets[name] = secret
+        return secret
+
+    def upstream(self, name: str, base_url: str, *, bearer=None, headers: dict | None = None, basic=None,
+                 timeout: float = 30.0, max_response_bytes: int = 1_048_576, max_request_bytes: int = 1_048_576,
+                 redirects: int = 0, allow_private: bool = False, allow_http: bool = False,
+                 ca_file: str | None = None):
+        """Declare an HTTP API the tools call, and get the client for it (a :class:`jongo.guard.Upstream`).
+
+        Its origin becomes the only one the guard lets the tools reach (plus any other
+        ``app.upstream``). Credentials are injected by name (``bearer=app.secret("X")``,
+        ``headers={"X-Api-Key": secret}``, ``basic=(user, secret)``) and sent only to this
+        origin. ``upstream.get("/issues/{id}", id=7)`` encodes each path variable as one
+        segment. Not followed unless ``redirects=N``; private and loopback addresses need
+        ``allow_private=True``, plain http ``allow_http=True`` (``jongo check`` lists both).
+
+        Example::
+
+            acme = app.upstream("acme", "https://api.acme.com/v1", bearer=app.secret("ACME_API_TOKEN"))
+            acme.get("/issues/{id}", id=7).json()
+        """
+        from .guard import GuardError, Upstream, to_error
+
+        self._declaring("upstream")
+        if name in self.upstreams:
+            raise JongoError(f"two upstreams are called {name!r}", code="J423")
+        try:
+            client = Upstream(self.policy, name, base_url, bearer=bearer, headers=headers, basic=basic,
+                              timeout=timeout, max_response_bytes=max_response_bytes,
+                              max_request_bytes=max_request_bytes, redirects=redirects, allow_private=allow_private,
+                              allow_http=allow_http, ca_file=ca_file)
+        except GuardError as exc:
+            raise to_error(exc) from None
+        self.upstreams[name] = client
+        return client
+
+    def files(self, name: str, path, *, write: bool = False, max_bytes: int = 1_048_576, symlinks: bool = False,
+              create: bool = False):
+        """Declare a directory the tools may use, and get it (a :class:`jongo.guard.Root`).
+
+        Read-only unless ``write=True``. Names are relative (``data.read_text("notes/a.md")``);
+        ``..``, absolute paths, links (unless ``symlinks=True``) and special files are refused.
+
+        Example::
+
+            data = app.files("data", "~/acme-data")
+            data.read_text("notes/today.md")
+        """
+        from .guard import GuardError, Root, to_error
+
+        self._declaring("files")
+        if name in self.file_roots:
+            raise JongoError(f"two file roots are called {name!r}", code="J423")
+        try:
+            root = Root(name, path, write=write, max_bytes=max_bytes, symlinks=symlinks, create=create)
+        except GuardError as exc:
+            raise to_error(exc) from None
+        self.file_roots[name] = root
+        self.policy.roots[name] = root
+        return root
+
+    def program(self, name: str, path: str | None = None):
+        """Declare a program the tools may run, and get it (a :class:`jongo.guard.Program`).
+
+        It is found once (``shutil.which``, or the absolute ``path``) and pinned to that path.
+        ``.run(*args)`` takes a list (never a shell), with a timeout, capped output and a
+        rebuilt environment.
+
+        Example::
+
+            git = app.program("git")
+            git.run("log", "-n", "5").stdout
+        """
+        from .guard import GuardError, Program, to_error
+
+        self._declaring("program")
+        try:
+            program = Program(self.policy, name, path)
+        except GuardError as exc:
+            raise to_error(exc) from None
+        self.programs[name] = program
+        return program
+
+    # -- the audit log -----------------------------------------------------------------------------
+
+    @property
+    def audit_log(self):
+        """The :class:`jongo.audit.AuditLog` tool calls are recorded in, or None when auditing is off."""
+        from .audit import audit_log_for
+
+        return audit_log_for(self)
+
+    @property
+    def audit_path(self) -> str | None:
+        """Where audit records go (a path, ``"-"`` for stderr), or None."""
+        log = self.audit_log
+        return log.path if log is not None else None
+
+    def set_audit_log(self, path) -> None:
+        """Record every tool call, resource read and prompt in ``path`` (``"-"``: stderr; None: off)."""
+        from .audit import AuditLog
+
+        previous = getattr(self, "_audit_log", None)
+        if previous is not None:
+            previous.close()
+        self._audit_log = AuditLog(path)
+
+    def cli(self, name: str | None = None, *, tools=None, version: str | None = None):
+        """The app's agent CLI: every tool marked with ``@app.tool`` as a command.
+
+        The returned object is the console-script entry point: put it in a module variable
+        and name it in ``pyproject.toml``. ``jongo cli`` runs the same commands for any app
+        without installing anything. The conventions (JSON on a pipe, the exit statuses,
+        ``--dry-run``, ``--yes``, ``--url``) are described in :mod:`jongo.agentcli`.
+
+        Parameters:
+            name: the program's name, used in help and examples (default: the app's name).
+            tools: narrow which marked tools become commands (functions or names).
+            version: the program's version, for ``version`` and the manifest.
+
+        Example::
+
+            cli = app.cli(name="notes", version="1.0.0")
+            # pyproject.toml:
+            #   [project.scripts]
+            #   notes = "app:cli"
+            # then:  notes list-notes --status all
+        """
+        from .agentcli import AgentCli
+
+        entry = AgentCli(self, name=name, tools=tools, version=version)
+        #: The CLI ``app.cli()`` made (``jongo.testing.run_cli`` and ``describe`` use it).
+        self.cli_entry = entry
+        return entry
+
+    def mcp(self, path: str = "/_jongo/mcp", *, tools=None, act_as=None, tokens=None, auth=None, dev_tools=None,
+            rate_limit=None, page_size: int = 100, instructions: str | None = None, name: str | None = None):
+        """Mount an MCP endpoint (Streamable HTTP), so AI agents can use the running app.
+
+        Until this is called the app has no MCP endpoint. It offers the app's marked tools,
+        resources and prompts (``@app.tool``, ``@app.resource``, ``@app.prompt``) to callers
+        holding their scopes; see :mod:`jongo.mcp`. ``jongo mcp serve`` serves the same over
+        stdio without touching the app's code.
 
         Parameters:
             path: where to mount it.
-            tools: which ``@server`` functions agents may call: a list of the functions,
-                ``"all"``, or ``None`` (the default) for only the read-only ``jongo_*``
-                tools (context, check, doctor, explain, status, openapi, get).
-            act_as: who a tool call runs as: a user, or ``act_as(request) -> User | None``.
-                Default: anonymous, so ``login_required`` functions refuse (``J208``).
+            tools: unmarked ``@server`` functions to offer as well (0.6.0): a list of the
+                functions, or ``"all"``. ``None`` (the default) offers the marked tools only.
+            act_as: who a call runs as when the token names no user: a user, or
+                ``act_as(request) -> User | None``. Default anonymous, so ``login_required``
+                tools refuse (``J208``). A cookie never decides it.
+            tokens: ``{ENV_VAR_NAME: {"scopes": [...], "user": username}}``. The key is the
+                NAME of an environment variable that holds the token (16+ characters); the
+                secret never goes in the source. ``JONGO_MCP_TOKEN`` keeps working, with every scope.
+            auth: ``auth(request, token) -> jongo.tools.Principal | None`` for tokens kept
+                elsewhere (the app's own table, OAuth introspection).
+            dev_tools: the ``jongo_*`` tools: ``None`` offers them to a token holding
+                ``jongo:dev`` (``JONGO_MCP_TOKEN`` does), ``True`` to everyone, ``False`` never.
+            rate_limit: a cap on the endpoint per caller and address, e.g. ``"120/minute"``.
+            page_size: list page size; instructions: the server instructions for clients.
 
-        Access: under ``jongo dev``, this machine only (as ``localhost``/``127.0.0.1``). In production,
-        ``Authorization: Bearer $JONGO_MCP_TOKEN`` (16+ characters) is required; with the
-        variable unset the endpoint refuses everyone (``J420``).
+        Access: under ``jongo dev``, this machine only (as ``localhost``/``127.0.0.1``) without a
+        token. Otherwise a bearer token is required: no token, or a wrong one, is a 401 with
+        ``WWW-Authenticate`` (``J420``); a browser ``Origin`` from another site is a 403.
 
         Returns:
             The :class:`jongo.mcp.McpServer`.
 
         Example::
 
-            app.mcp(tools=[add_todo, toggle_todo])
-            # then, in the project:  claude mcp add --transport http myapp http://127.0.0.1:8000/_jongo/mcp
+            app.mcp(tokens={"NOTES_AGENT_TOKEN": {"scopes": ["notes:read", "notes:write"], "user": "agent"}},
+                    rate_limit="120/minute")
+            # then:  claude mcp add --transport http notes https://example.com/_jongo/mcp \\
+            #            --header "Authorization: Bearer ${NOTES_AGENT_TOKEN}"
         """
         from .mcp import McpServer
 
-        server = McpServer(self, tools=tools, act_as=act_as)
+        server = McpServer(self, tools=tools, act_as=act_as, tokens=tokens, auth=auth, dev_tools=dev_tools,
+                           rate_limit=rate_limit, page_size=page_size, instructions=instructions, name=name)
+        server.path = path
         self.mcp_server = server
         self.mcp_path = path
         self.router.add(Route(path, server.http, methods=("GET", "POST", "DELETE"), name="_jongo_mcp",
@@ -964,15 +1368,19 @@ class Jongo:
 
     def agent(self, name: str, *, instructions: str, tools=(), model=None, handoffs=(), max_steps: int = 8,
               token_budget: int | None = None, description: str = "", output=None,
-              max_output_tokens: int = 16000):
+              max_output_tokens: int = 16000, scopes=None, read_only: bool = False, approve=None,
+              needs_approval=None, max_tool_calls: int = 32, cost_budget: float | None = None,
+              time_budget: float | None = None, rate_limit=None):
         """Declare an agent that runs inside the app, with ``@server`` functions as its tools.
 
         Parameters:
             name: letters, digits and underscores; it names the agent as a tool and in results.
             instructions: the system prompt.
-            tools: ``@server`` functions (the objects, or their names) and other agents or
-                swarms. A tool call is validated and authorised exactly as a call from the
-                browser is; an agent in the list becomes a tool that takes ``input``.
+            tools: the allowlist: ``@app.tool`` and ``@server`` functions (the objects, or
+                their names) and other agents or swarms. A tool call goes through the pipeline
+                an MCP or CLI call goes through (scopes, guards, rate limit, typed arguments,
+                time and output limits, the audit log); an agent in the list becomes a tool
+                that takes ``input``.
             model: ``"claude-opus-5-5"``, ``"openai/gpt-5.6-terra"``, ``"ollama/llama3"``,
                 ``"<registered provider>/<id>"``, or a provider object. ``None`` reads
                 ``JONGO_AGENT_MODEL``; with neither, a run raises ``J431``.
@@ -987,6 +1395,19 @@ class Jongo:
                 ``TypedDict``...). The answer is parsed as JSON and checked as a ``@server``
                 argument is; ``result.output`` is then data, not text.
             max_output_tokens: the cap on one model reply.
+            scopes: the scopes its tool calls hold. ``None``: those its ``@app.tool`` tools
+                need. A run started by an MCP client holds no scope the client doesn't.
+            read_only: refuse (``J430``) any tool that isn't ``@app.tool(read_only=True)``.
+            approve: ``fn(call) -> True`` asked before a call that needs approval runs;
+                ``call`` has ``agent``, ``tool``, ``arguments`` (validated), ``destructive``
+                and ``user``. Anything but ``True`` refuses it (``J476``, told to the model).
+            needs_approval: ``"destructive"`` (the default when ``approve`` is given),
+                ``"all"``, or a list of tool names.
+            max_tool_calls: the most tool calls one run makes.
+            cost_budget: the most dollars a run and everything under it may spend, priced
+                from ``app.agent_prices``.
+            time_budget: the most seconds a run may take, model calls included.
+            rate_limit: runs per user (or address), e.g. ``"10/minute"``.
 
         Returns:
             The :class:`jongo.agents.Agent`. ``agent.run(input, request=request)`` runs it.
@@ -1005,21 +1426,26 @@ class Jongo:
 
         return Agent(self, name, instructions=instructions, tools=tools, model=model, handoffs=handoffs,
                      max_steps=max_steps, token_budget=token_budget, description=description, output=output,
-                     max_output_tokens=max_output_tokens)
+                     max_output_tokens=max_output_tokens, scopes=scopes, read_only=read_only, approve=approve,
+                     needs_approval=needs_approval, max_tool_calls=max_tool_calls, cost_budget=cost_budget,
+                     time_budget=time_budget, rate_limit=rate_limit)
 
     def swarm(self, name: str, shape: str | None = None, *, token_budget: int | None = None, concurrency: int = 4,
-              description: str = "", **options):
+              description: str = "", cost_budget: float | None = None, time_budget: float | None = None,
+              max_tool_calls: int | None = None, **options):
         """Declare a swarm: several agents on one job, under one token budget and a concurrency cap.
 
         Parameters:
             name: as for :meth:`agent`.
-            shape: optional. ``"map"``, ``"parallel"``, ``"vote"``, ``"refine"`` or
-                ``"orchestrate"``, with that method's agents as keyword arguments, makes
+            shape: optional. ``"map"``, ``"parallel"``, ``"vote"``, ``"refine"``,
+                ``"orchestrate"`` or ``"route"``, with that method's agents as keyword arguments, makes
                 the swarm one callable: ``swarm.run(input)``, a tool for an agent, a tool
                 for ``app.mcp(tools=[swarm])``. Without it, call the methods yourself.
             token_budget: the most tokens one call of the swarm may use, across every
                 worker, every agent they call, and the reduce/judge/critic steps.
             concurrency: how many workers run at once (at most 16).
+            cost_budget, time_budget, max_tool_calls: bounds on the whole call, shared by
+                every worker as ``token_budget`` is (see :meth:`agent`).
             description: what the swarm is for, when it is offered as a tool.
 
         Returns:
@@ -1036,7 +1462,39 @@ class Jongo:
         from .agents import Swarm
 
         return Swarm(self, name, shape, token_budget=token_budget, concurrency=concurrency,
-                     description=description, **options)
+                     description=description, cost_budget=cost_budget, time_budget=time_budget,
+                     max_tool_calls=max_tool_calls, **options)
+
+    def tool_schemas(self, tools=None, *, format: str = "anthropic", scopes=None) -> list[dict]:
+        """The app's tools for a model loop you run with your own SDK client.
+
+        ``format`` is ``"anthropic"``, ``"openai"`` or ``"mcp"``. See
+        :func:`jongo.agents.tool_schemas`; run what the model asks for with
+        :meth:`execute_tool_call`.
+
+        Example::
+
+            tools = app.tool_schemas(format="openai")
+        """
+        from .agents import tool_schemas
+
+        return tool_schemas(self, tools, format=format, scopes=scopes)
+
+    def execute_tool_call(self, call, *, tools=None, user=None, request=None, scopes=None, approve=None,
+                          needs_approval=None, format: str | None = None) -> dict:
+        """Run one tool call from your own model loop through the checks every tool call gets.
+
+        Returns the provider's tool-result shape; never raises for what the model did. See
+        :func:`jongo.agents.execute_tool_call`.
+
+        Example::
+
+            result = app.execute_tool_call(block, user=request.user)   # an Anthropic tool_use block
+        """
+        from .agents import execute_tool_call
+
+        return execute_tool_call(self, call, tools=tools, user=user, request=request, scopes=scopes,
+                                 approve=approve, needs_approval=needs_approval, format=format)
 
     def agent_provider(self, name: str, provider):
         """Register a model provider under ``name``; agents then use ``model="name/model-id"``.

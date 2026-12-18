@@ -14,7 +14,8 @@ request — no I/O, no formatting until someone asks.
 
 What is never recorded: query strings (they carry tokens), headers, cookies, bodies,
 form values, SQL parameters, the database URL. Error messages are redacted of
-``scheme://user:password@`` credentials and truncated.
+``scheme://user:password@`` credentials, ``Authorization`` header values, bearer tokens and
+``api_key=``/``token=``/``secret=``/``password=``/``signature=`` parameters, and truncated.
 """
 from __future__ import annotations
 
@@ -29,25 +30,32 @@ from .errors import CATALOGUE, app_location, classify, short_traceback
 
 __all__ = ["Monitor", "status"]
 
-_CREDENTIALS = re.compile(r"(://[^:/@\s]*:)[^@\s]*@")
-_CUT_CREDENTIAL = re.compile(r"(://[^:/@\s]*:)[^@\s]*$")  # one whose "@" fell past the cut
+_CUT_CREDENTIAL = re.compile(r"(://[^:/@\s]*:)[^@\s/]*$")  # one whose "@" fell past the cut (linear: no "/")
 _MAX_MESSAGE = 300
 _MAX_PATH = 200
 
 
 def redact(text: str, limit: int = _MAX_MESSAGE) -> str:
-    """``text`` with ``scheme://user:password@`` passwords masked, cut to ``limit`` characters.
+    """``text`` with credentials masked, cut to ``limit`` characters.
+
+    Masked: ``scheme://user:password@`` passwords, ``Authorization: <scheme> <value>`` (and a
+    bare ``Bearer <value>``), and the values of ``api_key=``, ``token=``, ``secret=``,
+    ``password=``, ``signature=`` and similar parameters.
 
     The text is cut *before* the pattern runs: on a long message made of many ``://`` and
     no ``@`` the substitution is quadratic, and error messages can carry request data (one
     request could otherwise cost seconds of CPU). A credential the cut runs through is
     masked to the end, so no part of its password shows.
     """
+    from .guard import REDACTOR
+
     window = max(limit, 1) * 4  # enough that a credential near the shown part is seen whole
     cut = len(text) > window
     if cut:
-        text = text[:window]
-    text = _CREDENTIALS.sub(r"\1***@", text)
+        text = text[:window + REDACTOR.longest()]
+    # The guard's redactor: registered secrets (app.secret) by value, then credential patterns
+    # (scheme://user:pass@, Authorization values, bearer tokens, api_key=/token=/... parameters).
+    text = REDACTOR.scrub(text)
     if cut:
         text = _CUT_CREDENTIAL.sub(r"\1***", text)
     return text if len(text) <= limit else text[: limit - 1] + "…"

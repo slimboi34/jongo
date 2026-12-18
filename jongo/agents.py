@@ -58,8 +58,8 @@ from typing import Any
 
 from .errors import JongoError, classify, hint_for
 
-__all__ = ["Agent", "Swarm", "RunResult", "ModelReply", "AnthropicProvider", "OpenAIProvider",
-           "MAX_DEPTH", "MAX_CONCURRENCY", "MAX_ITEMS", "MAX_TOOL_RESULT", "MAX_RESPONSE"]
+__all__ = ["Agent", "Swarm", "AgentTool", "RunResult", "ModelReply", "AnthropicProvider", "OpenAIProvider",
+           "tool_schemas", "execute_tool_call", "MAX_DEPTH", "MAX_CONCURRENCY", "MAX_ITEMS", "MAX_TOOL_RESULT", "MAX_RESPONSE"]
 
 #: How deep agents-as-tools (and swarms-as-tools) may nest. The run you start is depth 1.
 MAX_DEPTH = 4
@@ -72,7 +72,7 @@ MAX_TOOL_RESULT = 20_000
 #: The largest provider response read, in bytes.
 MAX_RESPONSE = 4 * 1024 * 1024
 
-ANTHROPIC_VERSION = "2026-10-21"
+ANTHROPIC_VERSION = "2023-06-01"
 
 _NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,39}\Z")
 _STATUSES = ("completed", "step_limit", "budget_exhausted", "failed")
@@ -185,16 +185,35 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _read_capped(stream, deadline: float) -> bytes:
+    """At most ``MAX_RESPONSE + 1`` bytes, read in pieces so a server that drips them can't outlast ``deadline``."""
+    chunks, size = [], 0
+    while size <= MAX_RESPONSE:
+        if time.perf_counter() > deadline:
+            raise TimeoutError("the response took longer than the timeout to arrive")
+        chunk = stream.read(min(65536, MAX_RESPONSE + 1 - size))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        size += len(chunk)
+    return b"".join(chunks)
+
+
 def _http_post(url: str, headers: dict, body: bytes, timeout: float) -> tuple[int, dict, bytes]:
-    """POST and return ``(status, headers, body)``; the one place this module touches the network."""
+    """POST and return ``(status, headers, body)``; the one place this module touches the network.
+
+    ``timeout`` bounds the whole exchange, not only each socket read; at most
+    :data:`MAX_RESPONSE` + 1 bytes are read; redirects are never followed.
+    """
+    deadline = time.perf_counter() + timeout
     request = urllib.request.Request(url, data=body, headers=headers, method="POST")
     opener = urllib.request.build_opener(_NoRedirect)
     try:
         with opener.open(request, timeout=timeout) as response:
-            return response.status, dict(response.headers.items()), response.read(MAX_RESPONSE + 1)
+            return response.status, dict(response.headers.items()), _read_capped(response, deadline)
     except urllib.error.HTTPError as exc:
         try:
-            return exc.code, dict(exc.headers.items() if exc.headers else {}), exc.read(MAX_RESPONSE + 1)
+            return exc.code, dict(exc.headers.items() if exc.headers else {}), _read_capped(exc, deadline)
         finally:
             exc.close()
 
@@ -218,25 +237,50 @@ class _HttpProvider:
         self.extra_body = dict(extra_body or {})
         self.extra_headers = dict(extra_headers or {})
 
+    def __repr__(self):
+        # never the key, the headers or the body extras: only where it talks to
+        return f"<{type(self).__name__} {self._shown_base()}>"
+
     def _base(self) -> str:
         return (self.base_url or (os.environ.get(self.base_env) or "").strip() or self.default_base).rstrip("/")
+
+    def _shown_base(self) -> str:
+        """The base URL as it may be shown: no user, password, query or fragment."""
+        try:
+            parts = urllib.parse.urlsplit(self._base())
+            host = parts.hostname or ""
+            if ":" in host:
+                host = f"[{host}]"
+            port = f":{parts.port}" if parts.port else ""
+            return f"{parts.scheme}://{host}{port}{parts.path}"
+        except ValueError:
+            return "(a base URL that can't be read)"
 
     def _key(self) -> str | None:
         for name in self.key_env:
             value = (os.environ.get(name) or "").strip()
             if value:
+                _register_secret(name, value)
                 return value
         return None
 
     def _is_local(self) -> bool:
-        return (urllib.parse.urlsplit(self._base()).hostname or "") in _LOCAL_HOSTS
+        return _is_loopback(urllib.parse.urlsplit(self._base()).hostname or "")
 
     def check(self) -> None:
         """Raise ``J432`` when a call could not be made: no key, or a key that would travel in the clear."""
-        base = urllib.parse.urlsplit(self._base())
-        if base.scheme not in ("http", "https") or not base.hostname:
-            raise JongoError(f"{self.label}: the base URL {self._base()!r} isn't an http(s) URL", code="J432",
+        try:
+            base = urllib.parse.urlsplit(self._base())
+            base.port  # noqa: B018 - a port that isn't a number raises here
+        except ValueError:
+            base = None
+        if base is None or base.scheme not in ("http", "https") or not base.hostname:
+            raise JongoError(f"{self.label}: the base URL {self._shown_base()!r} isn't an http(s) URL", code="J432",
                              hint=f"set {self.base_env or 'base_url'} to something like {self.default_base}")
+        if base.username is not None or base.password is not None:
+            raise JongoError(f"{self.label}: the base URL carries a user name or password", code="J432",
+                             hint="take the credentials out of the URL; the key goes in the environment variable "
+                                  f"{self.key_env[0] if self.key_env else ''}")
         if self._is_local():
             return
         if self._key() is None:
@@ -246,26 +290,34 @@ class _HttpProvider:
             raise JongoError(f"{self.label}: refusing to send an API key over plain http to {base.hostname}",
                              code="J432", hint="use an https:// base URL (plain http is for localhost only)")
 
-    def _post(self, path: str, headers: dict, payload: dict) -> dict:
+    def _post(self, path: str, headers: dict, payload: dict, *, timeout: float | None = None) -> dict:
         self.check()
         key = self._key()
         body = json.dumps({**payload, **self.extra_body}).encode()
         headers = {"Content-Type": "application/json", "Accept": "application/json", **headers, **self.extra_headers}
         url = self._base() + path
+        # the run's time budget, when it has one, bounds every attempt and every wait between them
+        deadline = time.perf_counter() + (min(self.timeout, timeout) if timeout is not None else self.timeout
+                                          * (self.retries + 1) + 8 * self.retries)
         attempt = 0
         while True:
+            left = deadline - time.perf_counter()
             try:
-                status, reply_headers, raw = _http_post(url, headers, body, self.timeout)
+                if left <= 0:
+                    raise TimeoutError("the time allowed for the call ran out")
+                status, reply_headers, raw = _http_post(url, headers, body, min(self.timeout, left))
             except Exception as exc:  # timeout, refused connection, DNS, TLS
                 reason = getattr(exc, "reason", None) or exc
                 raise JongoError(f"{self.label}: the request did not complete "
                                  f"({type(reason).__name__}: {_scrub(str(reason), key)[:200]})", code="J433",
-                                 hint=f"check the network and the base URL ({self._base()}); a slow model may "
+                                 hint=f"check the network and the base URL ({self._shown_base()}); a slow model may "
                                       f"need a longer timeout than {self.timeout:g}s") from None
             if (status == 429 or status >= 500) and attempt < self.retries:
-                attempt += 1
-                _sleep(_retry_delay(reply_headers, attempt))
-                continue
+                wait = _retry_delay(reply_headers, attempt + 1)
+                if time.perf_counter() + wait < deadline:
+                    attempt += 1
+                    _sleep(wait)
+                    continue
             break
         if len(raw) > MAX_RESPONSE:
             raise JongoError(f"{self.label}: the response is larger than {MAX_RESPONSE} bytes", code="J433",
@@ -282,7 +334,34 @@ class _HttpProvider:
 
 
 def _scrub(text: str, secret: str | None) -> str:
-    return text.replace(secret, "***") if secret else text
+    """Text from a provider, safe to show: the key (in any encoding the redactor knows) and credential-shaped text masked."""
+    from .monitor import redact
+
+    if secret:
+        text = text.replace(secret, "***")
+    return redact(text, 2000)
+
+
+def _register_secret(name: str, value: str) -> None:
+    """Teach the redactor the key, so logs, errors and tool output mask it wherever it turns up."""
+    try:
+        from .guard import REDACTOR
+
+        REDACTOR.add(name, value)
+    except Exception:  # noqa: BLE001 - redaction is a second line; the key is never put in text anyway
+        pass
+
+
+def _is_loopback(host: str) -> bool:
+    """``localhost``, 127.0.0.0/8 or ::1: where plain http (and no key) is acceptable."""
+    import ipaddress
+
+    if host.rstrip(".").lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def _retry_delay(headers: dict, attempt: int) -> float:
@@ -344,7 +423,7 @@ class AnthropicProvider(_HttpProvider):
     def complete(self, request: dict) -> ModelReply:
         headers = {"anthropic-version": ANTHROPIC_VERSION}
         if (os.environ.get("ANTHROPIC_API_KEY") or "").strip():
-            headers["x-api-key"] = os.environ["ANTHROPIC_API_KEY"].strip()
+            headers["x-api-key"] = self._key()
         elif self._key():
             headers["Authorization"] = f"Bearer {self._key()}"
         payload: dict[str, Any] = {"model": request["model"], "max_tokens": request["max_tokens"],
@@ -354,7 +433,7 @@ class AnthropicProvider(_HttpProvider):
         if request.get("tools"):
             payload["tools"] = [{"name": t["name"], "description": t["description"],
                                  "input_schema": t["input_schema"]} for t in request["tools"]]
-        data = self._post("/v1/messages", headers, payload)
+        data = self._post("/v1/messages", headers, payload, timeout=request.get("timeout"))
         blocks = data.get("content") if isinstance(data.get("content"), list) else []
         stop_reason = data.get("stop_reason")
         text = "".join(b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text")
@@ -459,7 +538,7 @@ class OpenAIProvider(_HttpProvider):
             payload["tools"] = [{"type": "function", "function": {
                 "name": t["name"], "description": t["description"], "parameters": t["input_schema"]}}
                 for t in request["tools"]]
-        data = self._post("/chat/completions", headers, payload)
+        data = self._post("/chat/completions", headers, payload, timeout=request.get("timeout"))
         choices = data.get("choices")
         choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else None
         message = choice.get("message") if choice else None
@@ -493,6 +572,12 @@ class _CallableProvider:
         self.complete = fn
 
 
+def _openrouter() -> OpenAIProvider:
+    provider = OpenAIProvider(base_url="https://openrouter.ai/api/v1", key_env="OPENROUTER_API_KEY")
+    provider.label = "OpenRouter"
+    return provider
+
+
 def _ollama() -> OpenAIProvider:
     host = (os.environ.get("OLLAMA_HOST") or "http://localhost:11434").strip().rstrip("/")
     if "://" not in host:
@@ -503,7 +588,7 @@ def _ollama() -> OpenAIProvider:
 
 
 #: The providers every app has, by model-string prefix.
-_BUILTIN = {"anthropic": AnthropicProvider, "openai": OpenAIProvider, "ollama": _ollama}
+_BUILTIN = {"anthropic": AnthropicProvider, "openai": OpenAIProvider, "ollama": _ollama, "openrouter": _openrouter}
 #: Bare model ids that pick a provider without a prefix.
 _BARE = (("claude-", "anthropic"), ("gpt-", "openai"))
 
@@ -566,11 +651,22 @@ def _builtin(app, name: str):
 
 
 class _Budget:
-    """A token allowance shared by every thread of one run tree."""
+    """What one run tree may spend, shared by every thread under it: tokens, dollars, seconds, tool calls.
 
-    def __init__(self, limit: int | None):
-        self.limit = limit
+    Tokens are reserved before a model call (its ``max_tokens``) and settled after, so workers
+    running at once can't all spend the same remainder.
+    """
+
+    def __init__(self, tokens: int | None = None, *, cost: float | None = None, seconds: float | None = None,
+                 tool_calls: int | None = None):
+        self.limit = tokens
         self.spent = 0
+        self.reserved = 0
+        self.cost_limit = cost
+        self.cost = 0.0
+        self.deadline = time.perf_counter() + seconds if seconds is not None else None
+        self.tool_limit = tool_calls
+        self.tools = 0
         self.lock = threading.Lock()
 
 
@@ -580,17 +676,26 @@ class _Tally:
     def __init__(self):
         self.lock = threading.Lock()
         self.runs = self.steps = self.tool_calls = self.input_tokens = self.output_tokens = 0
+        self.cost = 0.0
+        self.priced = False   # cost_usd is reported once the app has prices
 
     def usage(self) -> dict:
         return {"runs": self.runs, "steps": self.steps, "tool_calls": self.tool_calls,
                 "input_tokens": self.input_tokens, "output_tokens": self.output_tokens,
-                "tree_tokens": self.input_tokens + self.output_tokens}
+                "tree_tokens": self.input_tokens + self.output_tokens,
+                **({"cost_usd": round(self.cost, 6)} if self.priced else {})}
 
 
 class _Context:
-    """Where a run is: who it acts as, the budgets above it, how deep it is, who is counting."""
+    """Where a run is: who it acts as, the budgets above it, how deep it is, who is counting.
 
-    def __init__(self, app, request, *, budgets=(), tallies=(), depth=0, on_step=None, cancel=None):
+    ``ceiling`` is the most the caller holds (None: every scope, for a run the app's own code
+    starts); every agent's tools run with the agent's scopes cut down to it, so a run started
+    by an MCP client never does more than that client may.
+    """
+
+    def __init__(self, app, request, *, budgets=(), tallies=(), depth=0, on_step=None, cancel=None,
+                 ceiling=None, surface: str = "http"):
         self.app = app
         self.request = request
         self.budgets = budgets
@@ -598,39 +703,97 @@ class _Context:
         self.depth = depth
         self.on_step = on_step
         self.cancel = cancel
+        self.ceiling = ceiling
+        self.surface = surface
 
-    def enter(self, token_budget=None, *, deeper: bool = True, cancel=None) -> "_Context":
-        budgets = self.budgets + ((_Budget(token_budget),) if token_budget is not None else ())
-        return _Context(self.app, self.request, budgets=budgets, tallies=self.tallies + (_Tally(),),
+    def enter(self, token_budget=None, *, deeper: bool = True, cancel=None, cost=None, seconds=None,
+              tool_calls=None) -> "_Context":
+        budgets = self.budgets
+        tally = _Tally()
+        tally.priced = bool(getattr(self.app, "agent_prices", None))
+        if any(v is not None for v in (token_budget, cost, seconds, tool_calls)):
+            budgets = budgets + (_Budget(token_budget, cost=cost, seconds=seconds, tool_calls=tool_calls),)
+        return _Context(self.app, self.request, budgets=budgets, tallies=self.tallies + (tally,),
                         depth=self.depth + (1 if deeper else 0), on_step=self.on_step,
-                        cancel=cancel if cancel is not None else self.cancel)
+                        cancel=cancel if cancel is not None else self.cancel, ceiling=self.ceiling,
+                        surface=self.surface)
 
     @property
     def tally(self) -> _Tally:
         return self.tallies[-1]
 
-    def count(self, field: str, amount: int = 1) -> None:
+    def count(self, field: str, amount=1) -> None:
         for tally in self.tallies:
             with tally.lock:
                 setattr(tally, field, getattr(tally, field) + amount)
 
-    def spend(self, tokens_in: int, tokens_out: int) -> None:
+    def reserve(self, tokens: int) -> None:
         for budget in self.budgets:
             with budget.lock:
+                budget.reserved += tokens
+
+    def spend(self, tokens_in: int, tokens_out: int, cost: float = 0.0, *, reserved: int = 0) -> None:
+        for budget in self.budgets:
+            with budget.lock:
+                budget.reserved -= reserved
                 budget.spent += tokens_in + tokens_out
+                budget.cost += cost
         self.count("input_tokens", tokens_in)
         self.count("output_tokens", tokens_out)
+        if cost:
+            self.count("cost", cost)
 
     def remaining(self) -> int | None:
-        left = [b.limit - b.spent for b in self.budgets if b.limit is not None]
+        left = [b.limit - b.spent - b.reserved for b in self.budgets if b.limit is not None]
         return min(left) if left else None
 
-    def exhausted(self) -> bool:
+    def seconds_left(self) -> float | None:
+        now = time.perf_counter()
+        left = [b.deadline - now for b in self.budgets if b.deadline is not None]
+        return min(left) if left else None
+
+    def exhausted(self) -> str | None:
+        """Which bound is used up (``"tokens"``, ``"cost"``, ``"time"``), or None."""
         left = self.remaining()
-        return left is not None and left <= 0
+        if left is not None and left <= 0:
+            return "tokens"
+        if any(b.cost_limit is not None and b.cost >= b.cost_limit for b in self.budgets):
+            return "cost"
+        seconds = self.seconds_left()
+        if seconds is not None and seconds <= 0:
+            return "time"
+        return None
+
+    def needs_prices(self) -> bool:
+        return any(b.cost_limit is not None for b in self.budgets)
+
+    def take_tool_call(self) -> bool:
+        """Count one tool call against every tool-call cap above; False (nothing counted) if one is full."""
+        capped = [b for b in self.budgets if b.tool_limit is not None]
+        for budget in capped:
+            budget.lock.acquire()
+        try:
+            if any(b.tools >= b.tool_limit for b in capped):
+                return False
+            for budget in capped:
+                budget.tools += 1
+            return True
+        finally:
+            for budget in capped:
+                budget.lock.release()
 
     def cancelled(self) -> bool:
         return self.cancel is not None and self.cancel.is_set()
+
+    def principal_for(self, agent):
+        """The principal ``agent``'s tool calls run as: its scopes, cut down to the caller's."""
+        from .tools import Principal
+
+        scopes = set(agent.scopes)
+        if self.ceiling is not None:
+            scopes = set(self.ceiling) if "*" in scopes else {
+                s for s in scopes if "*" in self.ceiling or s in self.ceiling}
+        return Principal(f"agent:{agent.name}", scopes, user=getattr(self.request, "user", None), kind="agent")
 
     def emit(self, step: dict) -> None:
         if self.on_step is None:
@@ -641,25 +804,35 @@ class _Context:
             _log().warning("on_step raised %s; the run continues", type(exc).__name__)
 
 
+def _ceiling(principal) -> frozenset | None:
+    """The scopes a caller holds, as a ceiling for the agents it starts (None: no ceiling)."""
+    if principal is None:
+        return None
+    scopes = frozenset(getattr(principal, "scopes", ()) or ())
+    return None if "*" in scopes else scopes
+
+
 def _stand_in_request(app, user):
     """A request for a run nobody's browser started: this machine, acting as ``user``."""
-    from .http import Request
-    from .mcp import _local_environ
+    from .tools import local_request
 
-    request = Request(_local_environ("POST", "/_jongo/agent"), app)
-    app._load_session(request)
+    request = local_request(app, "POST", "/_jongo/agent")
     request.user = user
     return request
 
 
-def _root_context(app, user, request, on_step, what: str) -> _Context:
+def _root_context(app, user, request, on_step, what: str, *, principal=None, surface: str | None = None) -> _Context:
     if user is not None and request is not None:
         raise JongoError(f"{what}: pass user= or request=, not both", code="J430",
                          hint="request= runs as request.user; user= runs as that user with no browser request")
     if on_step is not None and not callable(on_step):
         raise JongoError(f"{what}: on_step= must be a function taking one step dict", code="J430",
                          hint="e.g. on_step=lambda step: broadcast('job:7', step)")
-    return _Context(app, request if request is not None else _stand_in_request(app, user), on_step=on_step)
+    if request is None:
+        from .tools import resolve_user
+
+        request = _stand_in_request(app, resolve_user(user))
+    return _Context(app, request, on_step=on_step, ceiling=_ceiling(principal), surface=surface or "http")
 
 
 def _error(code: str, message: str, hint: str | None = None) -> dict:
@@ -668,15 +841,18 @@ def _error(code: str, message: str, hint: str | None = None) -> dict:
 
 def _exception_error(app, exc: BaseException, fallback: str) -> dict:
     """An exception as ``{code, message, hint}``, saying no more than a browser would be told."""
+    from .monitor import redact
+
     if isinstance(exc, JongoError):
         code, hint = classify(exc)
-        return _error(code if code != "J000" else fallback, getattr(exc, "message", None) or str(exc), hint)
+        return _error(code if code != "J000" else fallback, redact(getattr(exc, "message", None) or str(exc), 2000),
+                      hint)
     try:
         app.monitor.record_error(exc, rid=None, method="AGENT", path="/_jongo/agent", root=app.root)
     except Exception:
         pass
     detail = app._status_open()
-    return _error(fallback, f"{type(exc).__name__}: {exc}" if detail else "Server error")
+    return _error(fallback, redact(f"{type(exc).__name__}: {exc}", 2000) if detail else "Server error")
 
 
 # ------------------------------------------------------------------------- declarations --
@@ -698,50 +874,149 @@ def _positive(what: str, value, *, optional: bool = False):
     return value
 
 
-def _resolve_tool(app, owner: str, tool):
-    """A ``tools=`` entry as a ``@server`` function, an Agent or a Swarm; anything else is ``J430``."""
-    from .rpc import SERVER_FUNCTIONS, ServerFunction
+def _seconds(what: str, value, *, money: bool = False):
+    """A positive number (seconds, or dollars with ``money``), or None."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not value > 0 or value != value \
+            or value == float("inf"):
+        raise JongoError(f"{what} must be a number above 0, got {value!r}", code="J430",
+                         hint=f"e.g. {what.split('=')[0].split()[-1]}={'0.50' if money else '60'}")
+    return float(value)
 
-    if isinstance(tool, (ServerFunction, Agent, Swarm)):
-        if not isinstance(tool, ServerFunction) and tool.app is not app:
+
+def _resolve_tool(app, owner: str, tool):
+    """A ``tools=`` entry as a Tool (``@app.tool``), a ``@server`` function, an Agent or a Swarm.
+
+    Anything else is ``J430``. A name is looked up among the app's tools, then its agents and
+    swarms, then the ``@server`` functions.
+    """
+    from .rpc import SERVER_FUNCTIONS, ServerFunction
+    from .tools import Tool
+
+    def own(found):
+        if isinstance(found, ServerFunction) and found.tool is not None and found.tool.app is app:
+            found = found.tool
+        if isinstance(found, Tool):
+            if found.app is not app:
+                raise JongoError(f"agent {owner!r}: tool {found.name!r} belongs to another app", code="J430",
+                                 hint="declare both on the same Jongo app")
+            if "agent" not in found.surfaces:
+                raise JongoError(f"agent {owner!r}: tool {found.name!r} isn't offered to agents "
+                                 f"(surfaces={list(found.surfaces)})", code="J430",
+                                 hint='add "agent" to its surfaces=, or leave surfaces= out')
+        return found
+
+    if isinstance(tool, (ServerFunction, Tool)):
+        return own(tool)
+    if isinstance(tool, (Agent, Swarm)):
+        if tool.app is not app:
             raise JongoError(f"agent {owner!r}: {tool.kind} {tool.name!r} belongs to another app", code="J430",
                              hint="declare both on the same Jongo app")
         return tool
-    by_name: dict[str, Any] = {**getattr(app, "swarms", {}), **getattr(app, "agents", {})}
+    marked = getattr(tool, "tool", None)
+    if callable(tool) and isinstance(marked, Tool) and marked.fn is getattr(tool, "fn", tool):
+        return own(marked)
+    by_name: dict[str, Any] = {}
     for fn in SERVER_FUNCTIONS.values():
         by_name.setdefault(fn.fn.__name__, fn)
         by_name.setdefault(fn.id, fn)
+    by_name.update({**getattr(app, "swarms", {}), **getattr(app, "agents", {})})
+    by_name.update(getattr(app, "tools", {}))
     if isinstance(tool, str):
         if tool in by_name:
-            return by_name[tool]
+            return own(by_name[tool])
         close = difflib.get_close_matches(tool, list(by_name), n=1)
-        raise JongoError(f"agent {owner!r}: no @server function or agent named {tool!r}", code="J430",
+        raise JongoError(f"agent {owner!r}: no tool, @server function or agent named {tool!r}", code="J430",
                          hint=(f"did you mean {close[0]!r}? " if close else "")
-                              + "a tool is a @server function (decorate it, and define it before the agent) "
-                                "or an agent declared with app.agent()")
+                              + "a tool is an @app.tool or @server function (decorate it, and define it before "
+                                "the agent) or an agent declared with app.agent()")
     name = getattr(tool, "__name__", None)
-    registered = name is not None and isinstance(by_name.get(name), ServerFunction)
+    registered = name is not None and isinstance(by_name.get(name), (ServerFunction, Tool))
     raise JongoError(
-        f"agent {owner!r}: tools= takes @server functions and agents; got "
+        f"agent {owner!r}: tools= takes @app.tool and @server functions and agents; got "
         + (f"the plain function {name}()" if callable(tool) and name else type(tool).__name__), code="J430",
-        hint=(f"did you mean the @server function {name}? Pass the decorated function itself"
+        hint=(f"did you mean the {'@server' if isinstance(by_name.get(name), ServerFunction) else '@app.tool'} "
+              f"function {name}? Pass the decorated function itself"
               if registered and callable(tool)
-              else "decorate it with @server: an agent's tool call goes through the same checks as a browser's"))
+              else "decorate it with @app.tool or @server: an agent's tool call goes through the same checks as "
+                   "any other caller's"))
 
 
-class Agent:
+_APPROVAL = ("destructive", "all")
+
+
+class _ToolCaller:
+    """What an agent and a bring-your-own-client caller share: approval and the one tool pipeline."""
+
+    def _needs_approval(self, tool_name: str, target) -> bool:
+        rule = self.needs_approval
+        if rule is None:
+            return False
+        if rule == "all":
+            return True
+        if rule == "destructive":
+            return bool(getattr(target, "is_destructive", True))
+        return tool_name in rule
+
+    def _run_app_tool(self, name: str, tool, arguments: dict, context: _Context) -> tuple[str, str | None]:
+        from .mcp import _wrap_untrusted
+        from .tools import ToolContext, run_tool
+
+        principal = context.principal_for(self)
+        detail = self.app._status_open()
+        if self._needs_approval(name, tool):
+            checked = run_tool(self.app, tool, arguments, request=context.request, principal=principal,
+                               surface="agent", dry_run=True, detail=detail)
+            if not checked.ok:
+                return _error_text(checked.error, name, checked.untrusted), checked.error.get("code")
+            refused = self._approval(name, tool, checked.value, context)
+            if refused:
+                return refused, "J476"
+        ctx = ToolContext(surface="agent", request=context.request, principal=principal)
+        ctx.transport = context.surface
+        outcome = run_tool(self.app, tool, arguments, request=context.request, principal=principal, surface="agent",
+                           ctx=ctx, detail=detail)
+        if not outcome.ok:
+            return _error_text(outcome.error, name, outcome.untrusted), outcome.error.get("code") or "J407"
+        value = outcome.value
+        text = _clip(value if isinstance(value, str) else json.dumps(value, default=str, ensure_ascii=False))
+        return (_wrap_untrusted(name, text) if outcome.untrusted else text), None
+
+    def _approval(self, name: str, target, arguments, context: _Context) -> str | None:
+        """None when the call may go ahead; otherwise the text the model gets (``J476``)."""
+        if not self._needs_approval(name, target):
+            return None
+        call = {"agent": self.name, "tool": name, "arguments": arguments,
+                "destructive": bool(getattr(target, "is_destructive", True)),
+                "user": getattr(context.request, "user", None)}
+        try:
+            verdict = self.approve(call)
+        except Exception as exc:  # noqa: BLE001 - a broken hook refuses, it never lets a call through
+            _log().warning("approve= of agent %s raised %s; the call is refused", self.name, type(exc).__name__)
+            verdict = False
+        if verdict is True:
+            return None
+        reason = verdict if isinstance(verdict, str) and verdict.strip() else "it was not approved"
+        return f"[J476] {name} was not run: {reason[:500]}. Don't try it again in this run."
+
+
+class Agent(_ToolCaller):
     """A model, its instructions and the tools it may call. Declare one with ``app.agent()``.
 
     Attributes: ``name``, ``instructions``, ``description``, ``model``, ``tools`` (the
-    resolved ``@server`` functions, agents and swarms), ``handoffs``, ``max_steps``,
-    ``token_budget``, ``max_output_tokens``, ``output``.
+    resolved tools, ``@server`` functions, agents and swarms), ``handoffs``, ``scopes``,
+    ``read_only``, ``max_steps``, ``max_tool_calls``, ``token_budget``, ``cost_budget``,
+    ``time_budget``, ``rate_limit``, ``max_output_tokens``, ``output``.
     """
 
     kind = "agent"
 
     def __init__(self, app, name: str, *, instructions: str, tools=(), model=None, handoffs=(),
                  max_steps: int = 8, token_budget: int | None = None, description: str = "", output=None,
-                 max_output_tokens: int = 16000):
+                 max_output_tokens: int = 16000, scopes=None, read_only: bool = False, approve=None,
+                 needs_approval=None, max_tool_calls: int = 32, cost_budget: float | None = None,
+                 time_budget: float | None = None, rate_limit=None):
         self.app = app
         self.name = _check_name("agent", name)
         if name in app.agents or name in app.swarms:
@@ -756,8 +1031,17 @@ class Agent:
             _as_provider(model, f"agent {name!r}: model=")
         self.model = model
         self.max_steps = _positive(f"agent {name!r}: max_steps", max_steps)
+        self.max_tool_calls = _positive(f"agent {name!r}: max_tool_calls", max_tool_calls)
         self.token_budget = _positive(f"agent {name!r}: token_budget", token_budget, optional=True)
+        self.cost_budget = _seconds(f"agent {name!r}: cost_budget", cost_budget, money=True)
+        self.time_budget = _seconds(f"agent {name!r}: time_budget", time_budget)
         self.max_output_tokens = _positive(f"agent {name!r}: max_output_tokens", max_output_tokens)
+        from .ratelimit import parse as _parse_rate
+
+        try:
+            self.rate_limit = _parse_rate(rate_limit)
+        except JongoError as exc:
+            raise JongoError(f"agent {name!r}: rate_limit= {exc}", code="J430", hint=exc.hint) from None
         self.output = output
         self._output_schema = None
         if output is not None:
@@ -774,6 +1058,24 @@ class Agent:
             raise JongoError(f"agent {name!r}: tools= and handoffs= take lists", code="J430",
                              hint="e.g. tools=[find_order], handoffs=[billing]")
         self.tools = [_resolve_tool(app, name, tool) for tool in tools]
+        self.read_only = bool(read_only)
+        if approve is not None and not callable(approve):
+            raise JongoError(f"agent {name!r}: approve= must be a function taking the call and returning True "
+                             "to let it run", code="J430", hint="e.g. approve=lambda call: call['tool'] != 'delete_all'")
+        if needs_approval is None and approve is not None:
+            needs_approval = "destructive"
+        if needs_approval is not None:
+            if isinstance(needs_approval, str) and needs_approval not in _APPROVAL:
+                raise JongoError(f'agent {name!r}: needs_approval= is "destructive", "all" or a list of tool names, '
+                                 f"not {needs_approval!r}", code="J430", hint='e.g. needs_approval=["refund_order"]')
+            if not isinstance(needs_approval, str):
+                needs_approval = frozenset(needs_approval)
+            if approve is None:
+                raise JongoError(f"agent {name!r}: needs_approval= is set but approve= isn't, so no call that needs "
+                                 "approval could ever run", code="J430",
+                                 hint="pass approve=fn: it gets the call and returns True to let it run")
+        self.approve = approve
+        self.needs_approval = needs_approval
         self.handoffs: list = []
         for target in handoffs:
             if isinstance(target, Agent):
@@ -787,7 +1089,34 @@ class Agent:
                 raise JongoError(f"agent {name!r}: handoffs= takes agents or their names; got "
                                  f"{type(target).__name__}", code="J430",
                                  hint="e.g. handoffs=[billing] or handoffs=['billing']")
-        self._toolset()  # two tools with one name are refused now, not on the first run
+        toolset = self._toolset()  # two tools with one name are refused now, not on the first run
+        if self.read_only:
+            writes = [n for n, (kind, target, _) in toolset.items()
+                      if kind in ("tool", "agent", "swarm") and not getattr(target, "read_only", False)]
+            if writes:
+                raise JongoError(f"agent {name!r} is read_only, but {', '.join(sorted(writes))} can change data",
+                                 code="J430", hint="give it only tools marked @app.tool(read_only=True) (and "
+                                                   "read-only agents), or drop read_only=True")
+        if isinstance(needs_approval, frozenset):
+            unknown = sorted(needs_approval - set(toolset))
+            if unknown:
+                raise JongoError(f"agent {name!r}: needs_approval= names {', '.join(unknown)}, which it has no tool "
+                                 "called", code="J430", hint=f"its tools are {', '.join(toolset) or 'none'}")
+        if scopes is None:
+            derived: set = set()
+            for kind, target, _ in toolset.values():
+                if kind == "tool":
+                    derived.update(target.scopes)
+            scopes = sorted(derived)
+        elif isinstance(scopes, str):
+            scopes = [scopes]
+        if not all(isinstance(s, str) and s.strip() for s in scopes):
+            raise JongoError(f"agent {name!r}: scopes= takes a list of scope names", code="J430",
+                             hint='e.g. scopes=["notes:read"]')
+        #: The scopes its tool calls hold (cut down to the caller's when a client starts the run).
+        self.scopes = tuple(scopes)
+        #: What a client must hold to call this agent as an MCP tool (none: the ceiling does the bounding).
+        self.caller_scopes: tuple = ()
         app.agents[name] = self
 
     def __repr__(self):
@@ -796,10 +1125,14 @@ class Agent:
     # -- the tools a model is offered ------------------------------------------------------
 
     def _toolset(self, *, strict: bool = False) -> dict:
-        """``{tool name: (kind, target, spec)}``. ``strict`` refuses an undeclared handoff (``J430``)."""
-        from .mcp import tool_description, tool_names
+        """``{tool name: (kind, target, spec)}``. ``strict`` refuses an undeclared handoff (``J430``).
+
+        ``kind`` is ``"tool"`` (a :class:`jongo.tools.Tool`: an ``@app.tool``, or a ``@server``
+        function wrapped as one), ``"agent"``, ``"swarm"`` or ``"handoff"``.
+        """
+        from .mcp import tool_names
         from .rpc import ServerFunction
-        from .schema import function_schema
+        from .tools import Tool, implicit_tool
 
         out: dict[str, tuple] = {}
 
@@ -811,10 +1144,12 @@ class Agent:
 
         functions = [t for t in self.tools if isinstance(t, ServerFunction)]
         for tool_name, fn in tool_names(functions).items():
-            add(tool_name, "function", fn, {"name": tool_name, "description": tool_description(fn),
-                                            "input_schema": function_schema(fn)})
+            tool = implicit_tool(self.app, fn, tool_name)
+            add(tool_name, "tool", tool, _spec(tool))
         for tool in self.tools:
-            if not isinstance(tool, ServerFunction):
+            if isinstance(tool, Tool):
+                add(tool.name, "tool", tool, _spec(tool))
+            elif not isinstance(tool, ServerFunction):
                 add(tool.name, tool.kind, tool, tool._tool_spec())
         for target_name in self.handoffs:
             target = self.app.agents.get(target_name)
@@ -844,6 +1179,10 @@ class Agent:
                                                           "The task, with everything needed to do it: the "
                                                           "agent sees nothing else of this conversation."}}}}
 
+    def as_tool(self) -> "AgentTool":
+        """This agent as one tool, for ``app.mcp(tools=[agent])`` and :func:`tool_schemas`."""
+        return AgentTool(self)
+
     def _system(self) -> str:
         if self._output_schema is None:
             return self.instructions
@@ -857,12 +1196,14 @@ class Agent:
 
         Parameters:
             input: the user's message.
-            user: who the run acts as. Tools marked ``login_required``/``admin_required``
-                are checked against this user; the default is anonymous.
+            user: who the run acts as (a user, or a username). Tools marked
+                ``login_required``/``admin_required`` are checked against this user; the
+                default is anonymous.
             request: the current request, instead of ``user``: the run acts as
                 ``request.user``, and tools that take ``request`` receive it.
             session: a list to keep the conversation in. Pass the same list again to
-                continue it; it holds plain JSON-able dicts. Default: a fresh conversation.
+                continue it; it holds plain JSON-able dicts. Keep it on the server: what is in
+                it is replayed to the model as the conversation so far.
             on_step: called with each step dict as it finishes (from the run's thread).
 
         Returns:
@@ -870,15 +1211,17 @@ class Agent:
             ``output=``), ``status``, ``agent``, ``path``, ``steps`` (``model``, ``tool``
             and ``handoff`` steps, each with ``ms``), ``usage`` (``steps``, ``tool_calls``,
             ``input_tokens``, ``output_tokens`` for this run's own model calls, and
-            ``tree_tokens`` for everything under it) and ``ms``. ``status`` is
-            ``completed``, ``step_limit``, ``budget_exhausted`` or ``failed`` (then
-            ``error`` holds ``code``, ``message`` and ``hint``).
+            ``tree_tokens`` and ``cost_usd`` for everything under it) and ``ms``. ``status``
+            is ``completed``, ``step_limit``, ``budget_exhausted`` or ``failed`` (then
+            ``error`` holds ``code``, ``message`` and ``hint``); a run that stopped at a
+            bound says which in ``limit``.
 
         Raises:
             JongoError: ``J431``/``J432`` when the agent (or one it can hand off to) has no
-                usable model or key, and ``J430`` for a wrong argument or an undeclared
-                handoff. What a model or provider does during the run never raises; it is
-                reported in the result.
+                usable model or key, ``J430`` for a wrong argument or an undeclared
+                handoff, and the rate limit's own error when ``rate_limit=`` is reached.
+                What a model or provider does during the run never raises; it is reported
+                in the result.
 
         Example::
 
@@ -886,17 +1229,31 @@ class Agent:
             result.output      # "Order 12 shipped on Tuesday."
             result.status      # "completed"
         """
-        context = _root_context(self.app, user, request, on_step, f"{self.name}.run()")
-        if session is not None and not isinstance(session, list):
-            raise JongoError(f"{self.name}.run(): session= must be a list", code="J430",
-                             hint="keep one list per conversation and pass it to every run")
+        return self._start(input, user=user, request=request, session=session, on_step=on_step)
+
+    def _start(self, input, *, user=None, request=None, session=None, on_step=None, principal=None,
+               surface=None) -> RunResult:
+        context = _root_context(self.app, user, request, on_step, f"{self.name}.run()", principal=principal,
+                                surface=surface)
+        if session is not None:
+            _check_session(self.name, session)
+        self._preflight(context)
+        return self._run(input, context, session=session)
+
+    def _preflight(self, context: _Context) -> None:
+        """Before anything is spent: every reachable agent can run, and the caller is within the rate limit."""
         for agent in self._reachable():
             agent._toolset(strict=True)
-            provider, _, _ = resolve_model(self.app, agent.model)
+            provider, model_id, label = resolve_model(self.app, agent.model)
             check = getattr(provider, "check", None)
             if callable(check):
                 check()
-        return self._run(input, context, session=session)
+            if self.cost_budget is not None or context.needs_prices():
+                _price(self.app, label, model_id)
+        if self.rate_limit is not None:
+            from .ratelimit import check as _check_rate
+
+            _check_rate(context.request, self.rate_limit, f"agent {self.name}")
 
     def _reachable(self) -> list["Agent"]:
         """This agent and every agent a chain of handoffs can reach."""
@@ -912,14 +1269,14 @@ class Agent:
 
     def _run(self, input, parent: _Context, *, session: list | None = None) -> RunResult:
         started = time.perf_counter()
-        context = parent.enter(self.token_budget)
+        context = parent.enter(self.token_budget, cost=self.cost_budget, seconds=self.time_budget)
         context.count("runs")
         text = input if isinstance(input, str) else json.dumps(input, default=str)
         messages = session if session is not None else []
         messages.append({"role": "user", "content": text})
         active, path, steps = self, [self.name], []
         own = {"steps": 0, "tool_calls": 0, "input_tokens": 0, "output_tokens": 0}
-        status, output, error = None, "", None
+        status, output, error, limit = None, "", None, None
 
         def record(step: dict) -> None:
             steps.append(step)
@@ -929,33 +1286,48 @@ class Agent:
             if context.cancelled():
                 status, error = "failed", _error("J435", "stopped because another worker of the swarm failed")
                 break
-            if context.exhausted():
+            limit = context.exhausted()
+            if limit:
                 status = "budget_exhausted"
                 break
             if own["steps"] >= self.max_steps:
-                status = "step_limit"
+                status, limit = "step_limit", "steps"
                 break
+            reserved = 0
             try:
                 toolset = active._toolset(strict=True)
                 provider, model_id, label = resolve_model(self.app, active.model)
+                if context.needs_prices():
+                    _price(self.app, label, model_id)  # a cost budget with no price would bound nothing
                 left = context.remaining()
                 request = {"model": model_id, "system": active._system(), "messages": messages,
                            "tools": [spec for _, _, spec in toolset.values()], "agent": active.name,
                            "max_tokens": active.max_output_tokens if left is None
                            else max(1, min(active.max_output_tokens, left))}
+                seconds = context.seconds_left()
+                if seconds is not None:
+                    request["timeout"] = max(0.001, seconds)
+                reserved = request["max_tokens"] if left is not None else 0
+                context.reserve(reserved)
                 began = time.perf_counter()
                 reply = _as_reply(provider.complete(request))
             except Exception as exc:
+                context.spend(0, 0, reserved=reserved)
                 status, error = "failed", _exception_error(self.app, exc, "J433")
+                _audit_model(context, active, locals().get("label", "?"), 0, 0, 0.0, error["code"],
+                             locals().get("began", started))
                 break
             tokens_in = reply.input_tokens if isinstance(reply.input_tokens, int) else _estimate(request)
             tokens_out = reply.output_tokens if isinstance(reply.output_tokens, int) else _estimate(
                 [reply.text, reply.tool_calls])
-            context.spend(tokens_in, tokens_out)
+            cost = _cost(self.app, label, model_id, tokens_in, tokens_out)
+            context.spend(tokens_in, tokens_out, cost, reserved=reserved)
             context.count("steps")
             own["steps"] += 1
             own["input_tokens"] += tokens_in
             own["output_tokens"] += tokens_out
+            _audit_model(context, active, label, tokens_in, tokens_out, cost, None, began,
+                         tool_calls=len(reply.tool_calls), stop=reply.stop)
             record({"type": "model", "agent": active.name, "model": label, "input_tokens": tokens_in,
                     "output_tokens": tokens_out, "tool_calls": len(reply.tool_calls), "stop": reply.stop,
                     "ms": round((time.perf_counter() - began) * 1000, 1)})
@@ -973,7 +1345,8 @@ class Agent:
                                "rephrase the request, or use another model for it")
                 break
             if reply.stop == "max_tokens":
-                if context.exhausted():
+                limit = context.exhausted()
+                if limit:
                     status = "budget_exhausted"
                 else:
                     status, error = "failed", _error(
@@ -997,7 +1370,10 @@ class Agent:
                 context.count("tool_calls")
                 own["tool_calls"] += 1
                 entry = toolset.get(call["name"])
-                if entry is not None and entry[0] == "handoff" and isinstance(call["arguments"], dict):
+                if own["tool_calls"] > self.max_tool_calls or not context.take_tool_call():
+                    result_text, code = (f"[J434] {call['name']!r} was not run: the run has made as many tool calls "
+                                         "as it may. Answer with what you have."), "J434"
+                elif entry is not None and entry[0] == "handoff" and isinstance(call["arguments"], dict):
                     if handoff is None:
                         handoff = entry[1]
                         result_text, code = f"Transferred to {handoff.name}.", None
@@ -1018,23 +1394,30 @@ class Agent:
                 path.append(handoff.name)
 
         result = RunResult(output=output, status=status, agent=active.name, path=path, steps=steps,
-                           usage={**own, "tree_tokens": context.tally.input_tokens + context.tally.output_tokens},
+                           usage={**own, "tree_tokens": context.tally.input_tokens + context.tally.output_tokens,
+                                  **({"cost_usd": round(context.tally.cost, 6)} if context.tally.priced else {})},
                            ms=round((time.perf_counter() - started) * 1000, 1))
         if status == "step_limit":
             result["error"] = _error("J434", f"agent {self.name!r} reached max_steps={self.max_steps} "
                                              "before it gave a final answer")
         elif status == "budget_exhausted":
-            result["error"] = _error("J434", "the token budget was used up before a final answer")
+            result["error"] = _error("J434", _LIMIT_TEXT.get(limit, _LIMIT_TEXT["tokens"]))
         elif error is not None:
             result["error"] = error
+        if status in ("step_limit", "budget_exhausted"):
+            result["limit"] = limit
         _log().debug("agent run", extra={"agent": self.name, "status": status, "steps": own["steps"],
                                          "tokens": result["usage"]["tree_tokens"]})
         return result
 
     def _call_tool(self, toolset: dict, call: dict, context: _Context) -> tuple[str, str | None]:
-        """Run one tool call; returns ``(text for the model, error code or None)``. Never raises."""
-        from .mcp import invoke_function, tool_failure
+        """Run one tool call; returns ``(text for the model, error code or None)``. Never raises.
 
+        A tool goes through :func:`jongo.tools.run_tool`, the pipeline every MCP and CLI call
+        goes through: scopes, ``login_required``/``admin_required``, the rate limit, typed
+        arguments, the time and output limits, redaction, the audit log. Its result is marked
+        as untrusted data when the tool says it carries outside content.
+        """
         entry = toolset.get(call["name"])
         if entry is None:
             close = difflib.get_close_matches(call["name"], list(toolset), n=1)
@@ -1045,22 +1428,25 @@ class Agent:
         arguments = call["arguments"]
         if not isinstance(arguments, dict):
             return f"[J436] the arguments of {call['name']!r} must be a JSON object", "J436"
+        if context.exhausted() == "time":
+            return f"[J434] {call['name']!r} was not run: the run is out of time. Answer with what you have.", "J434"
+        if kind == "tool":
+            return self._run_app_tool(call["name"], target, arguments, context)
+        if context.depth >= MAX_DEPTH:
+            return (f"[J434] {call['name']!r} was not run: agents may nest {MAX_DEPTH} deep and this "
+                    "would be one more. Answer with what you have."), "J434"
+        refused = self._approval(call["name"], target, arguments, context)
+        if refused:
+            return refused, "J476"
         try:
-            if kind == "function":
-                value = invoke_function(target, arguments, context.request)
-                return _clip(value if isinstance(value, str) else json.dumps(value, default=str)), None
-            if context.depth >= MAX_DEPTH:
-                return (f"[J434] {call['name']!r} was not run: agents may nest {MAX_DEPTH} deep and this "
-                        "would be one more. Answer with what you have."), "J434"
-            try:
-                result = target._as_tool(arguments, context)
-            except JongoError as exc:  # the nested agent can't run as called or as configured: say which
-                problem = _exception_error(self.app, exc, "J436")
-                return (f"[{problem['code']}] {problem['message']}"
-                        + (f"\nhint: {problem['hint']}" if problem["hint"] else "")), problem["code"]
-        except Exception as exc:
-            failure = tool_failure(self.app, exc, self.app._status_open(), method="AGENT", path="/_jongo/agent")
-            return failure["content"][0]["text"], failure["structuredContent"]["error"]["code"]
+            result = target._as_tool(arguments, context)
+        except JongoError as exc:  # the nested agent can't run as called or as configured: say which
+            problem = _exception_error(self.app, exc, "J436")
+            return (f"[{problem['code']}] {problem['message']}"
+                    + (f"\nhint: {problem['hint']}" if problem["hint"] else "")), problem["code"]
+        except Exception as exc:  # noqa: BLE001 - never out of the run
+            problem = _exception_error(self.app, exc, "J435")
+            return f"[{problem['code']}] {problem['message']}", problem["code"]
         text = result["output"] if isinstance(result["output"], str) else json.dumps(result["output"], default=str)
         if result["status"] == "completed":
             return _clip(text), None
@@ -1078,9 +1464,163 @@ class Agent:
         return self._run(task, context)
 
     def _mcp_call(self, arguments: dict, request) -> dict:
-        """Run as an MCP tool, acting as the user MCP tool calls act as."""
-        result = self._as_tool(arguments, _Context(self.app, request))
-        return _mcp_result(result)
+        """Run as an MCP tool, acting as the user MCP tool calls act as (kept for 0.8.0 callers)."""
+        return self.as_tool().call(arguments, request=request)
+
+
+_LIMIT_TEXT = {"tokens": "the token budget was used up before a final answer",
+               "cost": "the cost budget was used up before a final answer",
+               "time": "the time budget ran out before a final answer"}
+
+
+def _spec(tool) -> dict:
+    """What a model is offered for a :class:`jongo.tools.Tool`."""
+    return {"name": tool.name, "description": tool.description or f"The app's tool {tool.name}.",
+            "input_schema": tool.input_schema()}
+
+
+def _error_text(error: dict, name: str, untrusted: bool) -> str:
+    """A tool's error dict as the text a model reads: the code, the message and the hint."""
+    from .mcp import _wrap_untrusted
+
+    text = f"[{error.get('code', 'J407')}] {error.get('message', 'Server error')}" + (
+        f"\nhint: {error['hint']}" if error.get("hint") else "")
+    return _wrap_untrusted(name, text) if untrusted else text
+
+
+def _check_session(owner: str, session) -> None:
+    """A ``session=`` list holds what runs wrote: refuse one that couldn't have come from a run."""
+    if not isinstance(session, list):
+        raise JongoError(f"{owner}.run(): session= must be a list", code="J430",
+                         hint="keep one list per conversation and pass it to every run")
+    for n, message in enumerate(session):
+        good = isinstance(message, dict) and message.get("role") in ("user", "assistant", "tool") \
+            and isinstance(message.get("content", ""), str)
+        if good and message["role"] == "tool":
+            good = isinstance(message.get("tool_call_id"), str)
+        if not good:
+            raise JongoError(f"{owner}.run(): session[{n}] isn't a message a run wrote", code="J430",
+                             hint="pass back the list a previous run filled in, unchanged; keep it on the server")
+
+
+def _price(app, label: str, model_id: str):
+    """``(input, output)`` dollars per million tokens for a model, from ``app.agent_prices``; J430 if unknown."""
+    prices = getattr(app, "agent_prices", None) or {}
+    for key in (label, model_id):
+        found = prices.get(key)
+        if found is not None:
+            if not (isinstance(found, (tuple, list)) and len(found) == 2
+                    and all(isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0 for v in found)):
+                raise JongoError(f"app.agent_prices[{key!r}] must be (input, output) dollars per million tokens",
+                                 code="J430", hint=f'e.g. app.agent_prices[{key!r}] = (5.0, 25.0)')
+            return found
+    raise JongoError(f"a cost_budget is set, but Jongo has no price for the model {label!r}", code="J430",
+                     hint=f"set app.agent_prices[{model_id!r}] = (input, output) in dollars per million tokens, "
+                          "from your provider's price list; Jongo ships no prices, since they change")
+
+
+def _cost(app, label: str, model_id: str, tokens_in: int, tokens_out: int) -> float:
+    prices = getattr(app, "agent_prices", None) or {}
+    found = prices.get(label) or prices.get(model_id)
+    if not found:
+        return 0.0
+    return (tokens_in * float(found[0]) + tokens_out * float(found[1])) / 1_000_000
+
+
+def _audit_model(context: _Context, agent, label: str, tokens_in: int, tokens_out: int, cost: float, code,
+                 began: float, *, tool_calls: int = 0, stop: str | None = None) -> None:
+    """One audit line for a model call, in the app's audit log when it is on.
+
+    These lines carry ``"agent_audit": 1`` (not ``"audit"``): they sit beside the tool-call
+    records of contract 10.6 and never carry a prompt, a reply or a key.
+    """
+    try:
+        from .audit import audit_log_for
+        from .tools import server_identity
+
+        log = audit_log_for(context.app)
+        if log is None:
+            return
+        now = time.time()
+        record = {"agent_audit": 1, "id": os.urandom(8).hex(),
+                  "ts": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(now)) + f".{int(now * 1000) % 1000:03d}Z",
+                  "server": server_identity(context.app), "surface": context.surface,
+                  "principal": f"agent:{agent.name}", "agent": agent.name, "model": str(label)[:200], "input_tokens": int(tokens_in),
+                  "output_tokens": int(tokens_out), "cost_usd": round(float(cost), 6), "tool_calls": int(tool_calls),
+                  "stop": stop, "outcome": "ok" if code is None else "error",
+                  "duration_ms": round((time.perf_counter() - began) * 1000, 1)}
+        if code:
+            record["code"] = code
+        log.record(record)
+    except Exception:  # noqa: BLE001 - the trail must never fail the run
+        pass
+
+class AgentTool:
+    """An agent or a swarm offered as one tool: to an MCP client, or in :func:`tool_schemas`.
+
+    It answers to what the MCP server asks of an ``@app.tool`` (name, description, schema,
+    annotations, scopes); a call runs the agent as the caller's user, and its tools never
+    hold a scope the caller doesn't.
+    """
+
+    implicit = False
+    confirm = None
+    untrusted = True
+    surfaces = ("mcp", "agent")
+
+    def __init__(self, target):
+        spec = target._tool_spec()
+        self.target = target
+        self.kind = target.kind
+        self.name = target.name
+        self.title = target.name.replace("_", " ").capitalize()
+        self.description = spec["description"]
+        self._schema = spec["input_schema"]
+        self.read_only = bool(getattr(target, "read_only", False))
+        self.scopes = tuple(getattr(target, "caller_scopes", ()) or ())
+        self.examples: list = []
+
+    @property
+    def id(self) -> str:
+        return f"{self.kind}:{self.name}"
+
+    @property
+    def is_destructive(self) -> bool:
+        return not self.read_only
+
+    @property
+    def stated(self) -> bool:
+        return True
+
+    def annotations(self) -> dict:
+        # a model outside this process decides what happens, and may call any of the agent's tools
+        return {"readOnlyHint": self.read_only, "destructiveHint": self.is_destructive, "idempotentHint": False,
+                "openWorldHint": True}
+
+    def input_schema(self) -> dict:
+        return self._schema
+
+    def value_schema(self):
+        return None
+
+    def output_schema(self):
+        return None
+
+    def wraps(self):
+        return None
+
+    def summary(self) -> str:
+        return self.description.splitlines()[0] if self.description else ""
+
+    def call(self, arguments: dict, *, request, principal=None, surface: str = "mcp-stdio") -> dict:
+        """Run it for an MCP caller (or another client): ``principal`` bounds the scopes its tools get."""
+        context = _Context(self.target.app, request, ceiling=_ceiling(principal), surface=surface)
+        if isinstance(self.target, Agent):
+            self.target._preflight(context)
+        return _mcp_result(self.target._as_tool(arguments, context))
+
+    def __repr__(self):
+        return f"<{self.kind} tool {self.name}>"
 
 
 def _mcp_result(result: RunResult) -> dict:
@@ -1132,11 +1672,25 @@ def _carry_over(messages: list, source: str, target: str) -> None:
             notes = []
             for call in message.get("tool_calls") or []:
                 answer = results.get(call["id"], {}).get("content", "")
+                answer = _cut_marked(call["name"], answer, 2000)
                 notes.append(f"[{source} called {call['name']}({json.dumps(call['arguments'], default=str)}) "
-                             f"and got: {answer[:2000]}]")
+                             f"and got: {answer}]")
             add("assistant", "\n".join(part for part in (message.get("content"), *notes) if part))
     add("user", f"[The conversation was handed from {source} to {target}. Carry on from here.]")
     messages[:] = carried
+
+
+_MARKED = re.compile(r"\[untrusted content from [^\n]*: begin ([0-9a-f]{16})\]\n(.*)\n\[end \1\]\Z", re.S)
+
+
+def _cut_marked(name: str, text: str, limit: int) -> str:
+    """``text`` cut to ``limit`` characters; a result marked untrusted keeps its markers (fresh ones) around the cut."""
+    match = _MARKED.match(text)
+    if match is None:
+        return text[:limit]
+    from .mcp import _wrap_untrusted
+
+    return _wrap_untrusted(name, match.group(2)[:limit])
 
 
 def _find_json(text: str):
@@ -1188,7 +1742,7 @@ def check_declarations(app) -> list[dict]:
 # ------------------------------------------------------------------------------- swarms --
 
 
-_SHAPES = ("map", "parallel", "vote", "refine", "orchestrate")
+_SHAPES = ("map", "parallel", "vote", "refine", "orchestrate", "route")
 
 
 class Swarm:
@@ -1208,13 +1762,19 @@ class Swarm:
     kind = "swarm"
 
     def __init__(self, app, name: str, shape: str | None = None, *, token_budget: int | None = None,
-                 concurrency: int = 4, description: str = "", **options):
+                 concurrency: int = 4, description: str = "", cost_budget: float | None = None,
+                 time_budget: float | None = None, max_tool_calls: int | None = None, **options):
         self.app = app
         self.name = _check_name("swarm", name)
         if name in app.agents or name in app.swarms:
             raise JongoError(f"an agent or swarm named {name!r} is already declared on this app", code="J430",
                              hint="give each agent and swarm its own name")
         self.token_budget = _positive(f"swarm {name!r}: token_budget", token_budget, optional=True)
+        self.cost_budget = _seconds(f"swarm {name!r}: cost_budget", cost_budget, money=True)
+        self.time_budget = _seconds(f"swarm {name!r}: time_budget", time_budget)
+        self.max_tool_calls = _positive(f"swarm {name!r}: max_tool_calls", max_tool_calls, optional=True)
+        self.caller_scopes: tuple = ()
+        self.read_only = False
         self.concurrency = _positive(f"swarm {name!r}: concurrency", concurrency)
         self.description = str(description or "")
         if shape is not None and shape not in _SHAPES:
@@ -1243,11 +1803,13 @@ class Swarm:
                         f"needs {', '.join(missing)}" if missing else "") if part), code="J430",
                     hint=f"{shape} takes " + ", ".join(k for k in parameters if k not in reserved
                                                        and not k.startswith("_")))
-            for role in ("worker", "reduce", "judge", "critic", "planner", "agents"):
+            members = []
+            for role in ("worker", "reduce", "judge", "critic", "planner", "router", "agents"):
                 value = options.get(role)
                 for agent in (value if isinstance(value, (list, tuple)) else [value]):
                     if agent is not None:  # checked now, so a typo fails where the swarm is declared
-                        self._agent(shape, role, agent)
+                        members.append(self._agent(shape, role, agent))
+            self.read_only = bool(members) and all(m.read_only for m in members)
         app.swarms[name] = self
 
     def __repr__(self):
@@ -1295,17 +1857,20 @@ class Swarm:
                              hint=f"call it as {json.dumps({subject: ['...'] if subject == 'items' else '...'})}")
         return self.run(value, _context=context)
 
+    def as_tool(self) -> "AgentTool":
+        """This swarm as one tool (it needs a shape), for ``app.mcp(tools=[swarm])`` and :func:`tool_schemas`."""
+        return AgentTool(self)
+
     def _mcp_call(self, arguments: dict, request) -> dict:
-        self._tool_spec()
-        result = self._as_tool(arguments, _Context(self.app, request))
-        return _mcp_result(result)
+        return self.as_tool().call(arguments, request=request)
 
     # -- plumbing --------------------------------------------------------------------------
 
     def _enter(self, shape: str, user, request, on_step, parent: _Context | None) -> _Context:
         if parent is None:
             parent = _root_context(self.app, user, request, on_step, f"{self.name}.{shape}()")
-        return parent.enter(self.token_budget)
+        return parent.enter(self.token_budget, cost=self.cost_budget, seconds=self.time_budget,
+                            tool_calls=self.max_tool_calls)
 
     def _agent(self, shape: str, role: str, agent, *, optional: bool = False):
         if agent is None and optional:
@@ -1376,8 +1941,12 @@ class Swarm:
                            failures=failures, usage=usage, ms=round((time.perf_counter() - started) * 1000, 1),
                            **extra)
         if status == "budget_exhausted":
-            result["error"] = _error("J434", f"swarm {self.name!r} used up its token budget "
-                                             f"({usage['tree_tokens']} tokens spent)")
+            limit = context.exhausted() or "tokens"
+            what = {"tokens": f"its token budget ({usage['tree_tokens']} tokens spent)",
+                    "cost": f"its cost budget (${usage.get('cost_usd', 0)} spent)",
+                    "time": "its time budget"}[limit]
+            result["error"] = _error("J434", f"swarm {self.name!r} used up {what}")
+            result["limit"] = limit
         elif error is not None:
             result["error"] = error
         _log().debug("swarm run", extra={"swarm": self.name, "shape": shape, "status": status,
@@ -1699,6 +2268,45 @@ class Swarm:
         return self._finish(context, "orchestrate", started, entries, output=inner["output"],
                             status=inner["status"], error=inner.get("error"), plan=plan)
 
+    def route(self, router, agents, input: str, *, user=None, request=None, on_step=None,
+              _context: _Context | None = None) -> RunResult:
+        """Let ``router`` pick which one of ``agents`` takes ``input``, then run that agent on it.
+
+        The router is told each agent's name and description and must reply with one name
+        (plain, or JSON ``{"agent": "name"}``). A reply that names no agent in the list fails
+        the run (``J436``): a router can only choose among the agents given, never widen them.
+
+        Returns:
+            The usual result plus ``route`` (the chosen agent's name, or None).
+
+        Example::
+
+            result = desk.route(triage, [billing, shipping, returns], "Where is my parcel?")
+            result.route, result.output              # "shipping", "It left the depot today."
+        """
+        router = self._agent("route", "router", router)
+        agents = self._agents("route", agents)
+        names = {agent.name: agent for agent in agents}
+        started = time.perf_counter()
+        context = self._enter("route", user, request, on_step, _context)
+        task = _text(input)
+        picked = self._follow_up(context, "router", router, (
+            f"Request:\n{task}\n\nWhich one of these agents should handle it? Reply with only its name.\n"
+            + "\n".join(f"- {a.name}: {a.description or 'no description'}" for a in agents)))
+        status, error = self._follow_up_status(picked)
+        if status is not None:
+            return self._finish(context, "route", started, [picked], output=None, status=status, error=error,
+                                route=None)
+        choice = _choice(picked["output"], names)
+        if choice is None:
+            return self._finish(context, "route", started, [picked], output=None, status="failed", route=None,
+                                error=_error("J436", f"the router {router.name!r} did not name one of "
+                                                     f"{', '.join(names)}"))
+        done = self._follow_up(context, "worker", names[choice], task)
+        status, error = self._follow_up_status(done)
+        return self._finish(context, "route", started, [picked, done], output=done["output"], status=status,
+                            error=error, route=choice)
+
     def _agents(self, shape: str, agents) -> list[Agent]:
         if isinstance(agents, (Agent, str)) or not isinstance(agents, (list, tuple)) or not agents:
             raise JongoError(f"{self.name}.{shape}(): agents= must be a non-empty list of agents", code="J430",
@@ -1716,8 +2324,27 @@ class _SameContext(_Context):
         super().__init__(context.app, context.request)
         self._context = context
 
-    def enter(self, token_budget=None, *, deeper: bool = True, cancel=None) -> _Context:
+    def enter(self, token_budget=None, *, deeper: bool = True, cancel=None, **bounds) -> _Context:
         return self._context
+
+
+def _choice(output, names: dict) -> str | None:
+    """The agent a router's reply names: exactly one of ``names``, or None."""
+    data = output
+    if isinstance(data, str):
+        try:
+            data = _find_json(data)
+        except ValueError:
+            data = output
+    if isinstance(data, dict):
+        data = data.get("agent")
+    if not isinstance(data, str):
+        return None
+    wanted = data.strip().strip("`'\".").strip()
+    if wanted in names:
+        return wanted
+    folded = {n.casefold(): n for n in names}
+    return folded.get(wanted.casefold())
 
 
 def _text(value) -> str:
@@ -1753,3 +2380,210 @@ def _release_thread_connection() -> None:
             connection._safe_close(conn)
     except Exception:
         pass
+
+
+# ----------------------------------------------------------------- bring your own client --
+
+
+_FORMATS = ("anthropic", "openai", "mcp")
+
+
+class _Caller(_ToolCaller):
+    """The caller behind :func:`execute_tool_call`: scopes and approval, without a model loop."""
+
+    def __init__(self, app, scopes, approve, needs_approval):
+        self.app = app
+        self.name = "client"
+        self.scopes = tuple(scopes)
+        self.approve = approve
+        self.needs_approval = needs_approval
+
+
+def _client_toolset(app, tools, scopes) -> tuple[dict, tuple]:
+    """``({name: (kind, target, spec)}, scopes)`` for the tools a client offers its model.
+
+    ``tools=None`` is every ``@app.tool`` offered to agents. ``scopes=None`` holds the scopes
+    those tools need; a tool whose scopes aren't held is left out (it couldn't be called).
+    """
+    from .tools import Principal
+
+    if tools is None:
+        chosen = [t for t in app.tools.values() if "agent" in t.surfaces]
+    elif isinstance(tools, (str, bytes)) or not isinstance(tools, (list, tuple)):
+        raise JongoError("tools= takes a list of tools, @server functions, agents or swarms (or None for every "
+                         "@app.tool)", code="J430", hint="e.g. tools=[list_notes, add_note]")
+    else:
+        chosen = [_resolve_tool(app, "client", t) for t in tools]
+    holder = Agent.__new__(Agent)
+    holder.app, holder.name, holder.tools, holder.handoffs = app, "client", chosen, []
+    toolset = Agent._toolset(holder)
+    if scopes is None:
+        needed: set = set()
+        for kind, target, _ in toolset.values():
+            if kind == "tool":
+                needed.update(target.scopes)
+        scopes = sorted(needed)
+    elif isinstance(scopes, str):
+        scopes = [scopes]
+    principal = Principal("client", scopes)
+    usable = {name: entry for name, entry in toolset.items()
+              if entry[0] != "tool" or not principal.missing(entry[1].scopes)}
+    return usable, tuple(scopes)
+
+
+def tool_schemas(app, tools=None, *, format: str = "anthropic", scopes=None) -> list[dict]:
+    """The app's tools as a model provider's SDK wants them, for a loop you run yourself.
+
+    Parameters:
+        tools: ``None`` (every ``@app.tool`` offered to agents), or a list as ``app.agent(tools=)``
+            takes: ``@app.tool``/``@server`` functions, their names, agents and swarms.
+        format: ``"anthropic"`` (Messages API ``tools``), ``"openai"`` (chat completions
+            ``tools``) or ``"mcp"`` (``tools/list`` entries).
+        scopes: the scopes the caller holds; tools needing others are left out.
+
+    Example::
+
+        response = client.messages.create(model="claude-opus-5-5", max_tokens=4096, messages=messages,
+                                          tools=app.tool_schemas(format="anthropic"))
+    """
+    if format not in _FORMATS:
+        raise JongoError(f'format= is "anthropic", "openai" or "mcp", not {format!r}', code="J430",
+                         hint='e.g. app.tool_schemas(format="openai")')
+    toolset, _ = _client_toolset(app, tools, scopes)
+    out = []
+    for name, (kind, target, spec) in toolset.items():
+        if format == "anthropic":
+            out.append({"name": name, "description": spec["description"], "input_schema": spec["input_schema"]})
+        elif format == "openai":
+            out.append({"type": "function", "function": {"name": name, "description": spec["description"],
+                                                         "parameters": spec["input_schema"]}})
+        else:
+            tool = target if kind == "tool" else target.as_tool()
+            out.append({"name": name, "description": spec["description"], "inputSchema": spec["input_schema"],
+                        "annotations": tool.annotations()})
+    return out
+
+
+def _plain(value):
+    """An SDK object (pydantic model) as plain data; dicts as they are."""
+    for method in ("model_dump", "to_dict", "dict"):
+        dump = getattr(value, method, None)
+        if callable(dump) and not isinstance(value, dict):
+            try:
+                return dump()
+            except TypeError:
+                continue
+    return value
+
+
+def _parse_call(call, format: str | None) -> tuple[str, str | None, Any, str]:
+    """``(format, id, arguments, name)`` from an Anthropic ``tool_use`` block, an OpenAI tool call or MCP params."""
+    call = _plain(call)
+    if not isinstance(call, dict):
+        raise JongoError(f"a tool call is a dict (or an SDK object), not {type(call).__name__}", code="J436",
+                         hint="pass the tool_use block, the tool_calls entry or the tools/call params as received")
+    function = _plain(call.get("function"))
+    if format is None:
+        format = "openai" if isinstance(function, dict) else "anthropic" if (
+            call.get("type") == "tool_use" or "input" in call) else "mcp"
+    if format not in _FORMATS:
+        raise JongoError(f'format= is "anthropic", "openai" or "mcp", not {format!r}', code="J430")
+    if format == "openai":
+        if not isinstance(function, dict):
+            raise JongoError("an OpenAI tool call has a function: {name, arguments}", code="J436")
+        raw = function.get("arguments")
+        if isinstance(raw, str):
+            try:
+                arguments = json.loads(raw or "{}")
+            except (ValueError, RecursionError):
+                arguments = None
+        else:
+            arguments = raw
+        return format, call.get("id"), arguments, function.get("name")
+    if format == "anthropic":
+        return format, call.get("id"), call.get("input"), call.get("name")
+    return format, call.get("id"), call.get("arguments", {}), call.get("name")
+
+
+def _reply(format: str, call_id, text: str, failed: bool) -> dict:
+    if format == "anthropic":
+        out = {"type": "tool_result", "tool_use_id": call_id, "content": text}
+        if failed:
+            out["is_error"] = True
+        return out
+    if format == "openai":
+        return {"role": "tool", "tool_call_id": call_id, "content": text}
+    return {"content": [{"type": "text", "text": text}], "isError": failed}
+
+
+def execute_tool_call(app, call, *, tools=None, user=None, request=None, scopes=None, approve=None,
+                      needs_approval=None, format: str | None = None) -> dict:
+    """Run one tool call your own model loop received, through every check an in-app agent's call gets.
+
+    The call goes through :func:`jongo.tools.run_tool`: only the tools offered (``tools=``), the
+    scopes held, ``login_required``/``admin_required`` for ``user``/``request.user``, the rate
+    limit, the typed arguments, the time and output limits, redaction and the audit log. It
+    never raises for what the model did: an unknown tool, bad arguments or a refusal come back
+    as an error result the model can read.
+
+    Parameters:
+        call: an Anthropic ``tool_use`` block, an OpenAI ``tool_calls`` entry or MCP
+            ``tools/call`` params, as a dict or the SDK's own object.
+        tools, scopes: as for :func:`tool_schemas` (pass the same ones).
+        user, request: who the call acts as (default: anonymous).
+        approve, needs_approval: as for ``app.agent()``: a function asked before a call that
+            needs approval runs.
+        format: ``"anthropic"``, ``"openai"`` or ``"mcp"``; worked out from the call if not given.
+
+    Returns:
+        What goes back to the model in that format: an Anthropic ``tool_result`` block, an
+        OpenAI ``{"role": "tool", ...}`` message, or an MCP ``CallToolResult``.
+
+    Example::
+
+        for block in response.content:
+            if block.type == "tool_use":
+                results.append(app.execute_tool_call(block, user=request.user))
+        messages.append({"role": "user", "content": results})
+    """
+    format, call_id, arguments, name = _parse_call(call, format)
+    if approve is not None and not callable(approve):
+        raise JongoError("approve= must be a function taking the call and returning True to let it run",
+                         code="J430")
+    if needs_approval is None and approve is not None:
+        needs_approval = "destructive"
+    if needs_approval is not None and approve is None:
+        raise JongoError("needs_approval= is set but approve= isn't, so no call that needs approval could run",
+                         code="J430", hint="pass approve=fn")
+    if isinstance(needs_approval, (list, tuple, set)):
+        needs_approval = frozenset(needs_approval)
+    toolset, held = _client_toolset(app, tools, scopes)
+    caller = _Caller(app, held, approve, needs_approval)
+    context = _root_context(app, user, request, None, "execute_tool_call()", principal=None)
+    context.ceiling = frozenset(held)
+    if not isinstance(name, str) or name not in toolset:
+        close = difflib.get_close_matches(str(name), list(toolset), n=1)
+        text = (f"[J436] no tool named {name!r}" + (f"; did you mean {close[0]!r}?" if close else "")
+                + (f" The tools are: {', '.join(toolset)}." if toolset else ""))
+        return _reply(format, call_id, text, True)
+    if not isinstance(arguments, dict):
+        return _reply(format, call_id, f"[J436] the arguments of {name!r} must be a JSON object", True)
+    kind, target, _ = toolset[name]
+    if kind == "tool":
+        text, code = caller._run_app_tool(name, target, arguments, context)
+        return _reply(format, call_id, text, code is not None)
+    refused = caller._approval(name, target, arguments, context)
+    if refused:
+        return _reply(format, call_id, refused, True)
+    try:
+        if isinstance(target, Agent):
+            target._preflight(context)
+        result = target._as_tool(arguments, context)
+    except Exception as exc:  # noqa: BLE001 - what the model did is data, never an exception
+        problem = _exception_error(app, exc, "J436")
+        return _reply(format, call_id, f"[{problem['code']}] {problem['message']}", True)
+    text = result["output"] if isinstance(result["output"], str) else json.dumps(result["output"], default=str)
+    if result["status"] != "completed":
+        problem = result.get("error") or _error("J434", result["status"])
+        return _reply(format, call_id, f"[{problem['code']}] {problem['message']}", True)
+    return _reply(format, call_id, _clip(text), False)

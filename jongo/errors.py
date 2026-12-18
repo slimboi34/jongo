@@ -515,26 +515,55 @@ CATALOGUE: dict[str, dict] = {
         "@app.channel(\"prices\")\ndef prices(request):\n    return True          # was: pass",
     ),
     "J420": _e(
-        "MCP endpoint refused the request",
-        "The MCP endpoint mounted with app.mcp() answers this machine only under `jongo dev` (reached as "
-        "localhost or 127.0.0.1). In production it "
-        "requires Authorization: Bearer $JONGO_MCP_TOKEN (at least 16 characters), and with that variable "
-        "unset it refuses everyone. A request with a browser Origin from another site is always refused.",
-        "Set JONGO_MCP_TOKEN on the server and give the same token to the MCP client as a bearer token; "
-        "locally, use `jongo mcp` (stdio) or connect to 127.0.0.1.",
+        'MCP endpoint refused the request',
+        'The MCP endpoint mounted with app.mcp() needs a bearer token: JONGO_MCP_TOKEN (every scope) or a token named in app.mcp(tokens=...) (its scopes), at least 16 characters. A request without one, or with one that matches nothing, is a 401 with WWW-Authenticate. Under `jongo dev` it also answers this machine without a token (reached as localhost or 127.0.0.1). A request with a browser Origin from another site is refused with a 403.',
+        'Set JONGO_MCP_TOKEN (or a variable named in app.mcp(tokens=...)) on the server and give the same token to the MCP client as a bearer token; locally, use `jongo mcp serve` (stdio) or connect to 127.0.0.1 under `jongo dev`.',
     ),
     "J421": _e(
-        "Unknown MCP tool",
-        "An MCP client called a tool this server doesn't offer. The jongo_* tools are always there; the app's "
-        "own @server functions are tools only when exposed (all of them under `jongo mcp`, the ones passed to "
-        "app.mcp(tools=...) over HTTP).",
-        "Call tools/list to see the tools; expose a function with app.mcp(tools=[fn]) or tools=\"all\".",
+        'Unknown MCP tool, resource or prompt',
+        "An MCP client (or `jongo mcp call`) named a tool, resource or prompt this server doesn't offer to it. Only what the app marks with @app.tool, @app.resource and @app.prompt is offered, and only to a caller holding its scopes; one outside the caller's scopes gets this same answer, so a token can't probe for what it may not use. The jongo_* tools need the scope jongo:dev; the developer server (`jongo mcp`) also offers every @server function.",
+        'Call tools/list (or `jongo mcp list`) to see what this caller may use; mark the function with @app.tool, or give the token the scope.',
     ),
     "J422": _e(
-        "Malformed MCP message",
-        "The message isn't a JSON-RPC 2.0 request the MCP server understands: invalid JSON, a batch, params or "
-        "arguments that aren't an object, or a tool argument outside what the tool accepts.",
-        "Send one JSON-RPC object per request (or per line over stdio) with \"jsonrpc\": \"2.0\", a method and object params.",
+        'Malformed MCP message',
+        "The message isn't a JSON-RPC 2.0 request the MCP server understands: invalid JSON, a batch, params or arguments that aren't an object, a 2026-07-28 request without its _meta envelope, a prompt argument that is missing or isn't text, or a list cursor that is invalid or older than the list.",
+        'Send one JSON-RPC object per request (or per line over stdio) with "jsonrpc": "2.0", a method and object params; list again from the start when a cursor is refused.',
+    ),
+    "J423": _e(
+        'Tool definition invalid',
+        "@app.tool was given something it can't use: a name that isn't lowercase letters, digits and _ (or starts with jongo_, or is taken by another tool), read_only=True together with destructive=True, a description or title that isn't text written in the source, login_required/admin_required/rate_limit given to both @app.tool and @server, or @server placed above @app.tool. `jongo check` also reports an examples= entry whose arguments don't validate.",
+        'Fix the option named in the message; on a @server function give the guards once, on @server, and put @app.tool on top.',
+        '@server\n@app.tool(read_only=True)     # J423: @app.tool goes on top\ndef list_notes(): ...',
+    ),
+    "J424": _e(
+        'Token lacks the scope',
+        "The tool, resource or prompt declares scopes=[...] and the MCP token (or the principal of an auth= function) doesn't hold all of them. Over MCP a tool outside the caller's scopes isn't listed, and calling it gets the same answer as an unknown tool, so a token can't probe for what it may not use.",
+        'Give the token the scope in app.mcp(tokens={"VAR": {"scopes": [...]}}), or call with a token that holds it.',
+    ),
+    "J425": _e(
+        "Tool result doesn't match its declared output",
+        'A tool\'s return annotation (or output=) promises a shape, MCP clients rely on it (outputSchema), and the value the function returned doesn\'t fit: a missing key, a wrong type, an extra item. The result is checked before it is sent. In dev the error names the path; in production the caller sees "Server error" and the detail is logged.',
+        "Return what the annotation says (e.g. note.to_dict() for a TypedDict of the note's fields), or fix the annotation.",
+    ),
+    "J426": _e(
+        "Tool doesn't say whether it is destructive",
+        "A tool that isn't read_only=True and doesn't state destructive= is treated as destructive everywhere (MCP's own default): clients warn before calling it and the CLI refuses it without --yes. That is safe, but probably not what was meant for a tool that only adds data.",
+        'State it: @app.tool(read_only=True), destructive=False (adds or changes data reversibly) or destructive=True.',
+    ),
+    "J427": _e(
+        'No description',
+        'A tool, resource or prompt has no docstring and no description=. Agents choose tools by their descriptions, so one without a description is hard for a model to use correctly.',
+        'Add a docstring (its first line is the summary), or description="...".',
+    ),
+    "J428": _e(
+        'Resource or prompt definition invalid',
+        "@app.resource or @app.prompt can't be used as written: a URI without a scheme or with a reserved one (jongo:, file:, http:, https:), a template variable other than a simple {name}, variables that don't match the function's parameters, two templates that can match the same URI, a prompt argument that isn't a str, or a prompt that returned something other than text or a list of messages.",
+        "Fix the definition named in the message: one {name} per parameter, a scheme of the app's own (notes://), str prompt arguments.",
+    ),
+    "J429": _e(
+        'Confirmation required',
+        "The CLI command is destructive (or doesn't say it isn't) and was run without --yes where nobody can be asked: stdin or stdout isn't a terminal. Nothing ran. On a terminal the CLI asks the confirm= question instead.",
+        'Run it with --dry-run first to see what it would do, then with --yes.',
     ),
     "J430": _e(
         "Agent or swarm declared or called wrongly",
@@ -594,6 +623,164 @@ CATALOGUE: dict[str, dict] = {
         "can correct itself; the run only ends on it when max_steps runs out.",
         "Nothing to fix in the app if the run recovered. If it keeps happening, say more plainly in the "
         "instructions what the tools are for and what shape the answer must have.",
+    ),
+    "J437": _e(
+        "Return value can't be serialised",
+        "A tool (or resource) returned something that can't become JSON: a Response that isn't a redirect, a generator, bytes from a tool, or an arbitrary object without to_dict(). `jongo check` reports a return annotation that can't be serialised before anyone calls it.",
+        'Return dicts, lists, str, int, float, bool or None (Model rows: .to_dict()); annotate the return type to match.',
+    ),
+    "J438": _e(
+        'Call cancelled',
+        'The MCP client cancelled the call (or disconnected), or the CLI was interrupted. A tool stops where it calls ctx.check_cancelled() or reads ctx.cancelled; no response is sent for a cancelled MCP request.',
+        'Nothing to fix; call it again if it was cancelled by mistake. A long tool should check ctx.cancelled as it goes.',
+    ),
+    "J439": _e(
+        'Protocol version or request headers refused',
+        "An MCP request named a protocol revision this server doesn't serve (JSON-RPC -32022, with the supported list), or its MCP-Protocol-Version, Mcp-Method or Mcp-Name header disagrees with the body (-32020), or a 2026-07-28 request used a method that revision removed (initialize, ping).",
+        "Use an MCP client that speaks 2026-07-28 or 2025-11-25 and earlier; don't rewrite MCP headers in a proxy.",
+    ),
+    "J440": _e(
+        'Capability not declared',
+        'A tool server declares what its tools may reach (app.upstream, app.files, app.program, app.secret); the guard helpers refuse anything else, and strict mode watches the rest during a call. This is the generic form: a declaration made inside a tool call (declarations belong at module level), a header the tool built with a forbidden character, or another policy refusal.',
+        'Declare the capability at module level (app.upstream(...), app.files(...), app.program(...), app.secret(...)) and use it through the returned helper.',
+    ),
+    "J441": _e(
+        'Origin not declared',
+        "A tool asked the guard's HTTP client for a URL whose scheme, host or port no app.upstream() declares, or the URL itself is refused: user info (https://a@b/), a backslash, a control character or space, an empty host, a host ending in a dot, a scheme other than http/https, or http where only https is declared.",
+        'Declare the API with app.upstream("name", "https://api.example.com"), and call it through the returned upstream (upstream.get("/path/{id}", id=...)).',
+    ),
+    "J442": _e(
+        'Address refused',
+        'The host is (or resolves to) an address a tool may not reach: loopback, private, link-local, CGNAT, multicast, reserved, or a cloud metadata address (169.254.169.254 and the like, never allowed). Every DNS answer is checked, and one bad answer refuses the lookup, so a name that rebinds between public and private is refused. IPv4 written in decimal, octal or hex shorthand is refused outright.',
+        'For a service on this machine or the local network, declare it with allow_private=True (and allow_http=True for plain http); metadata addresses are never allowed.',
+    ),
+    "J443": _e(
+        'Redirect refused',
+        "The upstream answered with a redirect. Redirects aren't followed unless the upstream is declared with redirects=N; when they are, each hop must stay within declared origins, an https-to-http hop is refused, and credentials are dropped when the scheme, host or port changes.",
+        "Call the final URL directly, or declare app.upstream(..., redirects=1) (and the redirect's origin, if it is another one).",
+    ),
+    "J444": _e(
+        'Upstream response too large',
+        "The response (or its gzip/deflate-inflated body) passed the upstream's max_response_bytes (default 1 MiB). It is cut off while reading, so a huge or compressed-bomb response can't exhaust memory.",
+        'Ask the API for less (a page, a filter), or raise max_response_bytes= on app.upstream() if the size is expected.',
+    ),
+    "J445": _e(
+        'Upstream unreachable or timed out',
+        "The guard's HTTP client couldn't connect (DNS failure, connection refused, TLS verification failed) or the exchange passed its time budget: the upstream's timeout, cut to what is left of the tool's own timeout. A server that trickles bytes is cut at the deadline too.",
+        'Check the service is up and its certificate valid (ca_file= for a private CA); retry later, or raise timeout= on app.upstream().',
+    ),
+    "J446": _e(
+        'Upstream answered an error status',
+        'The upstream answered with a status outside 2xx. The status is in the error (upstream_status) and decides the exit status: 401/403 -> 4, 404 -> 3, 429 -> 6 (with retry_after), 400/422 -> 2, 5xx and others -> 1. upstream.get(..., check=False) returns the response instead.',
+        'Read the status: fix the request (4xx), the credentials (401/403), or retry after the time given (429/5xx).',
+    ),
+    "J447": _e(
+        'File name refused',
+        "A tool asked a file root for a name the guard refuses: '..', an absolute path, '~', a backslash or ':' (drives, UNC paths, NTFS streams), a control character, an empty component, a reserved Windows device name (CON, NUL, COM1...), a component ending in a dot or space, or a name over 255 bytes. Names are relative to the root and percent-encoding is not decoded.",
+        'Pass a plain relative name such as "notes/today.md"; list the root to see what is there.',
+    ),
+    "J448": _e(
+        'Link or special file refused',
+        "The name leads through a symbolic link, or to something that isn't a regular file (a directory, FIFO, socket or device), or onto another device mounted inside the root. Each component is opened with O_NOFOLLOW relative to the one before, so a link swapped in mid-call can't redirect it.",
+        "Use the real file's name; declare the root with symlinks=True to follow links that stay inside it.",
+    ),
+    "J449": _e(
+        'File too large',
+        "The file is larger than the root's max_bytes (default 1 MiB), or grew past it while being read, or the data to write is.",
+        'Read less, or declare app.files(..., max_bytes=...) with the size you expect.',
+    ),
+    "J450": _e(
+        'File root is read-only',
+        'A tool tried to write to a root declared without write=True. Roots are read-only unless declared otherwise.',
+        'Declare the root with app.files("name", path, write=True) if the tool is meant to write there.',
+    ),
+    "J451": _e(
+        'Program refused',
+        "A tool tried to run a program that isn't declared (app.program), passed a command as one string (there is no shell), named a declared program by another path, passed an argument with NUL, or the declared program isn't installed.",
+        "Declare it: git = app.program(\"git\"); then git.run(\"log\", \"-n\", \"5\"). Put user values after \"--\" (guard.after_options) so they can't be read as options.",
+    ),
+    "J452": _e(
+        'Program timed out or wrote too much',
+        "A declared program ran past its timeout (cut to what is left of the tool's own) or wrote more than max_output bytes; its whole process group was killed.",
+        'Narrow what the program does, or raise timeout= / max_output= on .run().',
+    ),
+    "J453": _e(
+        'Secret missing or unusable',
+        'A secret declared with app.secret("NAME") is not set (neither NAME nor the file named by NAME_FILE), is shorter than its min_length (default 8), or holds a placeholder such as changeme or <your token>. Its value is never shown.',
+        'Set NAME (or NAME_FILE) in the environment the server runs in; for Claude Desktop, use mcp serve --env-file with a file only you can read.',
+    ),
+    "J454": _e(
+        'Secret file permissions',
+        'The env file given to mcp serve --env-file (or another secret store) can be read by other users: group or other permission bits are set on POSIX.',
+        'chmod 600 the file (and keep it out of the repository).',
+    ),
+    "J455": _e(
+        'Tool timed out',
+        "The tool ran past its timeout (the server default is 60 s, or timeout= on @app.tool). The caller is answered at once; the guard helpers the tool was using stop at the same deadline. A Python thread can't be killed, so a tool that ignores the deadline keeps its worker until it returns, and too many of those make the server answer J457.",
+        'Make the tool faster or paginate it, or give it timeout= on @app.tool; long work should check ctx.remaining() or ctx.cancelled.',
+    ),
+    "J456": _e(
+        'Tool output too large',
+        "The encoded result passed the tool's max_output (server default 1 MiB). Nothing was sent: an agent's context is not the place for megabytes.",
+        'Page it or narrow the query; or set max_output= on @app.tool, or on_overflow="truncate" to send a cut result marked truncated.',
+    ),
+    "J457": _e(
+        'Too many calls at once',
+        "The server is already running its maximum of concurrent tool calls (tool_max_concurrent, default 8), counting calls that timed out but haven't returned yet. Retryable.",
+        'Retry shortly; raise tool_max_concurrent= on the app if the machine can take more.',
+    ),
+    "J458": _e(
+        'Input too large',
+        'A message or argument object passed its cap: a stdio line over 4 MiB, an HTTP body over 16 MiB, or a request body for an upstream over max_request_bytes.',
+        'Send less: page the input, or pass a reference (a name, an id) instead of the content.',
+    ),
+    "J459": _e(
+        'Strict mode tripwire',
+        "In strict mode an audit hook watches each tool call, and it refused something the declarations don't allow: a connection, lookup or listening socket the upstreams don't cover, a program that isn't declared, or a file change, chdir or database outside the write roots. It is a tripwire, not a sandbox: it doesn't limit reads, and ctypes, a C extension, a function captured before it was installed or a permitted child process can step around it. Threads the tool starts carry the call's scope.",
+        'Do it through the guard helper (upstream, files, program), or declare the capability it needs.',
+    ),
+    "J460": _e(
+        'File not found',
+        "The name is valid but nothing is there (or a directory on the way is missing), or the root itself doesn't exist.",
+        'Check the name (list the root to see what is there); create the root, or declare it with create=True.',
+    ),
+    "J470": _e(
+        'Non-loopback bind without a token',
+        "mcp serve --http was asked to listen beyond this machine (a --host that isn't loopback) with no bearer token configured, or without a token at all: a standalone HTTP endpoint needs --token-env VAR (a variable holding a token of 16+ characters), or --no-token on a loopback bind only, where the Host and Origin checks are what stop a web page.",
+        'Pass --token-env VAR with a long random token, or bind 127.0.0.1 (the default).',
+    ),
+    "J471": _e(
+        'Host not allowed',
+        'A request reached a loopback-bound MCP endpoint naming another host in its Host header. That is what a web page does after DNS rebinding a name to 127.0.0.1, so it is refused (403) whatever the token.',
+        'Connect as localhost, 127.0.0.1 or [::1]; for a tunnel or proxy, add its name to allowed_hosts= on the server.',
+    ),
+    "J472": _e(
+        'Tool definitions changed',
+        "The server's tool, resource and prompt definitions (the agent-defs-v1 digest) differ from the pinned ones: mcp serve --expect-digest refuses to start, and mcp verify (or jongo check) reports the lock file stale. A changed description or schema is how a rug pull would look, so a client entry pinned to a digest stops until the user installs again.",
+        'Review what changed (`<prog> mcp verify` names it), then `<prog> mcp pin --write` and install again to accept it.',
+    ),
+    "J473": _e(
+        "Install entry can't be pinned",
+        "A warning, not an error: mcp config/install wanted to start the server with a pinned launcher (uvx --from dist==version, pipx run --spec), but the command doesn't come from a published distribution with a version: the package is installed editable or from a local folder, or the app isn't a package at all. The entry uses the console script's absolute path (or the Python interpreter) instead, which runs whatever is installed there now.",
+        'Publish the package and install it from the index (pip install acme-tools==1.2.0), or accept the path launcher for local development.',
+    ),
+    "J474": _e(
+        'Install target refused',
+        "mcp install would have written somewhere it mustn't: inside site-packages (an installed package's directory, shared by everyone and replaced on upgrade), over a symbolic link, into a file that isn't plain JSON or TOML, or over a different server entry of the same name (which --force replaces, keeping a .bak).",
+        "Run mcp install from your project directory (or with --scope user); pass --force to replace an entry you mean to replace; fix or move aside a file it can't read.",
+    ),
+    "J475": _e(
+        'Unknown MCP client',
+        "mcp config/install was given a --client it doesn't know. The error message and `mcp config --help` list the clients it supports.",
+        'Pass one or more of the clients the message lists, comma-separated (e.g. --client claude-code,cursor).',
+    ),
+    "J476": _e(
+        "Tool call not approved",
+        "An agent (or app.execute_tool_call) needed approval for a tool call, because of needs_approval= (by "
+        "default every destructive tool once approve= is given), and the approve= function didn't return True: it "
+        "returned False or a reason, or it raised. Nothing ran; the model is told, and the run carries on.",
+        "Nothing to fix if the refusal was meant. Otherwise check what approve= decides for this tool, or narrow "
+        "needs_approval= to the tools that need a person.",
     ),
     # -- J5xx configuration, CLI and deployment -----------------------------------------------
     "J501": _e(
@@ -672,11 +859,9 @@ CATALOGUE: dict[str, dict] = {
         "Write it as \"5/minute\", \"100/hour\", \"10 per 30 seconds\", or a (count, seconds) pair.",
     ),
     "J514": _e(
-        "MCP endpoint mounted but nobody can use it",
-        "app.mcp() mounts an endpoint that, in production, only accepts Authorization: Bearer $JONGO_MCP_TOKEN. "
-        "The variable is unset or shorter than 16 characters, so every request is refused (J420).",
-        "Set JONGO_MCP_TOKEN to a long random value (python -c \"import secrets; print(secrets.token_urlsafe(32))\"), "
-        "or remove app.mcp() from the production app.",
+        'MCP endpoint token missing or too short',
+        "app.mcp() mounts an endpoint that, outside `jongo dev`, only accepts a bearer token: JONGO_MCP_TOKEN or a variable named in app.mcp(tokens=...). A token variable that is unset or shorter than 16 characters is never accepted, and with none usable every request is refused (J420). app.mcp() also refuses a tokens= entry whose key isn't an UPPER_CASE variable name (the secret never goes in the source).",
+        'Set the token variable to a long random value (python -c "import secrets; print(secrets.token_urlsafe(32))"), or remove app.mcp() from the production app.',
     ),
     "J515": _e(
         "Can't write the file or directory",
@@ -686,6 +871,111 @@ CATALOGUE: dict[str, dict] = {
         "Pass a path inside a directory that exists and that you can write to (create it first with mkdir -p), "
         "with a shorter name if the system says it is too long.",
         "jongo context -o docs/AGENTS.md     # J515 until docs/ exists: mkdir -p docs",
+    ),
+    "J516": _e(
+        "Rust accelerator installed but not used",
+        "jongo-speedups (the optional Rust accelerator, from jongo[fast]) is installed, but Jongo is running "
+        "pure Python: its version isn't this jongo's (upgrading jongo alone leaves the old one behind), it was "
+        "built for a different jongo, it failed to import, or its start-up self-test disagreed with Python. "
+        "Nothing is wrong with the results, only the speed-up is missing.",
+        "Reinstall it to match: pip install -U \"jongo[fast]\" (or pip uninstall jongo-speedups to stop the warning).",
+        "pip install -U \"jongo[fast]\"    # jongo and jongo-speedups at the same version",
+    ),
+    "J517": _e(
+        'CLI usage error',
+        "A CLI command was given an unknown command or flag, a value of the wrong type, --input that isn't valid JSON (or an unreadable @file), or would have to prompt (createadmin without --username/--password) while stdin isn't a terminal. Exit status 2.",
+        'Run the command with --help (or `<cli> schema COMMAND`) for its flags; pass every value as a flag off a terminal.',
+    ),
+    "J518": _e(
+        "Can't reach the MCP endpoint",
+        "--url mode couldn't connect to the MCP endpoint: nothing is listening, the name doesn't resolve, the connection timed out, or the server isn't an MCP endpoint (a non-JSON answer). Exit status 7.",
+        'Check the URL (it ends in the mount path, e.g. https://example.com/_jongo/mcp) and that the app runs app.mcp().',
+    ),
+    "J520": _e(
+        'Shell command in a tool module',
+        '`jongo check` found subprocess.* with shell=True, os.system, os.popen, subprocess.getoutput or asyncio.create_subprocess_shell in a file that holds tools. Through a shell, an argument a model chose becomes part of a command: `; rm -rf ~` runs. A problem: `jongo check` exits 1.',
+        'Declare the program and pass a list: git = app.program("git"); git.run("log", "-n", "5"). Put user values after "--" (jongo.guard.after_options).',
+        'subprocess.run(f"grep -r {pattern} logs", shell=True)   # J520\ngrep = app.program("grep")\ngrep.run("-r", "--", pattern, "logs")',
+    ),
+    "J521": _e(
+        'Network call around the guard',
+        "A file that holds tools calls urllib.request, http.client, socket connections, or requests/httpx/aiohttp/urllib3 directly. Those check no origin, follow redirects with the Authorization header, have no size cap and may have no timeout. A warning; strict mode refuses the connection at run time when the host isn't declared.",
+        'Declare the API with app.upstream("acme", "https://api.acme.com", bearer=app.secret("ACME_TOKEN")) and call acme.get("/path/{id}", id=...); or allow the line with # guard: allow J521 <reason>.',
+    ),
+    "J522": _e(
+        'Tool argument used as a file path',
+        "A tool parameter (or a name built from one) reaches open(), Path(), a '/' join, os.path.join, os.open, os.remove... or shutil.*. A model can then name any file: '../../.ssh/id_rsa', an absolute path, a link. A warning.",
+        'Declare the directory with app.files("data", "~/data") and use data.read_text(name), which refuses .., absolute paths and links.',
+    ),
+    "J523": _e(
+        'SQL built from strings',
+        'A call to .execute(), .executemany() or .executescript() whose SQL is an f-string, a %-format, a .format() call or a + concatenation with a non-literal part. An argument can then change the query (UNION SELECT from another table). A problem: `jongo check` exits 1.',
+        'Pass values as parameters: cursor.execute("SELECT * FROM t WHERE id = ?", (value,)); for read-only access use jongo.guard.sqlite_readonly(root, name).',
+    ),
+    "J524": _e(
+        'Code evaluated or unpickled from data',
+        'eval, exec, compile, pickle.load(s), marshal.loads, yaml.load without SafeLoader, or __import__/import_module with a computed name, in a file that holds tools. Data a model passes would run as code. A problem: `jongo check` exits 1.',
+        'Parse data instead: json.loads, yaml.safe_load, ast.literal_eval for Python literals.',
+    ),
+    "J525": _e(
+        'Secret read around the secret loader',
+        "A secret is read with os.environ[...] / os.getenv(...) (a name ending KEY, TOKEN, SECRET, PASSWORD or CREDENTIAL), or a string literal looks like a credential (sk-..., ghp_..., xox..., AKIA..., a private key). A secret read that way isn't redacted from errors and results, and isn't listed by name for install and doctor. A warning.",
+        'token = app.secret("ACME_API_TOKEN"), then token.reveal() where the value is needed (or pass the Secret to app.upstream(bearer=token)).',
+    ),
+    "J526": _e(
+        'Write to stdout in a tool module',
+        'print() without file=, sys.stdout.write or os.write(1, ...) in a file that holds tools. Over stdio, stdout carries the MCP protocol (Jongo moves descriptor 1 to stderr while serving, but the code is still wrong for any other host). A problem: `jongo check` exits 1.',
+        'Use logging, or print(..., file=sys.stderr).',
+    ),
+    "J527": _e(
+        'Instruction-like or hidden text in a definition',
+        "A docstring, description=, title=, confirm=, instructions= or an argument's schema text reads like an order to the model (ignore previous instructions, do not tell, <system>, you must) or holds characters a reader can't see (the Unicode tag block, bidi controls, zero-width characters) or a long base64 blob. Tool definitions are read by every agent on every list: this is how tool poisoning works. A warning.",
+        'Describe what the tool does, in plain words; remove the hidden characters.',
+    ),
+    "J528": _e(
+        'Read-only tool that writes',
+        'A tool declared read_only=True calls upstream.post/put/patch/delete, a write method of a file root, or program.run. Clients skip the confirmation for read-only tools, so the annotation must be true. A warning.',
+        "Drop read_only=True (and say destructive=), or allow the line with # guard: allow J528 <reason> when the call doesn't change anything.",
+    ),
+    "J529": _e(
+        "Network use and open_world disagree",
+        'A tool reaches the network (an upstream, a network call, a module function that makes one) without open_world=True, or is declared open_world=True and makes no network call the lint can see. Clients use the hint, and open-world results are marked untrusted by default. A warning.',
+        "Say open_world=True on a tool that reaches outside the server; drop it on one that doesn't.",
+    ),
+    "J530": _e(
+        'Definitions lock missing or stale',
+        "A tool server's project has no tools.lock beside its pyproject.toml, or the lock's agent-defs-v1 digest no longer matches the tools, resources and prompts. The lock makes a changed tool description visible in review (rug-pull protection); install entries can refuse a server whose definitions changed. A warning.",
+        'Review the change, then run `<prog> mcp pin --write` and commit tools.lock.',
+    ),
+    "J531": _e(
+        'Framework dependency not pinned',
+        'pyproject.toml lists jongo without an upper or exact bound (e.g. jongo>=0.9.0). A new minor version brings new refusals and changed defaults; a published tool server should take them on purpose. A warning.',
+        'Bound it: dependencies = ["jongo>=0.9.0,<0.10"] (or ~=0.9.0).',
+    ),
+    "J532": _e(
+        "Caller's token read inside a tool",
+        "A tool reads the caller's Authorization header (request.headers[\"authorization\"], HTTP_AUTHORIZATION). Forwarding it upstream is token passthrough: the MCP token becomes a credential for another system, with the audience confused. A problem: `jongo check` exits 1.",
+        "Use the server's own declared credential (app.secret) for the upstream; identify the caller by its principal, not its token.",
+    ),
+    "J533": _e(
+        'Tools-only server with nothing declared',
+        'A ToolServer declares no upstream, file root or program, and strict mode is off. Nothing says what its tools may reach, and nothing watches them. A warning.',
+        'Declare what the tools use (app.upstream, app.files, app.program), or leave strict mode on (the ToolServer default).',
+    ),
+    "J534": _e(
+        'Audit log or exposure check failed',
+        "`jongo doctor` found the audit log (mcp serve --audit-log, JONGO_AUDIT_LOG) readable by others or not writable, or an MCP endpoint that could be reached without a usable token in production. Audit records name tools and arguments' keys; they belong to the operator only.",
+        'chmod 600 the audit log (or let Jongo create it); give the MCP endpoint a token (JONGO_MCP_TOKEN or app.mcp(tokens=...)).',
+    ),
+    "J535": _e(
+        'A tool argument reaches a program before "--"',
+        "jongo check found a value a model chooses passed to a declared program's run() with no \"--\" before it. A value that starts with \"-\" is then read as an option (sort -o<file> writes a file, git --upload-pack runs one).",
+        'put "--" before the arguments a model chooses (sort.run("-f", "--", name)), or refuse values that start with "-" (refuse_options).',
+    ),
+    "J536": _e(
+        "A tool file couldn't be checked",
+        "jongo check couldn't parse this file (an expression nested too deeply for the parser), so none of its lints ran. Python can't import such a file either.",
+        'split the deeply nested expression into steps.',
     ),
 }
 
