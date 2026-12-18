@@ -155,6 +155,24 @@ def test_programs(tmp_path):
 
 
 @pytest.mark.skipif(not hasattr(os, "posix_spawn"), reason="no posix_spawn")
+def test_a_declared_program_may_be_started_by_popen_through_posix_spawn(monkeypatch):
+    """CPython 3.13+ on Linux starts Popen's child with os.posix_spawn: the declared program still runs."""
+    events = []
+    sys.addaudithook(lambda event, args: events.append(event) if event == "os.posix_spawn" else None)
+    monkeypatch.setattr(subprocess, "_USE_POSIX_SPAWN", True)
+    policy = strict(programs=[("python", sys.executable)])
+    with core.scope(policy):
+        done = subprocess.run([sys.executable, "-c", "print(1)"], capture_output=True, close_fds=False)
+        assert done.returncode == 0
+        error = tripped(subprocess.run, ["/bin/echo", "x"], capture_output=True, close_fds=False)
+        assert error.detail["event"] == "subprocess.Popen"
+    if not events:
+        pytest.skip("this Python didn't use posix_spawn for Popen")
+    with core.scope(strict()):
+        tripped(os.posix_spawn, "/bin/echo", ["echo", "x"], dict(os.environ))   # outside Popen: refused
+
+
+@pytest.mark.skipif(not hasattr(os, "posix_spawn"), reason="no posix_spawn")
 def test_posix_spawn():
     with core.scope(strict()):
         tripped(os.posix_spawn, "/bin/echo", ["echo", "x"], dict(os.environ))
@@ -269,7 +287,12 @@ def test_the_first_temp_dir_lookup_inside_a_call_does_not_deadlock(tmp_path):
             f"        open({str(tmp_path / 'x.txt')!r}, 'w')\n"
             "    except core.GuardError as exc:\n"
             "        print(exc.reason)\n")
+    # The temp dir is a directory beside the target, so the write is outside it on every platform
+    # (on Linux the default /tmp would hold tmp_path itself).
+    other = tmp_path / "tempdir"
+    other.mkdir()
     env = {k: v for k, v in os.environ.items() if k not in ("TMPDIR", "TEMP", "TMP")}
+    env["TMPDIR"] = env["TEMP"] = env["TMP"] = str(other)
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30, env=env)
     assert done.stdout.strip() == "tripwire", done.stderr
 

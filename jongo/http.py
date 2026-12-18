@@ -22,6 +22,41 @@ from http import HTTPStatus
 
 from .errors import HTTPError
 
+#: The deepest JSON a request may nest. CPython's own limit depends on the version and the C stack
+#: (about 1,000 on 3.10-3.13, far deeper on 3.14 on Linux), so it is stated here instead.
+MAX_JSON_DEPTH = 512
+
+
+def loads_bounded(data, limit: int = MAX_JSON_DEPTH):
+    """``json.loads`` that raises RecursionError for JSON nested deeper than ``limit``, on every Python."""
+    if isinstance(data, (bytes, bytearray)):
+        opens = data.count(b"[") + data.count(b"{")
+    else:
+        opens = data.count("[") + data.count("{")
+    if opens > limit:
+        _check_depth(data if isinstance(data, str) else bytes(data).decode("utf-8", "replace"), limit)
+    return json.loads(data)
+
+
+def _check_depth(text: str, limit: int) -> None:
+    depth, quoted, escaped = 0, False, False
+    for char in text:
+        if quoted:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                quoted = False
+        elif char == '"':
+            quoted = True
+        elif char in "[{":
+            depth += 1
+            if depth > limit:
+                raise RecursionError(f"JSON nested deeper than {limit}")
+        elif char in "]}":
+            depth -= 1
+
 CSRF_COOKIE = "jongo_csrf"
 CSRF_HEADER = "X-CSRF-Token"
 CSRF_FIELD = "csrf_token"
@@ -300,7 +335,7 @@ class Request:
         if not self.body:
             return None
         try:
-            return json.loads(self.body)
+            return loads_bounded(self.body)
         except ValueError:
             raise HTTPError(400, "Request body is not valid JSON", code="J212") from None
         except RecursionError:  # json's C decoder recurses once per [ or {

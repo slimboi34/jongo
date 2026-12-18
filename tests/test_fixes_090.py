@@ -347,3 +347,18 @@ def test_manifest_of_a_project_app_still_names_its_file(tmp_path):
 
     app = Jongo("project_app_090", title="p", root=tmp_path)
     assert stdio_target(app, str(tmp_path / "app.py")) == str(tmp_path / "app.py")
+
+
+def test_json_depth_is_bounded_the_same_on_every_python():
+    """0.9.0 CI: Python 3.14 on Linux parsed 100,000 levels; the limit is now explicit (512)."""
+    import pytest as _pytest
+
+    from jongo.http import MAX_JSON_DEPTH, loads_bounded
+
+    ok = "[" * MAX_JSON_DEPTH + "]" * MAX_JSON_DEPTH
+    assert loads_bounded(ok) is not None and loads_bounded(ok.encode()) is not None
+    with _pytest.raises(RecursionError):
+        loads_bounded("[" * (MAX_JSON_DEPTH + 1) + "]" * (MAX_JSON_DEPTH + 1))
+    text = '{"a": "' + "[" * 2000 + '"}'   # brackets inside a string don't nest
+    assert loads_bounded(text) == {"a": "[" * 2000}
+    assert loads_bounded('["\\\\", "\\"[[["]') == ["\\", '"[[[']

@@ -57,6 +57,9 @@ accelerator.
   (an `@app.tool`), `function` (an unmarked `@server`), `agent`, `swarm`, `handoff`. Swarm
   entries gain `cost_budget`, `time_budget`, `max_tool_calls`. `usage` gains `cost_usd` once
   `app.agent_prices` has prices.
+- **Request JSON nested deeper than 512 levels is refused** (`J212` on a request body, a JSON-RPC
+  parse error on the MCP endpoint and stdio) on every Python; before, the limit was whatever
+  the interpreter's recursion allowed, which on Python 3.14 on Linux is far deeper.
 - **`@app.tool` surfaces default to `("mcp", "cli", "agent")`**; a tool declared with
   `surfaces=` that leaves out `"agent"` can't be given to an agent (`J430`).
 - From the agent-surfaces and tool-server lines (new to anyone on 0.8.0): the MCP endpoint
@@ -119,6 +122,17 @@ Two adversarial passes with running repros; each fix has a regression test in
   target's own caps were dropped; a slow-dripping provider could outlast `timeout`; base URLs
   with credentials or a query were shown in errors; untrusted markers were lost through a
   sub-agent and cut off on a handoff.
+
+### Fixed in CI before release
+
+- **Strict mode refused a declared program on Linux with Python 3.13+**, where
+  `subprocess.Popen` starts the child with `os.posix_spawn` and the tripwire saw a second,
+  undeclared start. A `posix_spawn` from inside `Popen` for the declared program is now the same
+  call. This is a change to the shared `jongo/guard/_core.py` (its sha256 in
+  `tests/agent_security_vectors.json` is updated); WebCortex takes the same file.
+- Agents in a swarm wait for room when the budget is held by calls still in flight, instead
+  of stopping early (seen on free-threaded Python), and releasing a reservation is atomic with
+  its spend.
 
 ### Agent surfaces and standalone tool servers
 

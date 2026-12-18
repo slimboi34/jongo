@@ -49,7 +49,7 @@ import urllib.parse
 from typing import Any
 
 from .errors import HTTPError, JongoError, hint_for
-from .http import _LOCAL_NAMES, _hostname
+from .http import _LOCAL_NAMES, _hostname, loads_bounded
 from .tools import (LOCAL, Principal, ToolContext, audit_surface, failure, implicit_tool, local_request, resolve_user,
                     run_tool)
 
@@ -1042,7 +1042,7 @@ class McpServer:
             _check_rate(request, self.rate_limit, f"mcp {self.path or '/_jongo/mcp'}",
                         identities=[f"principal:{principal.name}", f"ip:{_address(request)}"])
         try:
-            message = json.loads(request.body or b"null")
+            message = loads_bounded(request.body or b"null")
         except (ValueError, RecursionError):  # RecursionError: nested deeper than json's C decoder goes
             return json_response(_error(None, _PARSE_ERROR, "the body isn't valid JSON (or is nested too deeply)",
                                         "J422"), 400, headers)
@@ -1510,7 +1510,7 @@ def _parse_line(line):
     if not line:
         return None, None
     try:
-        message = json.loads(line)
+        message = loads_bounded(line)
     except (ValueError, RecursionError):  # RecursionError: nested deeper than json's C decoder goes
         return None, _error(None, _PARSE_ERROR, "the line isn't valid JSON (or is nested too deeply)", "J422")
     if isinstance(message, list):

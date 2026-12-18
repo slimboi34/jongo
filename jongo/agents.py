@@ -681,6 +681,10 @@ def _builtin(app, name: str):
 # ------------------------------------------------------------------- budget and context --
 
 
+#: Workers waiting for budget room wait here; any call that settles wakes them.
+_BUDGET_CV = threading.Condition()
+
+
 class _Budget:
     """What one run tree may spend, shared by every thread under it: tokens, dollars, seconds, tool calls.
 
@@ -785,6 +789,38 @@ class _Context:
             with tally.lock:
                 setattr(tally, field, getattr(tally, field) + amount)
 
+    def claim(self, estimate: int, max_out: int, in_price: float, out_price: float):
+        """Reserve a model call: ``(max_tokens, tokens reserved, dollars reserved)``, or ``(None, limit, 0)``.
+
+        When the room left is taken by calls still in flight, wait for them to settle rather than
+        give up: the run ends only when nothing is in flight and the call still doesn't fit.
+        """
+        with _BUDGET_CV:
+            while True:
+                left, money, granted, limited = self.available(), self.cost_left(), max_out, None
+                if left is not None:
+                    if left - estimate < 1:
+                        limited = "tokens"
+                    else:
+                        granted = min(granted, left - estimate)
+                if limited is None and money is not None and out_price > 0:
+                    affordable = int((money - estimate * in_price / 1e6) * 1e6 / out_price)
+                    if affordable < 1:
+                        limited = "cost"
+                    else:
+                        granted = min(granted, affordable)
+                if limited is None:
+                    tokens = estimate + granted if left is not None else 0
+                    dollars = (estimate * in_price + granted * out_price) / 1e6
+                    self.reserve(tokens)
+                    self.reserve_cost(dollars)
+                    return granted, tokens, dollars
+                pending = any(b.reserved > 0 or b.cost_reserved > 1e-12 for b in self.budgets)
+                seconds = self.seconds_left()
+                if not pending or self.cancelled() or (seconds is not None and seconds <= 0):
+                    return None, limited, 0.0
+                _BUDGET_CV.wait(0.25 if seconds is None else max(0.001, min(0.25, seconds)))
+
     def reserve(self, tokens: int) -> None:
         for budget in self.budgets:
             with budget.lock:
@@ -792,12 +828,15 @@ class _Context:
 
     def spend(self, tokens_in: int, tokens_out: int, cost: float = 0.0, *, reserved: int = 0,
               cost_reserved: float = 0.0) -> None:
-        for budget in self.budgets:
-            with budget.lock:
-                budget.reserved -= reserved
-                budget.cost_reserved -= cost_reserved
-                budget.spent += tokens_in + tokens_out
-                budget.cost += cost
+        with _BUDGET_CV:  # settled as one step, so a claim never sees the release without the spend
+            for budget in self.budgets:
+                with budget.lock:
+                    budget.reserved -= reserved
+                    budget.cost_reserved -= cost_reserved
+                    budget.spent += tokens_in + tokens_out
+                    budget.cost += cost
+            if reserved or cost_reserved:
+                _BUDGET_CV.notify_all()  # a worker waiting for room can look again
         self.count("input_tokens", tokens_in)
         self.count("output_tokens", tokens_out)
         if cost:
@@ -1390,27 +1429,16 @@ class Agent(_ToolCaller):
                 # estimated at four characters a token; a run's first call is estimated from its text.
                 estimate = (_estimate_text(messages) + len(request["system"] or "") // 4) if last_in is None \
                     else last_in + _estimate_text(messages[seen:])
-                left = context.available()
-                if left is not None:
-                    if estimate and estimate >= left:
-                        limit, status = "tokens", "budget_exhausted"
-                        break
-                    request["max_tokens"] = max(1, min(request["max_tokens"], left - estimate))
-                money = context.cost_left()
                 in_price, out_price = _cost_rates(self.app, label, model_id)
-                if money is not None and out_price > 0:
-                    request["max_tokens"] = min(request["max_tokens"],
-                                                int((money - estimate * in_price / 1e6) * 1e6 / out_price))
-                if request["max_tokens"] < 1:
-                    limit, status = "cost", "budget_exhausted"
+                granted, reserved, cost_reserved = context.claim(estimate, request["max_tokens"], in_price, out_price)
+                if granted is None:
+                    limit, status = reserved, "budget_exhausted"
+                    reserved, cost_reserved = 0, 0.0
                     break
+                request["max_tokens"] = granted
                 seconds = context.seconds_left()
                 if seconds is not None:
                     request["timeout"] = max(0.001, seconds)
-                reserved = (estimate + request["max_tokens"]) if left is not None else 0
-                cost_reserved = (estimate * in_price + request["max_tokens"] * out_price) / 1e6
-                context.reserve(reserved)
-                context.reserve_cost(cost_reserved)
                 began = time.perf_counter()
                 reply = _as_reply(provider.complete(request))
             except Exception as exc:
