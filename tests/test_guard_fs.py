@@ -154,7 +154,8 @@ def test_symlink_swap_race(tree):
             try:
                 content = data.read_text("flip.txt")
             except core.GuardError as exc:
-                assert exc.reason in ("symlink", "not_found", "special_file"), exc.reason
+                # ELOOP from O_NOFOLLOW when the swap lands mid-open is reported as path_refused (Linux CI)
+                assert exc.reason in ("symlink", "not_found", "special_file", "path_refused"), exc.reason
                 seen["refused"] += 1
                 continue
             assert "outside" not in content
