@@ -204,7 +204,7 @@ def test_claude_desktop_points_at_an_env_file_and_says_how_to_make_it():
         "--env-file", "/home/dev/.config/acme/acme.env"]
     assert "env" not in emitted["entry"]
     assert any("chmod 600" in n and "ACME_API_TOKEN=" in n for n in emitted["notes"])
-    assert emitted["path"] == "/home/dev/.config/Claude/claude_desktop_config.json"
+    assert emitted["path"].replace(os.sep, "/") == "/home/dev/.config/Claude/claude_desktop_config.json"
     with pytest.raises(_install.InstallError) as caught:
         _emit("claude-desktop", "http")
     assert caught.value.reason == "unsupported"
@@ -577,7 +577,7 @@ def test_gemini_http_uses_httpurl_and_windsurf_serverurl():
     assert _emit("gemini", "http")["entry"]["httpUrl"] == "https://acme.example.com/mcp"
     assert _emit("windsurf", "http")["entry"]["serverUrl"] == "https://acme.example.com/mcp"
     assert _emit("gemini", "stdio", scope="user")["path"].replace(os.sep, "/") == "/home/dev/.gemini/settings.json"
-    assert _emit("gemini", "stdio")["path"] == "/work/acme/.gemini/settings.json"
+    assert _emit("gemini", "stdio")["path"].replace(os.sep, "/") == "/work/acme/.gemini/settings.json"
     command = _emit("gemini", "http")["command"]
     assert "-H 'Authorization: Bearer ${ACME_MCP_TOKEN}'" in command
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 import json
 import sqlite3
 import threading
@@ -545,6 +546,7 @@ class TestModelInstances:
         todo = app.Todo.create(title="x")
         assert isinstance(todo.created, datetime) and todo.created.tzinfo is not None
         created, updated = todo.created, todo.updated
+        time.sleep(0.02)   # Windows' clock ticks every ~16 ms before Python 3.13
         todo.title = "y"
         todo.save()
         assert todo.created == created
@@ -843,6 +845,7 @@ class TestQuerySet:
     def test_update(self, people):
         Todo = people.Todo
         before = Todo.get(title="Buy milk").updated
+        time.sleep(0.02)   # Windows' clock ticks every ~16 ms before Python 3.13
         assert Todo.filter(owner=people.alice).update(done=True, priority="1") == 2
         milk = Todo.get(title="Buy milk")
         assert milk.done is True and milk.priority == 1 and milk.updated > before
