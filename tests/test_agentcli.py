@@ -406,6 +406,7 @@ def _normalise(result):
     return result.exit_code, data
 
 
+@pytest.mark.skipif(os.name == "nt", reason="replaces the database under a running server: Windows locks it")
 def test_the_same_script_gives_the_same_answers_in_process_and_over_url(tmp_path):
     from test_mcp_client import running  # the live-server helper
 

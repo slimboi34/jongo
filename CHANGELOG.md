@@ -38,6 +38,14 @@ accelerator.
   system code page** (cp1252) instead of UTF-8.
 - **Windows: `jongo check` and other commands ended with a `UnicodeEncodeError`** when their
   output was piped or captured; a symbol the stream can't encode now prints as `?`.
+- **Windows: `app.files(...)` couldn't list a folder.** `list()`, and `exists()` or
+  `resolve()` on a folder, were refused with "Permission denied" (Windows can't open a
+  directory). The shared guard core changed, in WebCortex 2.11.1 too.
+- **Windows: an app file given with its drive** (`jongo dev D:\site\app.py`) was read as
+  `module:attr` and failed with "No module named 'D'".
+- Known limits on Windows: strict mode allows a declared program through `app.program(...)`
+  only, not through a raw `subprocess.run`; and tool code that scans descriptors can find the
+  agent CLI's saved stdout.
 - Known limit: with an SQLite older than 3.41 (python.org's Python 3.10 for macOS bundles
   one), a tool server's read-only SQLite connection refuses `SELECT * FROM pragma_table_info(...)`;
   `PRAGMA table_info(...)` works.

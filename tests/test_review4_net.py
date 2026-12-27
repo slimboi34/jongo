@@ -211,6 +211,7 @@ main = app.main
 '''
 
 
+@pytest.mark.skipif(os.name == "nt", reason="no descriptor above 255 to hide it at (a documented limit)")
 def test_tool_code_cannot_reach_the_saved_stdout(tmp_path):
     """r23 (wc-exec): a tool scanning descriptors 3-255 found the CLI's saved stdout and put a
     forged envelope on it ahead of the real one."""

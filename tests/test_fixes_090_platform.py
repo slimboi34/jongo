@@ -96,3 +96,44 @@ def test_the_browser_runtime_is_read_as_utf8(monkeypatch):
     monkeypatch.setattr(Path, "read_text", windows)
     source = bundle.runtime_source()
     assert "—" in source and "â€" not in source
+
+
+def test_a_files_root_lists_directories_where_they_cant_be_opened(tmp_path, monkeypatch):
+    """Windows can't os.open a directory (EACCES): Root.list(), and exists()/resolve() on a folder,
+    were refused with "the root data can't be opened: Permission denied"."""
+    from jongo.guard import _core as core
+
+    real_open = os.open
+
+    def windows_open(path, *args, **kwargs):
+        if not isinstance(path, int) and os.path.isdir(path):
+            raise PermissionError(13, "Permission denied")
+        return real_open(path, *args, **kwargs)
+
+    (tmp_path / "root" / "sub").mkdir(parents=True)
+    (tmp_path / "root" / "sub" / "deep.txt").write_text("deep", encoding="utf-8")
+    monkeypatch.setattr(core, "_POSIX_WALK", False)
+    monkeypatch.setattr(core.os, "open", windows_open)
+    data = core.Root("data", tmp_path / "root")
+    assert data.list() == [{"name": "sub", "type": "dir", "size": None}]
+    assert data.list("sub") == [{"name": "deep.txt", "type": "file", "size": 4}]
+    assert data.exists("sub") and data.resolve("sub") == os.path.join(data.path, "sub")
+    for name, reason in (("nope", "not_found"), ("sub/deep.txt", "special_file")):
+        with pytest.raises(core.GuardError) as caught:
+            data.list(name)
+        assert caught.value.reason == reason
+    with pytest.raises(core.GuardError):
+        data.read_bytes("sub")
+
+
+def test_an_app_file_with_a_drive_letter_is_a_path(monkeypatch):
+    """`jongo dev D:/site/app.py` imported a module called D: the first ":" was taken for module:attr."""
+    import ntpath
+
+    from jongo import cli
+
+    monkeypatch.setattr(cli.os.path, "splitdrive", ntpath.splitdrive)
+    for target in ("D:/no/such/app.py", "D:/no/such/app.py:app"):
+        with pytest.raises(cli.AppLoadError) as caught:
+            cli._import_app(target)
+        assert caught.value.code == "J503" and "D:/no/such/app.py" in str(caught.value), str(caught.value)

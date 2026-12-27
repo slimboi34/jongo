@@ -28,7 +28,7 @@ def run_in_node(functions: dict, tmp_path: Path) -> dict:
     script = bundler.render("const out = {};\n" + calls + "\nconsole.log(JSON.stringify(out));")
     path = tmp_path / "bundle.js"
     path.write_text(script, encoding="utf-8")
-    proc = subprocess.run([NODE, str(path)], capture_output=True, text=True, timeout=60)
+    proc = subprocess.run([NODE, str(path)], capture_output=True, encoding="utf-8", timeout=60)
     assert proc.returncode == 0, proc.stderr
     return json.loads(proc.stdout.strip().splitlines()[-1])
 

@@ -169,7 +169,8 @@ def test_golden(client, transport):
     if os.environ.get("JONGO_REGEN_GOLDEN") == "1":
         golden.parent.mkdir(parents=True, exist_ok=True)
         golden.write_text(emitted["text"], encoding="utf-8", newline="\n")
-    assert emitted["text"] == golden.read_text(encoding="utf-8"), f"{golden.name} differs (JONGO_REGEN_GOLDEN=1)"
+    text = emitted["text"].replace("\\\\", "/") if os.name == "nt" else emitted["text"]   # paths, in JSON
+    assert text == golden.read_text(encoding="utf-8"), f"{golden.name} differs (JONGO_REGEN_GOLDEN=1)"
     _parse(emitted)
     assert "ACME_API_TOKEN" in emitted["text"] or transport == "http" or client == "claude-desktop"
     if emitted["command"]:
@@ -199,7 +200,8 @@ def _parse(emitted):
 
 def test_claude_desktop_points_at_an_env_file_and_says_how_to_make_it():
     emitted = _emit("claude-desktop", "stdio", scope="user")
-    assert emitted["entry"]["args"][-2:] == ["--env-file", "/home/dev/.config/acme/acme.env"]
+    assert [a.replace(os.sep, "/") for a in emitted["entry"]["args"][-2:]] == [
+        "--env-file", "/home/dev/.config/acme/acme.env"]
     assert "env" not in emitted["entry"]
     assert any("chmod 600" in n and "ACME_API_TOKEN=" in n for n in emitted["notes"])
     assert emitted["path"] == "/home/dev/.config/Claude/claude_desktop_config.json"
@@ -213,7 +215,8 @@ def test_claude_desktop_points_at_an_env_file_and_says_how_to_make_it():
     ("linux", "/home/dev/.config/Claude/claude_desktop_config.json"),
 ])
 def test_desktop_location_per_platform(platform, expected):
-    assert _install.user_config_path("claude-desktop", home="/home/dev", platform=platform, environ={}) == expected
+    found = _install.user_config_path("claude-desktop", home="/home/dev", platform=platform, environ={})
+    assert found.replace(os.sep, "/") == expected
     windows = _install.user_config_path("claude-desktop", home="C:\\Users\\dev", platform="win32",
                                         environ={"APPDATA": "C:\\Users\\dev\\AppData\\Roaming"})
     assert windows.startswith("C:\\Users\\dev\\AppData\\Roaming") and windows.endswith("claude_desktop_config.json")
@@ -247,6 +250,7 @@ def test_unknown_client():
 # --------------------------------------------------------------------------- launchers --
 
 
+@pytest.mark.skipif(os.name == "nt", reason="the fixture's console script is a POSIX one (no .exe)")
 def test_launchers_of_a_published_package(installed):
     app, _, _ = installed
     found = launchers(app)
@@ -257,6 +261,7 @@ def test_launchers_of_a_published_package(installed):
     assert found["python"][1:] == ["-m", "jongo", "mcp", "serve", "acme_fake_tools.server"]
 
 
+@pytest.mark.skipif(os.name == "nt", reason="the fixture's console script is a POSIX one (no .exe)")
 def test_an_editable_install_cant_be_pinned(installed):
     app, info, _ = installed
     (info / "direct_url.json").write_text(json.dumps({"url": "file:///src/acme", "dir_info": {"editable": True}}),
@@ -571,7 +576,7 @@ def test_agent_sdk_snippets_read_secrets_from_the_environment():
 def test_gemini_http_uses_httpurl_and_windsurf_serverurl():
     assert _emit("gemini", "http")["entry"]["httpUrl"] == "https://acme.example.com/mcp"
     assert _emit("windsurf", "http")["entry"]["serverUrl"] == "https://acme.example.com/mcp"
-    assert _emit("gemini", "stdio", scope="user")["path"] == "/home/dev/.gemini/settings.json"
+    assert _emit("gemini", "stdio", scope="user")["path"].replace(os.sep, "/") == "/home/dev/.gemini/settings.json"
     assert _emit("gemini", "stdio")["path"] == "/work/acme/.gemini/settings.json"
     command = _emit("gemini", "http")["command"]
     assert "-H 'Authorization: Bearer ${ACME_MCP_TOKEN}'" in command

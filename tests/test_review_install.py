@@ -123,7 +123,8 @@ def test_a_plain_project_install_still_writes(dirs):
         result = _install.write(_install.plan(_emit(client, home=home, project=project)))
         assert result["written"] and Path(result["path"]).is_file()
     result = _install.write(_install.plan(_emit("cursor", scope="user", home=home, project=project)))
-    assert result["written"] and (home / ".cursor" / "mcp.json").stat().st_mode & 0o777 == 0o600
+    assert result["written"]
+    assert os.name == "nt" or (home / ".cursor" / "mcp.json").stat().st_mode & 0o777 == 0o600
 
 
 def test_a_leftover_temporary_file_does_not_break_the_write(dirs):

@@ -237,10 +237,11 @@ def quick() -> dict:
 
 def _stdio(tmp_path, payload: bytes, timeout=60):
     (tmp_path / "app.py").write_text(SERVER, encoding="utf-8")
-    script = ("import json, resource, subprocess, sys\n"
+    script = ("import json, subprocess, sys\n"
               "p = subprocess.run([sys.executable, '-m', 'jongo', 'mcp', 'serve', 'app.py'], input=sys.stdin.buffer.read(),"
               " capture_output=True)\n"
-              "usage = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss\n"
+              "try:\n    import resource\n    usage = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss\n"
+              "except ImportError:\n    usage = 0\n"   # Windows
               "sys.stdout.buffer.write(json.dumps({'rss': usage, 'out': p.stdout.decode('utf-8', 'replace')}).encode())\n")
     done = subprocess.run([sys.executable, "-c", script], input=payload, capture_output=True, cwd=tmp_path,
                           timeout=timeout)

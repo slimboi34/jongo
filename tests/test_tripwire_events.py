@@ -150,7 +150,8 @@ def test_programs(tmp_path):
         error = tripped(subprocess.run, ["/bin/echo", "x"], capture_output=True)
         assert error.detail["event"] == "subprocess.Popen"
         # the declared program itself, by its absolute path, is allowed
-        assert subprocess.run([sys.executable, "-c", "print(1)"], capture_output=True).returncode == 0
+        if os.name == "posix":   # Windows' event has one command-line string, so only the helper is allowed there
+            assert subprocess.run([sys.executable, "-c", "print(1)"], capture_output=True).returncode == 0
         assert core.run_program(policy, ["python", "-c", "print(2)"]).stdout.strip() == "2"  # the helper
 
 
@@ -315,6 +316,7 @@ def outside(tmp_path):
     return path
 
 
+@pytest.mark.skipif(os.name != "posix", reason="dir_fd is POSIX")
 def test_dir_fd_relative_writes_are_judged_against_the_directory(tmp_path, outside):
     """t01: os.open("x", O_CREAT, dir_fd=<outside>) was judged against the working directory."""
     policy = strict(write_root=tmp_path / "root")
@@ -532,6 +534,7 @@ def test_set_data_must_write_the_sources_own_bytecode(tmp_path, monkeypatch):
     assert os.path.exists(cache)
 
 
+@pytest.mark.skipif(os.name != "posix", reason="dir_fd is POSIX")
 def test_raw_modules_and_raw_threads_are_refused(tmp_path, outside):
     """r2_g: posix.open/posix.mkfifo with dir_fd, a fresh import of _posixsubprocess, and
     _thread.start_new_thread(Thread()._bootstrap) went around the wrappers."""

@@ -669,4 +669,4 @@ def test_jongo_migrate_reports_the_refusal_with_its_code_and_hint(tmp_path):
     assert '[J303] couldn\'t migrate the database: Cannot change "item"."qty" from TEXT to INTEGER' in refused.stderr
     assert "--allow-destructive" in refused.stderr
     applied = cli("migrate", "--allow-destructive")
-    assert applied.returncode == 0 and "✓ Rebuild table" in applied.stdout
+    assert applied.returncode == 0 and ("✓ Rebuild table" in applied.stdout or "? Rebuild table" in applied.stdout)

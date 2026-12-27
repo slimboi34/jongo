@@ -80,7 +80,8 @@ def test_the_tool_server_template(tmp_path):
     workflow = (project / ".github" / "workflows" / "publish.yml").read_text(encoding="utf-8")
     assert all("@" in line and "#" in line for line in workflow.splitlines() if "uses:" in line)  # pinned by SHA
     env = {**_env(), "PYTHONPATH": os.pathsep.join([str(project / "src"), str(ROOT)]),
-           "ACME_TOOLS_API_TOKEN": "sk-fake-0123456789abcdef", "HOME": str(tmp_path / "home")}
+           "ACME_TOOLS_API_TOKEN": "sk-fake-0123456789abcdef", "HOME": str(tmp_path / "home"),
+           "USERPROFILE": str(tmp_path / "home")}
     (tmp_path / "home").mkdir()
     tests = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"], cwd=project, env=env,
                            capture_output=True, text=True, timeout=120)

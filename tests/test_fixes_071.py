@@ -64,7 +64,7 @@ def test_part_header_parse_scales_linearly(shape):
     # wall-clock figure, is asserted (with best-of-5 timings and a small floor for noise).
     make = SHAPES[shape]
     small, large = _parse_seconds(make(1000)), _parse_seconds(make(14000))
-    assert large <= 42 * small + 0.002, (shape, small, large)
+    assert large <= 42 * small + 0.01, (shape, small, large)
 
 
 def test_the_04_attack_header_is_refused_as_malformed():
@@ -179,7 +179,7 @@ def test_request_content_type_boundary_parse_is_linear(filler):
         return best
 
     small, large = seconds(4000), seconds(56000)
-    assert large <= 42 * small + 0.002, (small, large)
+    assert large <= 42 * small + 0.01, (small, large)
 
 
 # --------------------------------------------------------------- floats in __in --

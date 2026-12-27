@@ -47,8 +47,10 @@ def _import_app(target: str | None):
     from .app import Jongo
 
     target = target or os.environ.get("JONGO_APP") or "app.py"
+    drive, target = os.path.splitdrive(target)   # "D:\\site\\app.py:app" on Windows: the first ":" is the drive's
     target, _, attr = target.partition(":")
-    if target.endswith(".py") or os.sep in target:
+    target = drive + target
+    if target.endswith(".py") or os.sep in target or (os.altsep and os.altsep in target):
         path = Path(target).resolve()
         if not path.exists():
             raise AppLoadError(f"can't find {target}", code="J503",

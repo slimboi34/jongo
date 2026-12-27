@@ -577,6 +577,7 @@ def test_the_guide_tool_server_runs_as_written(monkeypatch, tmp_path):
 
     monkeypatch.setenv("ACME_API_TOKEN", "sk-guide-0123456789abcdef")
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))   # Windows' ~
     (tmp_path / "acme-data").mkdir()
     (tmp_path / "acme-data" / "n.md").write_text("note", encoding="utf-8")
     section = _section("## 26. Tool servers: MCP servers and CLIs for other systems")

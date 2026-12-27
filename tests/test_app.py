@@ -1,6 +1,7 @@
 """End-to-end tests of the web layer through the in-process test client."""
 from __future__ import annotations
 
+import os
 import json
 import re
 import shutil
@@ -256,7 +257,7 @@ def test_bundle_is_valid_javascript(app, tmp_path):
     js, _ = app.bundle()
     path = tmp_path / "app.js"
     path.write_text(js, encoding="utf-8")
-    result = subprocess.run(["node", "--check", str(path)], capture_output=True, text=True)
+    result = subprocess.run(["node", "--check", str(path)], capture_output=True, encoding="utf-8")
     assert result.returncode == 0, result.stderr
 
 
@@ -264,18 +265,19 @@ def test_example_todo_app_compiles(tmp_path):
     example = HERE.parent / "examples" / "todo"
     code = (
         "import sys; sys.path.insert(0, '.');"
-        "import app; js, h = app.app.bundle(); open(sys.argv[1], 'w').write(js)"
+        "import app; js, h = app.app.bundle(); open(sys.argv[1], 'w', encoding='utf-8').write(js)"
     )
     out = tmp_path / "todo.js"
     import sys
 
     result = subprocess.run(
         [sys.executable, "-c", code, str(out)], cwd=example, capture_output=True, text=True,
-        env={"JONGO_DATABASE": ":memory:", "PATH": "/usr/bin:/bin"},
+        env={"JONGO_DATABASE": ":memory:", "PATH": "/usr/bin:/bin",
+             **{k: os.environ[k] for k in ("SYSTEMROOT",) if k in os.environ}},   # Windows sockets need it
     )
     assert result.returncode == 0, result.stderr
     if shutil.which("node"):
-        check = subprocess.run(["node", "--check", str(out)], capture_output=True, text=True)
+        check = subprocess.run(["node", "--check", str(out)], capture_output=True, encoding="utf-8")
         assert check.returncode == 0, check.stderr
 
 

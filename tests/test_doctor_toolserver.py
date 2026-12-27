@@ -93,6 +93,7 @@ def test_a_root_that_is_the_home_directory_warns(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))   # Windows' ~
     app = Jongo("doctor_home_root", root=tmp_path)
     app.tool_server = True
     app.files("everything", home)

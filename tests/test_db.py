@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import json
 import sqlite3
 import threading
@@ -98,7 +99,7 @@ class TestConnection:
         assert connection._parse_url("sqlite:///:memory:") == ("sqlite", ":memory:")
         assert connection._parse_url("sqlite://") == ("sqlite", ":memory:")
         assert connection._parse_url(f"sqlite:///{tmp_path}/abs.sqlite3") == ("sqlite", str(tmp_path / "abs.sqlite3"))
-        assert connection._parse_url("sqlite:///rel.sqlite3")[1].endswith("/rel.sqlite3")
+        assert connection._parse_url("sqlite:///rel.sqlite3")[1].endswith(os.sep + "rel.sqlite3")
         assert connection._parse_url(tmp_path / "plain.sqlite3") == ("sqlite", str(tmp_path / "plain.sqlite3"))
 
     def test_parse_postgres_urls(self):

@@ -168,7 +168,7 @@ def test_error_dict_points_at_the_app_frame():
         broken()
     except ZeroDivisionError as exc:
         d = error_dict(exc, ROOT)
-    assert d["code"] == "J000" and d["file"] == "tests/test_diagnostics.py" and isinstance(d["line"], int)
+    assert d["code"] == "J000" and d["file"].replace(os.sep, "/") == "tests/test_diagnostics.py" and isinstance(d["line"], int)
 
 
 def _compile_error(source: str, tmp_path, name: str) -> CompileError:
@@ -675,7 +675,7 @@ def test_doctor_cli_healthy(tmp_path):
     (tmp_path / "app.py").write_text(GOOD_APP, encoding="utf-8")
     proc = run_cli("doctor", cwd=tmp_path)
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert "✓ python" in proc.stdout and "healthy" in proc.stdout
+    assert ("✓ python" in proc.stdout or "? python" in proc.stdout) and "healthy" in proc.stdout
     report = json.loads(run_cli("doctor", "--json", cwd=tmp_path).stdout)
     assert report["ok"] is True
 

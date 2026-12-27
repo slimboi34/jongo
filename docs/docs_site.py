@@ -267,7 +267,7 @@ def Search(entries):
 
 
 def guide_blocks():
-    return parse(GUIDE.read_text())
+    return parse(GUIDE.read_text(encoding="utf-8"))
 
 
 def shell(body, blocks):
@@ -320,12 +320,12 @@ def pattern(name: str):
         return shell([h1("Not found"), p("No such pattern."), a("Back", href="/patterns")], blocks)
     return shell([h1(name.replace("_", " ")),
                   p(a("← all patterns", href="/patterns")),
-                  pre(code(path.read_text()), class_=s.code)], blocks)
+                  pre(code(path.read_text(encoding="utf-8")), class_=s.code)], blocks)
 
 
 def _summary(path: Path) -> str:
     """The first line of the module docstring."""
-    text = path.read_text()
+    text = path.read_text(encoding="utf-8")
     if text.startswith('"""'):
         return text[3:].split("\n", 1)[0].strip()
     return path.stem

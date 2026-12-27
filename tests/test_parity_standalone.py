@@ -94,7 +94,7 @@ def transcript(tmp_path_factory):
     home = root / "home"
     (home / "acme-tools-notes").mkdir(parents=True)
     (home / "acme-tools-notes" / "standup.md").write_text("ship it", encoding="utf-8")
-    env = {**os.environ, "HOME": str(home)}
+    env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home)}
     env.pop("JONGO_AUDIT_LOG", None)
     done = subprocess.run([sys.executable, "-c", RUNNER, json.dumps(SCRIPT)], cwd=project, capture_output=True,
                           timeout=120, env=env)
