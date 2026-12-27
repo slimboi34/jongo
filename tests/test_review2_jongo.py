@@ -129,7 +129,7 @@ def test_a_prompts_refusal_keeps_its_code(strict_app, tmp_path):
     @strict_app.prompt()
     def writes(topic: str) -> str:
         """Writes outside the roots."""
-        target.write_text(topic)
+        target.write_text(topic, encoding="utf-8")
         return topic
 
     answer = McpServer(strict_app, tools=None).handle(

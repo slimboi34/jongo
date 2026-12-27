@@ -288,6 +288,10 @@ def test_sqlite_refused(sqlite_root, sql, monkeypatch):
 
 @pytest.mark.parametrize("sql", VECTORS["sqlite"]["allowed"])
 def test_sqlite_allowed(sqlite_root, sql):
+    import sqlite3
+
+    if "FROM pragma_" in sql and sqlite3.sqlite_version_info < (3, 41):
+        pytest.skip("an older SQLite asks the authorizer for more, and is refused (a documented limit)")
     connection = core.sqlite_readonly(sqlite_root, "app.db")
     connection.execute(sql).fetchall()
     connection.close()

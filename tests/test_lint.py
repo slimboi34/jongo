@@ -254,7 +254,7 @@ def test_lock_and_pin_for_a_tool_server_project(tmp_path, monkeypatch):
         codes = sorted(w["code"] for w in report["warnings"] if w["kind"] == "security")
         assert codes == ["J530", "J531"], report["warnings"]
         write_lock(module.app)
-        assert json.loads((project / "tools.lock").read_text())["algorithm"] == "agent-defs-v1"
+        assert json.loads((project / "tools.lock").read_text(encoding="utf-8"))["algorithm"] == "agent-defs-v1"
         codes = sorted(w["code"] for w in lint_app(module.app)["warnings"] if w["kind"] == "security")
         assert codes == ["J531"]
 

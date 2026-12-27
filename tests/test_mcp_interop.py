@@ -67,7 +67,7 @@ def _env(**extra):
 
 @pytest.fixture()
 def project(tmp_path):
-    (tmp_path / "app.py").write_text(INTEROP_SOURCE)
+    (tmp_path / "app.py").write_text(INTEROP_SOURCE, encoding="utf-8")
     setup = "import app\nfrom jongo import db, auth\ndb.migrate()\nauth.User.create_user('root', 'pw', is_admin=True)\n"
     done = subprocess.run([sys.executable, "-c", setup], cwd=tmp_path, env=_env(), capture_output=True, text=True,
                           timeout=60)
@@ -143,7 +143,7 @@ async def _scenario(target, mode, project):
         while not marker.exists() and time.monotonic() < deadline:
             await asyncio.sleep(0.1)
         assert marker.exists(), "the server saw the cancel and the tool stopped"
-        assert int(marker.read_text()) < 300
+        assert int(marker.read_text(encoding="utf-8")) < 300
 
 
 @pytest.mark.parametrize("mode", MODES)

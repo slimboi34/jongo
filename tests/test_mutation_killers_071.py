@@ -33,7 +33,7 @@ NODE = shutil.which("node")
 ])
 def test_literal_zero_divisor_and_negative_power_match_cpython(expr, expected, tmp_path):
     path = tmp_path / "m_killer.py"
-    path.write_text(f"def f():\n    return {expr}\n")
+    path.write_text(f"def f():\n    return {expr}\n", encoding="utf-8")
     spec = importlib.util.spec_from_file_location("m_killer", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)

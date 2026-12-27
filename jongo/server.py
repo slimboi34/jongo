@@ -6,13 +6,14 @@ from __future__ import annotations
 
 import logging
 import os
+import socket
 import subprocess
 import sys
 import threading
 import time
 import types
 from pathlib import Path
-from socketserver import ThreadingMixIn
+from socketserver import TCPServer, ThreadingMixIn
 from wsgiref.simple_server import ServerHandler, WSGIRequestHandler, WSGIServer
 
 from .errors import CompileError, JongoError
@@ -27,10 +28,30 @@ def color(text: str, code: str) -> str:
     return f"\033[{code}m{text}\033[0m" if sys.stderr.isatty() else text
 
 
+def bind_without_lookup(server) -> None:
+    """``server_bind`` for the standard library's HTTP servers, without its reverse DNS lookup.
+
+    ``HTTPServer.server_bind`` calls ``socket.getfqdn(host)`` after ``bind()`` and before
+    ``listen()``. Where reverse DNS is slow (macOS on some networks) the port then refuses
+    connections for as long as the lookup takes, tens of seconds. The name is only the fallback
+    for a request without a Host header, so the one this machine already knows is enough."""
+    TCPServer.server_bind(server)
+    host, server.server_port = server.server_address[:2]
+    if host in ("127.0.0.1", "::1"):
+        host = "localhost"
+    elif host in ("", "0.0.0.0", "::"):
+        host = socket.gethostname()
+    server.server_name = host
+
+
 class ThreadingWSGIServer(ThreadingMixIn, WSGIServer):
     daemon_threads = True
     allow_reuse_address = True
     request_queue_size = 128
+
+    def server_bind(self):
+        bind_without_lookup(self)
+        self.setup_environ()
 
 
 class _ServerHandler(ServerHandler):

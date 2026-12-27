@@ -31,7 +31,7 @@ def _run_js(fn, tmp_path):
     b = Bundler(roots=[HERE])
     js = b.resolve(fn.__name__, fn)
     p = tmp_path / "b.js"
-    p.write_text(b.render(f"console.log(JSON.stringify({js}()));"))
+    p.write_text(b.render(f"console.log(JSON.stringify({js}()));"), encoding="utf-8")
     proc = subprocess.run([NODE, str(p)], capture_output=True, text=True, timeout=60)
     assert proc.returncode == 0, proc.stderr
     return json.loads(proc.stdout.strip().splitlines()[-1])

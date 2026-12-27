@@ -60,7 +60,7 @@ def _codes_in_source() -> set[str]:
     """Every "Jnnn" string literal in the package, outside the CATALOGUE definition itself."""
     found = set()
     for path in PACKAGE.rglob("*.py"):
-        tree = ast.parse(path.read_text())
+        tree = ast.parse(path.read_text(encoding="utf-8"))
         skip = set()
         for node in ast.walk(tree):
             if isinstance(node, (ast.Assign, ast.AnnAssign)):
@@ -90,7 +90,7 @@ def test_every_catalogue_entry_is_complete():
 
 
 def test_the_catalogue_is_documented_in_the_guide():
-    guide = (ROOT / "docs" / "guide.md").read_text()
+    guide = (ROOT / "docs" / "guide.md").read_text(encoding="utf-8")
     missing = [code for code, entry in CATALOGUE.items() if f"| `{code}` | {entry['title']} |" not in guide]
     assert not missing, f"error codes missing from docs/guide.md: {missing}"
 
@@ -173,7 +173,7 @@ def test_error_dict_points_at_the_app_frame():
 
 def _compile_error(source: str, tmp_path, name: str) -> CompileError:
     path = tmp_path / f"{name}.py"
-    path.write_text(textwrap.dedent(source))
+    path.write_text(textwrap.dedent(source), encoding="utf-8")
     sys.path.insert(0, str(tmp_path))
     try:
         module = __import__(name)
@@ -597,7 +597,7 @@ def test_doctor_reports_pending_migrations_and_unreachable_databases(tmp_path):
         assert any("diag_old" in op for op in migrations["pending"])
 
         db.configure(str(tmp_path / "a-file" / "x.sqlite3"))
-        (tmp_path / "a-file").write_text("not a directory")
+        (tmp_path / "a-file").write_text("not a directory", encoding="utf-8")
         database_check = _ids(jongo.doctor(app))["database"]
         assert database_check["status"] == "fail" and database_check["code"] == "J301"
     finally:
@@ -672,7 +672,7 @@ def x(id):
 
 
 def test_doctor_cli_healthy(tmp_path):
-    (tmp_path / "app.py").write_text(GOOD_APP)
+    (tmp_path / "app.py").write_text(GOOD_APP, encoding="utf-8")
     proc = run_cli("doctor", cwd=tmp_path)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "✓ python" in proc.stdout and "healthy" in proc.stdout
@@ -681,7 +681,7 @@ def test_doctor_cli_healthy(tmp_path):
 
 
 def test_doctor_cli_compile_failure_exits_1_with_location(tmp_path):
-    (tmp_path / "app.py").write_text(BROKEN_COMPONENT)
+    (tmp_path / "app.py").write_text(BROKEN_COMPONENT, encoding="utf-8")
     proc = run_cli("doctor", "--json", cwd=tmp_path)
     assert proc.returncode == 1
     failed = [c for c in json.loads(proc.stdout)["checks"] if c["status"] == "fail"]
@@ -691,7 +691,7 @@ def test_doctor_cli_compile_failure_exits_1_with_location(tmp_path):
 
 
 def test_doctor_cli_production_flag(tmp_path):
-    (tmp_path / "app.py").write_text(GOOD_APP.replace('"k" * 40', '"weak"'))
+    (tmp_path / "app.py").write_text(GOOD_APP.replace('"k" * 40', '"weak"'), encoding="utf-8")
     assert run_cli("doctor", cwd=tmp_path).returncode == 0
     proc = run_cli("doctor", "--production", "--json", cwd=tmp_path)
     assert proc.returncode == 1 and _ids(json.loads(proc.stdout))["secret_key"]["code"] == "J501"
@@ -700,21 +700,21 @@ def test_doctor_cli_production_flag(tmp_path):
 def test_cli_load_errors_have_codes(tmp_path):
     missing = run_cli("check", cwd=tmp_path)
     assert missing.returncode == 1 and "[J503]" in missing.stderr and "hint:" in missing.stderr
-    (tmp_path / "app.py").write_text("x = 1\n")
+    (tmp_path / "app.py").write_text("x = 1\n", encoding="utf-8")
     no_app = run_cli("doctor", "--json", cwd=tmp_path)
     assert no_app.returncode == 1 and _ids(json.loads(no_app.stdout))["app"]["code"] == "J504"
-    (tmp_path / "app.py").write_text(BROKEN_ROUTE)
+    (tmp_path / "app.py").write_text(BROKEN_ROUTE, encoding="utf-8")
     proc = run_cli("check", "--json", cwd=tmp_path)
     problem = json.loads(proc.stdout)["problems"][0]
     assert proc.returncode == 1 and problem["kind"] == "load" and problem["code"] == "J201"
     assert problem["file"] == "app.py" and problem["line"] == 11
-    (tmp_path / "app.py").write_text("import nonexistent_module_xyz\n")
+    (tmp_path / "app.py").write_text("import nonexistent_module_xyz\n", encoding="utf-8")
     crash = run_cli("check", cwd=tmp_path)
     assert crash.returncode == 1 and "[J509]" in crash.stderr and "app.py:1" in crash.stderr
 
 
 def test_check_cli_shows_codes(tmp_path):
-    (tmp_path / "app.py").write_text(BROKEN_COMPONENT)
+    (tmp_path / "app.py").write_text(BROKEN_COMPONENT, encoding="utf-8")
     report = json.loads(run_cli("check", "--json", cwd=tmp_path).stdout)
     assert report["problems"][0]["code"] == "J101"
     text = run_cli("check", cwd=tmp_path).stdout
@@ -776,7 +776,7 @@ def test_context_pack_and_scaffold_point_at_the_diagnostics(tmp_path):
     text = jongo.context(diag_app)
     for command in ("jongo doctor", "jongo explain", "jongo status"):
         assert command in text
-    scaffold = (PACKAGE / "scaffold" / "AGENTS.md.tmpl").read_text()
+    scaffold = (PACKAGE / "scaffold" / "AGENTS.md.tmpl").read_text(encoding="utf-8")
     for command in ("jongo doctor --json", "jongo explain", "jongo status --json"):
         assert command in scaffold
 

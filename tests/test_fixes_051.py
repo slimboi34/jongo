@@ -235,7 +235,7 @@ def test_a_component_prop_named_on_something_is_fine(own_components):
 
 
 def test_check_does_not_create_the_sqlite_file(tmp_path):
-    (tmp_path / "app.py").write_text(APP.format(database="data/db.sqlite3"))
+    (tmp_path / "app.py").write_text(APP.format(database="data/db.sqlite3"), encoding="utf-8")
     report = json.loads(run_cli("check", "--json", cwd=tmp_path).stdout)
     assert report["ok"] is True
     assert any("item" in op["describe"] for op in report["pending_migrations"])
@@ -248,7 +248,7 @@ def test_unwritable_database_directory_is_reported_not_a_traceback(tmp_path):
     readonly.mkdir()
     readonly.chmod(0o555)
     try:
-        (tmp_path / "app.py").write_text(APP.format(database="ro/db.sqlite3"))
+        (tmp_path / "app.py").write_text(APP.format(database="ro/db.sqlite3"), encoding="utf-8")
         report = json.loads(run_cli("check", "--json", cwd=tmp_path).stdout)
         assert report["ok"] is False and report["problems"][0]["code"] == "J301"
 
@@ -265,10 +265,10 @@ def test_unwritable_database_directory_is_reported_not_a_traceback(tmp_path):
 
 
 def test_run_warns_about_pending_migrations(tmp_path):
-    (tmp_path / "app.py").write_text(APP.format(database="db.sqlite3"))
+    (tmp_path / "app.py").write_text(APP.format(database="db.sqlite3"), encoding="utf-8")
     assert run_cli("migrate", cwd=tmp_path).returncode == 0
     (tmp_path / "app.py").write_text(APP.format(database="db.sqlite3").replace(
-        "    name = db.Text()", "    name = db.Text()\n    price = db.Int(default=0)"))
+        "    name = db.Text()", "    name = db.Text()\n    price = db.Int(default=0)"), encoding="utf-8")
     result = run_python('''
         import logging, sys
         sys.path.insert(0, ".")
@@ -281,7 +281,7 @@ def test_run_warns_about_pending_migrations(tmp_path):
 
 
 def test_port_in_use_exits_with_its_own_status(tmp_path):
-    (tmp_path / "app.py").write_text(APP.format(database=":memory:"))
+    (tmp_path / "app.py").write_text(APP.format(database=":memory:"), encoding="utf-8")
     with socket.socket() as taken:
         taken.bind(("127.0.0.1", 0))
         taken.listen()
@@ -309,7 +309,7 @@ def test_explain_accepts_a_bare_number():
 
 
 def test_missing_module_hint_says_how_to_install(tmp_path):
-    (tmp_path / "app.py").write_text("import surely_not_installed_051\n")
+    (tmp_path / "app.py").write_text("import surely_not_installed_051\n", encoding="utf-8")
     report = json.loads(run_cli("check", "--json", cwd=tmp_path).stdout)
     problem = report["problems"][0]
     assert problem["code"] == "J509" and "pip install surely_not_installed_051" in problem["hint"]

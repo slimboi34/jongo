@@ -524,7 +524,7 @@ def _mentions_static(app) -> bool:
         return True
     for path in app.root.glob("*.py"):
         try:
-            if needle in path.read_text(errors="ignore"):
+            if needle in path.read_text(encoding="utf-8", errors="ignore"):
                 return True
         except OSError:
             continue

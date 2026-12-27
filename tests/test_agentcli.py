@@ -121,7 +121,7 @@ def test_exit_8_the_app_could_not_be_loaded(tmp_path):
     missing = subprocess.run([sys.executable, "-m", "jongo", "cli", "--app", "missing.py", "list"], cwd=tmp_path,
                              capture_output=True, text=True, timeout=60, env=_env())
     assert missing.returncode == 8 and json.loads(missing.stdout)["error"]["code"] == "J503"
-    (tmp_path / "app.py").write_text("raise RuntimeError('broken at import')\n")
+    (tmp_path / "app.py").write_text("raise RuntimeError('broken at import')\n", encoding="utf-8")
     broken = subprocess.run([sys.executable, "-m", "jongo", "cli", "list"], cwd=tmp_path, capture_output=True,
                             text=True, timeout=60, env=_env())
     assert broken.returncode == 8 and json.loads(broken.stdout)["error"]["code"] == "J509"
@@ -198,7 +198,7 @@ def test_input_dash_reads_stdin_and_flags_override(app):
 
 
 def test_nothing_reads_stdin_without_a_dash(tmp_path):
-    (tmp_path / "app.py").write_text(NOTES_SOURCE)
+    (tmp_path / "app.py").write_text(NOTES_SOURCE, encoding="utf-8")
     assert subprocess.run([sys.executable, "-m", "jongo", "migrate"], cwd=tmp_path, env=_env(),
                           capture_output=True, timeout=60).returncode == 0
     process = subprocess.Popen([sys.executable, "-m", "jongo", "cli", "list-notes"], cwd=tmp_path, env=_env(),
@@ -256,16 +256,16 @@ def test_help_and_version(app):
 
 def test_agents_md_writes_only_its_block_and_is_idempotent(app, tmp_path):
     target = tmp_path / "AGENTS.md"
-    target.write_text("# My project\n\nHand-written notes.\n")
+    target.write_text("# My project\n\nHand-written notes.\n", encoding="utf-8")
     first = run_cli(app, ["agents-md", "--write", str(target)])
     assert first.exit_code == 0 and first.json["result"]["changed"] is True
-    text = target.read_text()
+    text = target.read_text(encoding="utf-8")
     assert text.startswith("# My project\n\nHand-written notes.\n") and MARK_START in text and MARK_END in text
     assert "| `delete-note` | Delete a note permanently. | yes |" in text
     assert run_cli(app, ["agents-md", "--write", str(target)]).json["result"]["changed"] is False
-    target.write_text(text.replace("Hand-written notes.", "Edited by hand.") + "\nAfter the block.\n")
+    target.write_text(text.replace("Hand-written notes.", "Edited by hand.") + "\nAfter the block.\n", encoding="utf-8")
     run_cli(app, ["agents-md", "--write", str(target)])
-    again = target.read_text()
+    again = target.read_text(encoding="utf-8")
     assert "Edited by hand." in again and again.endswith("After the block.\n") and again.count(MARK_START) == 1
     assert MARK_START in run_cli(app, ["agents-md"]).json["result"]
 
@@ -281,7 +281,7 @@ def test_a_closed_pipe_exits_quietly(app):
 
 
 def test_createadmin_refuses_to_prompt_off_a_terminal(tmp_path):
-    (tmp_path / "app.py").write_text("from jongo import Jongo\napp = Jongo(__name__, database='x.sqlite3')\n")
+    (tmp_path / "app.py").write_text("from jongo import Jongo\napp = Jongo(__name__, database='x.sqlite3')\n", encoding="utf-8")
     done = subprocess.run([sys.executable, "-m", "jongo", "createadmin"], cwd=tmp_path, env=_env(),
                           stdin=subprocess.PIPE, capture_output=True, text=True, timeout=30)
     assert done.returncode == 2 and "J517" in done.stderr
@@ -409,7 +409,7 @@ def _normalise(result):
 def test_the_same_script_gives_the_same_answers_in_process_and_over_url(tmp_path):
     from test_mcp_client import running  # the live-server helper
 
-    (tmp_path / "app.py").write_text(NOTES_SOURCE)
+    (tmp_path / "app.py").write_text(NOTES_SOURCE, encoding="utf-8")
     env = _env(NOTES_ADMIN_TOKEN="admin-token-" + "z" * 20)
     setup = "import app\nfrom jongo import db, auth\ndb.migrate()\nauth.User.create_user('root', 'pw', is_admin=True)\n"
 
@@ -449,7 +449,7 @@ def test_a_real_terminal_gets_text_and_a_pipe_gets_json(tmp_path):
     import pty
     import select
 
-    (tmp_path / "app.py").write_text(NOTES_SOURCE)
+    (tmp_path / "app.py").write_text(NOTES_SOURCE, encoding="utf-8")
     assert subprocess.run([sys.executable, "-m", "jongo", "migrate"], cwd=tmp_path, env=_env(),
                           capture_output=True, timeout=60).returncode == 0
     piped = subprocess.run([sys.executable, "-m", "jongo", "cli", "list"], cwd=tmp_path, env=_env(),

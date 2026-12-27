@@ -195,7 +195,7 @@ def _cli(*argv, cwd):
 
 
 def test_cli_check_json_is_data_an_agent_can_act_on(tmp_path):
-    (tmp_path / "app.py").write_text(BROKEN)
+    (tmp_path / "app.py").write_text(BROKEN, encoding="utf-8")
     proc = _cli("check", "--json", cwd=tmp_path)
     assert proc.returncode == 1, proc.stderr
     report = json.loads(proc.stdout)
@@ -208,7 +208,7 @@ def test_cli_check_json_is_data_an_agent_can_act_on(tmp_path):
     assert report["counts"]["components"] == 1
 
     (tmp_path / "app.py").write_text(BROKEN.replace("    import os                      # there is no `os` in the browser\n"
-                                                    "    return div(os.getcwd())", "    return div('fixed')"))
+                                                    "    return div(os.getcwd())", "    return div('fixed')"), encoding="utf-8")
     proc = _cli("check", "--json", cwd=tmp_path)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     report = json.loads(proc.stdout)
@@ -218,12 +218,12 @@ def test_cli_check_json_is_data_an_agent_can_act_on(tmp_path):
 
 def test_cli_context_and_routes_json(tmp_path):
     (tmp_path / "app.py").write_text(BROKEN.replace("    import os                      # there is no `os` in the browser\n"
-                                                    "    return div(os.getcwd())", "    return div('ok')"))
+                                                    "    return div(os.getcwd())", "    return div('ok')"), encoding="utf-8")
     proc = _cli("context", cwd=tmp_path)
     assert proc.returncode == 0, proc.stderr
     assert "## The rules of the framework" in proc.stdout and "### `Thing` — table `thing`" in proc.stdout
     proc = _cli("context", "-o", "AGENTS.md", cwd=tmp_path)
-    assert proc.returncode == 0 and (tmp_path / "AGENTS.md").read_text().startswith("# ")
+    assert proc.returncode == 0 and (tmp_path / "AGENTS.md").read_text(encoding="utf-8").startswith("# ")
     proc = _cli("routes", "--json", cwd=tmp_path)
     assert proc.returncode == 0, proc.stderr
     assert json.loads(proc.stdout)["pages"][0]["path"] == "/"
@@ -232,10 +232,10 @@ def test_cli_context_and_routes_json(tmp_path):
 def test_new_project_ships_agent_instructions(tmp_path):
     proc = _cli("new", "site", cwd=tmp_path)
     assert proc.returncode == 0, proc.stderr
-    agents = (tmp_path / "site" / "AGENTS.md").read_text()
+    agents = (tmp_path / "site" / "AGENTS.md").read_text(encoding="utf-8")
     assert agents.startswith("# site — notes for coding agents")
     assert "jongo check --json" in agents and "jongo context" in agents
-    assert (tmp_path / "site" / "CLAUDE.md").read_text().strip() == "@AGENTS.md"
+    assert (tmp_path / "site" / "CLAUDE.md").read_text(encoding="utf-8").strip() == "@AGENTS.md"
     # and the scaffold itself checks clean
     proc = _cli("check", "--json", cwd=tmp_path / "site")
     assert proc.returncode == 0, proc.stdout + proc.stderr

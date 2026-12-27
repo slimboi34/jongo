@@ -589,7 +589,7 @@ def test_no_model_is_a_clear_error_and_there_is_no_default(app, monkeypatch):
     monkeypatch.setenv("JONGO_AGENT_MODEL", "fake/anything")
     app.agent_provider("fake", FakeModel(["from the environment"]))
     assert agent.run("hi").output == "from the environment"
-    source = Path(agents.__file__).read_text()
+    source = Path(agents.__file__).read_text(encoding="utf-8")
     assert 'model: str = "' not in source and "DEFAULT_MODEL" not in source
 
 
@@ -883,12 +883,12 @@ def test_model_output_is_text_it_is_escaped_on_a_page_and_never_evaluated(app):
 
     html = TestClient(app).get("/answer").text
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html and "<script>alert(1)" not in html
-    source = Path(agents.__file__).read_text()
+    source = Path(agents.__file__).read_text(encoding="utf-8")
     assert "eval(" not in source and "exec(" not in source and "pickle" not in source
 
 
 def test_keys_are_read_from_the_environment_only():
-    source = Path(agents.__file__).read_text()
+    source = Path(agents.__file__).read_text(encoding="utf-8")
     assert "api_key=" not in source, "no provider takes a key as an argument"
     for provider in (AnthropicProvider, OpenAIProvider):
         with pytest.raises(TypeError):

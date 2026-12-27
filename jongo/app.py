@@ -637,7 +637,7 @@ class Jongo:
         self.secret_source = "file"
         try:
             if path.exists():
-                existing = path.read_text().strip()
+                existing = path.read_text(encoding="utf-8").strip()
                 if existing:
                     return existing
                 # An empty file (e.g. a crash mid-write) must never become an empty HMAC
@@ -651,7 +651,7 @@ class Jongo:
                 fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             except FileExistsError:  # another process (e.g. a worker) created it just now
                 time.sleep(0.05)
-                return path.read_text().strip() or secret
+                return path.read_text(encoding="utf-8").strip() or secret
             with os.fdopen(fd, "w") as fh:
                 fh.write(secret)
             return secret

@@ -74,7 +74,7 @@ def test_pattern_runs(path):
 @pytest.mark.parametrize("path", PATTERNS, ids=lambda p: p.stem)
 def test_pattern_explains_itself(path):
     """Each pattern opens with a docstring saying what it is and what to notice."""
-    text = path.read_text()
+    text = path.read_text(encoding="utf-8")
     assert text.startswith('"""'), f"{path.name} has no module docstring"
     assert "What to notice" in text, f"{path.name} does not say what to notice"
 
@@ -95,7 +95,7 @@ _NUMBER_WORDS = ("zero one two three four five six seven eight nine ten eleven t
 
 def test_the_patterns_readme_counts_the_patterns():
     """The README's opening count word and its table both match the files on disk."""
-    text = (PATTERN_DIR / "README.md").read_text()
+    text = (PATTERN_DIR / "README.md").read_text(encoding="utf-8")
     files = [p for p in PATTERNS if re.match(r"\d\d_", p.name)]
     first = re.search(r"^([A-Z][a-z]+) complete, runnable apps", text, re.M)
     assert first, "examples/patterns/README.md no longer opens with '<Number> complete, runnable apps'"

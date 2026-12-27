@@ -444,7 +444,7 @@ def test_a_forward_reference_is_checked_when_it_resolves(tmp_path):
             x: int
     ''')
     path = tmp_path / "forward_mod_070.py"
-    path.write_text(source)
+    path.write_text(source, encoding="utf-8")
     spec = importlib.util.spec_from_file_location("forward_mod_070", path)
     module = importlib.util.module_from_spec(spec)
     sys.modules["forward_mod_070"] = module

@@ -138,16 +138,14 @@ jobs:
           JONGO_EXPECT_ACCEL: "0"
         run: python -m pytest -q tests/test_accel_select.py tests/test_accel_security.py
 
-      # The full suite has only ever run on Linux in CI: on macOS and Windows it reports any
-      # existing platform failures without blocking, until they are known.
+      # Required on every OS: non-blocking here once hid real macOS and Windows bugs.
       - name: Whole suite, accelerated
-        continue-on-error: ${{ matrix.os != 'ubuntu-latest' }}
         env:
           JONGO_EXPECT_ACCEL: "1"
         run: python -m pytest -q
 
       - name: Whole suite, pure (JONGO_PURE=1)
-        continue-on-error: ${{ matrix.os != 'ubuntu-latest' }}
+        if: ${{ !cancelled() }}
         env:
           JONGO_PURE: "1"
           JONGO_EXPECT_ACCEL: "0"

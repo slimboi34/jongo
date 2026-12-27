@@ -63,7 +63,7 @@ def test_the_search_component_compiles_to_javascript(site):
 
 
 def test_the_markdown_renderer_handles_the_guide(site):
-    blocks = site.parse(site.GUIDE.read_text())
+    blocks = site.parse(site.GUIDE.read_text(encoding="utf-8"))
     kinds = {block["kind"] for block in blocks}
     assert {"h1", "h2", "p", "code", "list", "table"} <= kinds
     index = site.build_index(blocks)

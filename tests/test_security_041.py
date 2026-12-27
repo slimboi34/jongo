@@ -118,7 +118,7 @@ def test_url_attribute_check_ignores_case(name):
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
 def test_browser_url_attribute_check_ignores_case(tmp_path):
-    runtime = (ROOT / "jongo/compiler/pyrt.js").read_text() + "\n" + (ROOT / "jongo/compiler/dom.js").read_text()
+    runtime = (ROOT / "jongo/compiler/pyrt.js").read_text(encoding="utf-8") + "\n" + (ROOT / "jongo/compiler/dom.js").read_text(encoding="utf-8")
     script = tmp_path / "t.js"
     script.write_text(
         "const set = [];\n"
@@ -127,7 +127,7 @@ def test_browser_url_attribute_check_ignores_case(tmp_path):
         + '\n$setProp(node, "HREF", "javascript:alert(1)", undefined, false);'
         + '\n$setProp(node, "href", "/ok", undefined, false);'
         + "\nconsole.log(JSON.stringify(set));\n"
-    )
+    , encoding="utf-8")
     result = subprocess.run(["node", str(script)], capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout.strip().splitlines()[-1]) == [["href", "/ok"]]
@@ -158,7 +158,7 @@ def test_boot_json_escapes_every_angle_bracket(tmp_path):
 def test_local_secret_is_owner_only(tmp_path):
     Jongo("secret_test", root=tmp_path)
     path = tmp_path / ".jongo" / "secret"
-    assert len(path.read_text()) > 40
+    assert len(path.read_text(encoding="utf-8")) > 40
     if os.name == "posix":
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
@@ -166,9 +166,9 @@ def test_local_secret_is_owner_only(tmp_path):
 def test_empty_secret_file_is_replaced(tmp_path):
     path = tmp_path / ".jongo" / "secret"
     path.parent.mkdir()
-    path.write_text("")
+    path.write_text("", encoding="utf-8")
     app = Jongo("secret_test", root=tmp_path)
-    secret = path.read_text()
+    secret = path.read_text(encoding="utf-8")
     assert len(secret) > 40
     assert app.signer.key == Jongo("secret_test", root=tmp_path).signer.key
 

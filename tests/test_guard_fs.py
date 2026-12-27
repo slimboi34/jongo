@@ -217,7 +217,7 @@ def test_hard_link(tree):
     assert refused(data.open, "hard.txt", "a").reason == "hardlink"
     assert refused(data.open, "hard.txt", "w").reason == "hardlink"
     assert refused(data.resolve, "hard.txt").reason == "hardlink"
-    assert (outside / "secret.txt").read_text() == "top secret outside the root"
+    assert (outside / "secret.txt").read_text(encoding="utf-8") == "top secret outside the root"
     assert core.Root("data", root, hardlinks=True).read_text("hard.txt") == "top secret outside the root"
 
 

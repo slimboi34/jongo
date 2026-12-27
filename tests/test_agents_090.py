@@ -481,13 +481,13 @@ def test_tool_calls_and_model_calls_land_in_the_audit_log_without_secrets(app, t
     app._audit_log = AuditLog(str(log))
     model = FakeModel([FakeModel.tool("add_note", title="secret plans"), "ok"])
     app.agent("audited", instructions="x", tools=[app.t.add_note], model=model).run("go")
-    lines = [json.loads(line) for line in log.read_text().splitlines()]
+    lines = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
     tools = [r for r in lines if r.get("audit") == 1]
     models = [r for r in lines if r.get("agent_audit") == 1]
     assert [r["tool"] for r in tools] == ["add_note"] and tools[0]["principal"] == "agent:audited"
     assert tools[0]["surface"] == "http" and "arguments" not in tools[0]
     assert len(models) == 2 and models[0]["agent"] == "audited" and models[0]["input_tokens"] == 10
-    assert "secret plans" not in log.read_text()
+    assert "secret plans" not in log.read_text(encoding="utf-8")
     from jongo.guard import validate_audit
 
     assert all(validate_audit(r) == [] for r in tools), "tool records keep to the shared contract"

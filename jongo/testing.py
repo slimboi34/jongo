@@ -424,6 +424,8 @@ class FakeUpstream:
         import threading
         import urllib.parse
 
+        from .server import bind_without_lookup
+
         fake = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -460,7 +462,10 @@ class FakeUpstream:
 
             do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = _any
 
-        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        class Server(http.server.ThreadingHTTPServer):
+            server_bind = bind_without_lookup
+
+        self._server = Server(("127.0.0.1", 0), Handler)
         self._server.daemon_threads = True
         threading.Thread(target=self._server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
         return self

@@ -180,9 +180,9 @@ def _env():
 
 
 def test_context_update_rewrites_only_its_block_and_is_idempotent(tmp_path):
-    (tmp_path / "app.py").write_text(NOTES_SOURCE)
+    (tmp_path / "app.py").write_text(NOTES_SOURCE, encoding="utf-8")
     agents = tmp_path / "AGENTS.md"
-    agents.write_text("# Notes\n\nKeep this.\n")
+    agents.write_text("# Notes\n\nKeep this.\n", encoding="utf-8")
 
     def update():
         done = subprocess.run([sys.executable, "-m", "jongo", "context", "--update", "AGENTS.md"], cwd=tmp_path,
@@ -191,12 +191,12 @@ def test_context_update_rewrites_only_its_block_and_is_idempotent(tmp_path):
         return done.stdout
 
     assert "updated" in update()
-    first = agents.read_text()
+    first = agents.read_text(encoding="utf-8")
     assert first.startswith("# Notes\n\nKeep this.\n") and "| `delete-note` |" in first and "notes add-note" in first
-    assert "unchanged" in update() and agents.read_text() == first
-    agents.write_text(first.replace("Keep this.", "Edited.") + "Tail.\n")
+    assert "unchanged" in update() and agents.read_text(encoding="utf-8") == first
+    agents.write_text(first.replace("Keep this.", "Edited.") + "Tail.\n", encoding="utf-8")
     update()
-    assert agents.read_text().startswith("# Notes\n\nEdited.\n") and agents.read_text().endswith("Tail.\n")
+    assert agents.read_text(encoding="utf-8").startswith("# Notes\n\nEdited.\n") and agents.read_text(encoding="utf-8").endswith("Tail.\n")
 
 
 @pytest.mark.parametrize("target", ["examples/todo/app.py"] + sorted(

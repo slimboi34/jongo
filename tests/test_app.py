@@ -255,7 +255,7 @@ def test_assets_are_served(client):
 def test_bundle_is_valid_javascript(app, tmp_path):
     js, _ = app.bundle()
     path = tmp_path / "app.js"
-    path.write_text(js)
+    path.write_text(js, encoding="utf-8")
     result = subprocess.run(["node", "--check", str(path)], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
 

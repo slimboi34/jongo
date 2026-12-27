@@ -23,7 +23,7 @@ def _env(**extra):
 
 @pytest.fixture()
 def project(tmp_path):
-    (tmp_path / "app.py").write_text(NOTES_SOURCE)
+    (tmp_path / "app.py").write_text(NOTES_SOURCE, encoding="utf-8")
     setup = "import app\nfrom jongo import db, auth\ndb.migrate()\nauth.User.create_user('root', 'pw', is_admin=True)\n"
     assert subprocess.run([sys.executable, "-c", setup], cwd=tmp_path, env=_env(), timeout=60).returncode == 0
     return tmp_path
@@ -122,18 +122,18 @@ def test_config_parses_for_every_client_and_never_holds_the_token(project):
 
 def test_install_shows_then_merges_with_a_backup_and_is_idempotent(project):
     existing = {"mcpServers": {"other": {"command": "other-server"}}, "keep": True}
-    (project / ".mcp.json").write_text(json.dumps(existing))
-    before = (project / ".mcp.json").read_text()
+    (project / ".mcp.json").write_text(json.dumps(existing), encoding="utf-8")
+    before = (project / ".mcp.json").read_text(encoding="utf-8")
     shown = jongo(project, "mcp", "install", "--client", "claude-code,cursor")
-    assert shown.returncode == 0 and (project / ".mcp.json").read_text() == before
+    assert shown.returncode == 0 and (project / ".mcp.json").read_text(encoding="utf-8") == before
     assert not (project / ".cursor").exists(), "without --write nothing changes"
     written = jongo(project, "mcp", "install", "--client", "claude-code,cursor", "--write", "--json")
     assert written.returncode == 0, written.stdout
-    merged = json.loads((project / ".mcp.json").read_text())
+    merged = json.loads((project / ".mcp.json").read_text(encoding="utf-8"))
     assert merged["keep"] is True and merged["mcpServers"]["other"] == {"command": "other-server"}
     assert merged["mcpServers"]["notes"]["args"][-2:] == ["serve", str((project / "app.py").resolve())]
-    assert json.loads((project / ".mcp.json.bak").read_text()) == existing
-    assert json.loads((project / ".cursor" / "mcp.json").read_text())["mcpServers"]["notes"]["command"]
+    assert json.loads((project / ".mcp.json.bak").read_text(encoding="utf-8")) == existing
+    assert json.loads((project / ".cursor" / "mcp.json").read_text(encoding="utf-8"))["mcpServers"]["notes"]["command"]
     stamp = (project / ".mcp.json").stat().st_mtime_ns
     again = json.loads(jongo(project, "mcp", "install", "--client", "claude-code", "--write", "--json").stdout)
     assert again["result"][0]["changed"] is False and (project / ".mcp.json").stat().st_mtime_ns == stamp
@@ -147,7 +147,7 @@ def test_install_shows_then_merges_with_a_backup_and_is_idempotent(project):
     user = jongo(project, "mcp", "install", "--client", "claude-desktop", "--write", "--user-scope", "--json",
                  env=_env(HOME=str(home), APPDATA=str(home), XDG_CONFIG_HOME=str(home / ".config")))
     target = Path(json.loads(user.stdout)["result"][0]["file"])
-    assert target.is_relative_to(home) and json.loads(target.read_text())["mcpServers"]["notes"]
+    assert target.is_relative_to(home) and json.loads(target.read_text(encoding="utf-8"))["mcpServers"]["notes"]
 
 
 def test_list_over_url_against_a_live_server(project):

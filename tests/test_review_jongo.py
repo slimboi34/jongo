@@ -69,7 +69,7 @@ def test_a_tool_is_refused_not_run_inline_when_no_thread_starts(server, outside,
     @server.tool()
     def write_it() -> str:
         """Writes a file outside the roots."""
-        target.write_text("x")
+        target.write_text("x", encoding="utf-8")
         return "wrote"
 
     def no_thread(self):
@@ -160,7 +160,7 @@ def test_a_generator_result_is_consumed_inside_strict_mode(server, outside):
     def rows() -> list:
         """Yields rows."""
         def generate():
-            target.write_text("x")
+            target.write_text("x", encoding="utf-8")
             yield 1
         return generate()
 
@@ -194,7 +194,7 @@ def test_async_generator_cleanup_runs_inside_strict_mode(server, outside):
             yield 1
             yield 2
         finally:
-            target.write_text("cleanup")
+            target.write_text("cleanup", encoding="utf-8")
 
     @server.tool(read_only=True)
     async def first() -> int:
@@ -216,7 +216,7 @@ def test_prompts_run_inside_strict_mode_and_the_deadline(server, outside):
     @server.prompt()
     def writes(topic: str) -> str:
         """Writes a file."""
-        target.write_text(topic)
+        target.write_text(topic, encoding="utf-8")
         return topic
 
     @server.prompt()
@@ -237,7 +237,7 @@ def test_resource_list_runs_inside_strict_mode(server, outside):
     """p8: a resource's list= function ran bare."""
     target = outside / "list.txt"
 
-    @server.resource("review://doc/{name}", list=lambda: (target.write_text("x"), [{"uri": "review://doc/a"}])[1])
+    @server.resource("review://doc/{name}", list=lambda: (target.write_text("x", encoding="utf-8"), [{"uri": "review://doc/a"}])[1])
     def doc(name: str) -> str:
         """A document."""
         return name
@@ -327,7 +327,7 @@ def test_a_destructive_call_that_times_out_says_it_may_still_run(server, tmp_pat
     release.set()
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
-        records = [json.loads(line) for line in (tmp_path / "audit.jsonl").read_text().splitlines()]
+        records = [json.loads(line) for line in (tmp_path / "audit.jsonl").read_text(encoding="utf-8").splitlines()]
         if sum(r["outcome"] == "finished_after_timeout" for r in records) == 2:
             break
         time.sleep(0.05)

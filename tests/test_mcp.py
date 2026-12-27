@@ -521,7 +521,7 @@ def talk(tmp_path, messages, *args):
 
 
 def test_jongo_mcp_is_a_working_stdio_server(tmp_path):
-    (tmp_path / "app.py").write_text(APP)
+    (tmp_path / "app.py").write_text(APP, encoding="utf-8")
     assert cli(tmp_path, "migrate").returncode == 0
     hello = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
              "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}}
@@ -552,7 +552,7 @@ def test_jongo_mcp_is_a_working_stdio_server(tmp_path):
 
 
 def test_jongo_mcp_flags(tmp_path):
-    (tmp_path / "app.py").write_text(APP)
+    (tmp_path / "app.py").write_text(APP, encoding="utf-8")
     listed = cli(tmp_path, "mcp", "--list")
     assert listed.returncode == 0, listed.stderr
     data = json.loads(listed.stdout)
@@ -572,7 +572,7 @@ def test_jongo_mcp_flags(tmp_path):
 
 
 def test_jongo_sessions_lists_and_revokes(tmp_path):
-    (tmp_path / "app.py").write_text(APP.replace('print("booting the app")', ""))
+    (tmp_path / "app.py").write_text(APP.replace('print("booting the app")', ""), encoding="utf-8")
     assert json.loads(cli(tmp_path, "sessions", "--json").stdout) == {"sessions": []}
     assert cli(tmp_path, "migrate").returncode == 0
     for name in ("ann", "bob"):
@@ -602,7 +602,7 @@ def test_the_scaffold_and_the_context_pack_tell_an_agent_about_060(app):
     import jongo
     from jongo.introspect import RULES
 
-    scaffold = (Path(jongo.__file__).parent / "scaffold" / "AGENTS.md.tmpl").read_text()
+    scaffold = (Path(jongo.__file__).parent / "scaffold" / "AGENTS.md.tmpl").read_text(encoding="utf-8")
     for needle in ("jongo mcp", "jongo openapi", "jongo sessions --json", "forms.Schema", "return True", "rate_limit="):
         assert needle in scaffold, needle
     for needle in ("forms.Schema", "forms.validate", "J412", "rate_limit=", "revoke_sessions", "J213"):

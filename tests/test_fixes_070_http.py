@@ -755,7 +755,7 @@ def test_pages_refuse_foreign_framing_by_default():
 def test_root_comes_from_the_calling_file_when_the_name_is_not_a_module(tmp_path, monkeypatch):
     code = tmp_path / "code"
     code.mkdir()
-    (code / "shop.py").write_text('from jongo import Jongo\napp = Jongo("My Shop", secret_key="k" * 40)\n')
+    (code / "shop.py").write_text('from jongo import Jongo\napp = Jongo("My Shop", secret_key="k" * 40)\n', encoding="utf-8")
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
     monkeypatch.chdir(elsewhere)

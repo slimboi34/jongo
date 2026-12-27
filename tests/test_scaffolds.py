@@ -33,16 +33,16 @@ def test_each_template_checks_clean_and_passes_its_tests(tmp_path, template):
     tests = run(site, "-m", "pytest", "-q", "-p", "no:cacheprovider")
     assert tests.returncode == 0, tests.stdout + tests.stderr
     assert not (site / "db.sqlite3").exists(), "the scaffold's tests wrote to the app's real database"
-    assert (site / "CLAUDE.md").read_text() == "@AGENTS.md\n"
+    assert (site / "CLAUDE.md").read_text(encoding="utf-8") == "@AGENTS.md\n"
     if template == "app":
         return
     assert run(site, "-m", "jongo", "migrate").returncode == 0
     listed = json.loads(run(site, "-m", "jongo", "mcp", "list").stdout)["result"]
     assert [t["name"] for t in listed["tools"]] == ["add_bookmark", "delete_bookmark", "list_bookmarks"]
-    pyproject = (site / "pyproject.toml").read_text()
+    pyproject = (site / "pyproject.toml").read_text(encoding="utf-8")
     assert 'py-modules = ["app"]' in pyproject
     if template == "mcp":
-        assert json.loads((site / ".mcp.json").read_text())["mcpServers"]["site"]["args"] == ["mcp", "serve", "app.py"]
+        assert json.loads((site / ".mcp.json").read_text(encoding="utf-8"))["mcpServers"]["site"]["args"] == ["mcp", "serve", "app.py"]
     else:
         assert '[project.scripts]\nsite = "app:cli"' in pyproject
         entry = run(site, "-c", "import sys, app; sys.exit(app.cli(['add-bookmark', '--link', 'https://x.example', "
@@ -52,7 +52,7 @@ def test_each_template_checks_clean_and_passes_its_tests(tmp_path, template):
 
 def test_every_scaffolds_file_is_shipped_in_the_wheel():
     """pyproject's package-data globs must cover every template file, or `jongo new --template` breaks once installed."""
-    text = (ROOT / "pyproject.toml").read_text()
+    text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     line = next(line for line in text.splitlines() if line.startswith("jongo = ["))
     globs = json.loads(line.split("=", 1)[1])
     for path in (PACKAGE / "scaffolds").rglob("*"):

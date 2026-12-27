@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.9.0 (2026-12-18)
+## 0.9.0 (2026-12-28)
 
 **Drive your app with your own AI API, securely.** 0.8.0 put agents and swarms inside the
 app; 0.9.0 puts them on the same pipeline every other caller of a tool goes through, and
@@ -25,6 +25,22 @@ ones moved: the branch's error codes J430-J432 are **J437-J439** (0.8.0's J430-J
 their numbers), its patterns 17 and 18 are **18 and 19**, and the guide is now §26 tool
 servers, §27 tools inside a web app, §28 agents and swarms, §29 secure agents, §30 the
 accelerator.
+
+### Fixed on macOS and Windows
+
+- **A server could refuse connections for tens of seconds after starting.** The standard
+  library looks its own address up in reverse DNS between binding the port and listening on
+  it; where that is slow (macOS on some networks) `jongo dev`, `jongo run` and
+  `mcp serve --http` printed or held their address while refusing every connection. They no
+  longer make the lookup. The fallback server name, for a request without a Host header, is
+  `localhost` on loopback and the machine's host name on `0.0.0.0`.
+- **Windows: the browser runtime was read, and `jongo build` and `-o FILE` written, in the
+  system code page** (cp1252) instead of UTF-8.
+- **Windows: `jongo check` and other commands ended with a `UnicodeEncodeError`** when their
+  output was piped or captured; a symbol the stream can't encode now prints as `?`.
+- Known limit: with an SQLite older than 3.41 (python.org's Python 3.10 for macOS bundles
+  one), a tool server's read-only SQLite connection refuses `SELECT * FROM pragma_table_info(...)`;
+  `PRAGMA table_info(...)` works.
 
 ### Read before upgrading (from 0.8.0)
 

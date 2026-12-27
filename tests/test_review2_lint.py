@@ -90,29 +90,29 @@ def test_print_in_an_imported_same_package_module_is_flagged(tmp_path):
     """r2: print() in a helper module a tool imports reached stdout; J526 only read tool modules."""
     package = tmp_path / "acme"
     package.mkdir()
-    (package / "__init__.py").write_text("")
+    (package / "__init__.py").write_text("", encoding="utf-8")
     (package / "util.py").write_text('def shout(x):\n    print("debug", x)\n    return x\n\n'
-                                     'if __name__ == "__main__":\n    print("demo")\n')
-    (package / "quiet.py").write_text('import sys\n\ndef note(x):\n    print(x, file=sys.stderr)\n')
-    (package / "deep.py").write_text('def chatty():\n    print("two levels down")\n')
-    (package / "other.py").write_text('from . import deep\n\ndef relay():\n    print("not imported")\n')
+                                     'if __name__ == "__main__":\n    print("demo")\n', encoding="utf-8")
+    (package / "quiet.py").write_text('import sys\n\ndef note(x):\n    print(x, file=sys.stderr)\n', encoding="utf-8")
+    (package / "deep.py").write_text('def chatty():\n    print("two levels down")\n', encoding="utf-8")
+    (package / "other.py").write_text('from . import deep\n\ndef relay():\n    print("not imported")\n', encoding="utf-8")
     (package / "server.py").write_text(
         'from .util import shout\nfrom acme import quiet\nimport acme.other as other_mod\napp = Server("x")\n\n\n'
-        '@app.tool\ndef t(x: str) -> str:\n    """Echo."""\n    return shout(x)\n')
+        '@app.tool\ndef t(x: str) -> str:\n    """Echo."""\n    return shout(x)\n', encoding="utf-8")
     found = sorted((Path(f["file"]).name, f["line"]) for f in lint([package / "server.py"]) if f["rule"] == "stdout")
     assert found == [("other.py", 4), ("util.py", 2)]   # one level: deep.py isn't followed; __main__ skipped
 
 
 def test_an_imported_module_outside_the_package_is_not_read(tmp_path):
     (tmp_path / "pkg").mkdir()
-    (tmp_path / "pkg" / "__init__.py").write_text("")
-    (tmp_path / "elsewhere.py").write_text('print("outside")\n')
+    (tmp_path / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "elsewhere.py").write_text('print("outside")\n', encoding="utf-8")
     (tmp_path / "pkg" / "server.py").write_text('import elsewhere\nfrom .. import elsewhere as e\napp = Server("x")\n\n\n'
-                                                '@app.tool\ndef t() -> str:\n    """T."""\n    return ""\n')
+                                                '@app.tool\ndef t() -> str:\n    """T."""\n    return ""\n', encoding="utf-8")
     assert [f for f in lint([tmp_path / "pkg" / "server.py"]) if f["rule"] == "stdout"] == []
 
 
 def test_a_tool_module_without_tools_does_not_pull_in_imports(tmp_path):
-    (tmp_path / "util.py").write_text('print("x")\n')
-    (tmp_path / "plain.py").write_text("import util\n")
+    (tmp_path / "util.py").write_text('print("x")\n', encoding="utf-8")
+    (tmp_path / "plain.py").write_text("import util\n", encoding="utf-8")
     assert [f for f in lint([tmp_path / "plain.py"]) if f["rule"] == "stdout"] == []

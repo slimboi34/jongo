@@ -348,7 +348,7 @@ def run_cli(tmp_path, *args):
 
 
 def test_jongo_openapi_prints_or_writes_the_document(tmp_path):
-    (tmp_path / "app.py").write_text(APP)
+    (tmp_path / "app.py").write_text(APP, encoding="utf-8")
     out = run_cli(tmp_path, "openapi", "--api-version", "2.0.0", "--server", "https://x.example")
     assert out.returncode == 0, out.stderr
     doc = json.loads(out.stdout)
@@ -357,7 +357,7 @@ def test_jongo_openapi_prints_or_writes_the_document(tmp_path):
     assert "/_jongo/rpc/app.add_item" in doc["paths"] and "Item" in doc["components"]["schemas"]
     written = run_cli(tmp_path, "openapi", "-o", "openapi.json")
     assert written.returncode == 0 and "wrote openapi.json" in written.stdout
-    assert json.loads((tmp_path / "openapi.json").read_text())["openapi"] == "3.1.0"
+    assert json.loads((tmp_path / "openapi.json").read_text(encoding="utf-8"))["openapi"] == "3.1.0"
     assert not (tmp_path / "shop.sqlite3").exists(), "describing the app must not create its database"
     help_text = run_cli(tmp_path, "openapi", "--help").stdout
     assert "OpenAPI 3.1" in help_text and "--api-version" in help_text

@@ -51,7 +51,7 @@ if (typeof window !== "undefined") {
 
 
 def runtime_source() -> str:
-    return "\n".join((RUNTIME_DIR / name).read_text() for name in ("pyrt.js", "dom.js"))
+    return "\n".join((RUNTIME_DIR / name).read_text(encoding="utf-8") for name in ("pyrt.js", "dom.js"))
 
 
 def _special_objects() -> dict[int, str]:
@@ -258,7 +258,8 @@ def check_syntax(js: str) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(js)
         try:
-            proc = subprocess.run([node, "--check", path], capture_output=True, text=True, timeout=30)
+            proc = subprocess.run([node, "--check", path], capture_output=True, encoding="utf-8",
+                                  errors="replace", timeout=30)
         except (OSError, subprocess.SubprocessError):
             return  # node is there but can't run: nothing to report about the bundle
     finally:

@@ -65,7 +65,7 @@ def test_auth_surface():
 def test_cli_commands_exist():
     from jongo import cli
 
-    source = Path(cli.__file__).read_text()
+    source = Path(cli.__file__).read_text(encoding="utf-8")
     for command in ("new", "dev", "run", "migrate", "createadmin", "routes", "shell", "build", "cli", "serve",
                     "call", "read", "prompt", "config", "install", "--template", "--update"):
         assert f'"{command}"' in source, f"jongo {command} is documented but not in the CLI"
@@ -323,7 +323,7 @@ def test_relations_and_reverse_accessors():
 
 
 def test_the_guide_has_no_broken_internal_anchors():
-    text = GUIDE.read_text()
+    text = GUIDE.read_text(encoding="utf-8")
     anchors = {re.sub(r"[^a-z0-9]+", "-", line.lstrip("#").strip().lower()).strip("-")
                for line in text.splitlines() if line.startswith("#")}
     for target in re.findall(r"\]\(#([a-z0-9-]+)\)", text):
@@ -331,7 +331,7 @@ def test_the_guide_has_no_broken_internal_anchors():
 
 
 def test_the_guide_links_to_files_that_exist():
-    text = GUIDE.read_text()
+    text = GUIDE.read_text(encoding="utf-8")
     root = GUIDE.parent
     for href in re.findall(r"\]\((\.\./[^)#]+)\)", text):
         assert (root / href).resolve().exists(), f"the guide links to {href}, which does not exist"
@@ -340,7 +340,7 @@ def test_the_guide_links_to_files_that_exist():
 def test_the_readme_and_guide_agree_on_the_css_api():
     """Both show `css(name={...})`, never a raw CSS string."""
     for path in (README, GUIDE):
-        text = path.read_text()
+        text = path.read_text(encoding="utf-8")
         assert not re.search(r"(?<!global_)css\(\s*\"\"\"", text), f"{path.name} shows css() taking a string"
 
 
@@ -348,7 +348,7 @@ def test_the_readme_and_guide_agree_on_the_css_api():
 
 
 def _agents_section() -> str:
-    text = GUIDE.read_text()
+    text = GUIDE.read_text(encoding="utf-8")
     start = text.index("## 28. Agents and swarms inside the app")
     return text[start:text.index("\n## ", start + 1)]
 
@@ -426,7 +426,7 @@ def test_the_secure_agents_section_examples_run_and_print_what_the_guide_says(mo
         raise AssertionError(f"a guide example tried to reach {url}")
 
     monkeypatch.setattr(agents, "_http_post", refuse)
-    text = GUIDE.read_text()
+    text = GUIDE.read_text(encoding="utf-8")
     start = text.index("## 29. Secure agents with your own AI API")
     section = text[start:text.index("\n## ", start + 1)]
     blocks = re.findall(r"```python\n(.*?)```", section, re.S)
@@ -458,7 +458,7 @@ def test_the_agents_section_documents_every_parameter_and_limit():
     assert agents.MAX_RESPONSE == 4 * 1024 * 1024 and agents.ANTHROPIC_VERSION in section
     for variable in ("JONGO_AGENT_MODEL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
                      "OPENAI_API_KEY", "OPENAI_BASE_URL", "OLLAMA_HOST"):
-        assert variable in section and variable in Path(agents.__file__).read_text()
+        assert variable in section and variable in Path(agents.__file__).read_text(encoding="utf-8")
     for code in ("J430", "J431", "J432", "J433", "J434", "J435", "J436", "J476"):
         assert code in section
 
@@ -495,14 +495,14 @@ def test_the_agents_section_signatures_match_the_code():
     assert shown("agent.run(") == f"agent.run({real(Agent.run)})"
     for shape in ("map", "parallel", "vote", "refine", "orchestrate", "route"):
         assert shown(f"swarm.{shape}(") == f"swarm.{shape}({real(getattr(Swarm, shape), everywhere)})"
-    text = GUIDE.read_text()
+    text = GUIDE.read_text(encoding="utf-8")
     assert f"app.tool_schemas({real(Jongo.tool_schemas)})" in " ".join(text.split())
     assert f"app.execute_tool_call({real(Jongo.execute_tool_call)})" in " ".join(text.split())
 # -- agent surfaces (§27) -------------------------------------------------------------------
 
 
 def _section(title: str) -> str:
-    text = GUIDE.read_text()
+    text = GUIDE.read_text(encoding="utf-8")
     start = text.index(title)
     return text[start:text.index("\n## ", start + 1)]
 

@@ -119,7 +119,7 @@ def free_port() -> int:
 
 
 def project(tmp_path) -> dict:
-    (tmp_path / "app.py").write_text(NOTES_SOURCE.replace('cli = app.cli(name="notes", version="1.0.0")\n', ""))
+    (tmp_path / "app.py").write_text(NOTES_SOURCE.replace('cli = app.cli(name="notes", version="1.0.0")\n', ""), encoding="utf-8")
     env = {**os.environ, "PYTHONPATH": str(HERE.parent), "JONGO_TRACEBACK": "0", "NOTES_AGENT_TOKEN": AGENT,
            "NOTES_ADMIN_TOKEN": ADMIN}
     for name in ("JONGO_DEV", "JONGO_ENV", "JONGO_MCP_TOKEN"):
@@ -143,7 +143,7 @@ def running(tmp_path, env, *args):
             with socket.socket() as sock:
                 if sock.connect_ex(("127.0.0.1", port)) == 0:
                     break
-            assert process.poll() is None, (tmp_path / "server.log").read_text()
+            assert process.poll() is None, (tmp_path / "server.log").read_text(encoding="utf-8")
             time.sleep(0.1)
         yield f"http://127.0.0.1:{port}/_jongo/mcp"
     finally:

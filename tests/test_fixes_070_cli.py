@@ -25,8 +25,8 @@ from jongo.errors import CATALOGUE, JongoError
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "jongo"
-GUIDE = (ROOT / "docs" / "guide.md").read_text()
-README = (ROOT / "README.md").read_text()
+GUIDE = (ROOT / "docs" / "guide.md").read_text(encoding="utf-8")
+README = (ROOT / "README.md").read_text(encoding="utf-8")
 
 APP = textwrap.dedent('''
     from jongo import Jongo, db, server
@@ -66,8 +66,8 @@ def no_traceback(proc):
 
 @pytest.fixture
 def project(tmp_path):
-    (tmp_path / "app.py").write_text(APP)
-    (tmp_path / "broken.py").write_text("from jongo import\n")
+    (tmp_path / "app.py").write_text(APP, encoding="utf-8")
+    (tmp_path / "broken.py").write_text("from jongo import\n", encoding="utf-8")
     return tmp_path
 
 
@@ -171,13 +171,13 @@ def test_jongo_new_with_a_name_the_file_system_refuses_is_j515(tmp_path):
 
 
 def test_jongo_new_over_an_existing_file_is_a_message(tmp_path):
-    (tmp_path / "taken").write_text("a file")
+    (tmp_path / "taken").write_text("a file", encoding="utf-8")
     proc = no_traceback(run_cli("new", "taken", cwd=tmp_path))
     assert proc.returncode == 1 and "is a file" in proc.stderr
 
 
 def test_jongo_build_into_an_unwritable_place_is_j515(project):
-    (project / ".jongo").write_text("a file where the build directory should be")
+    (project / ".jongo").write_text("a file where the build directory should be", encoding="utf-8")
     proc = no_traceback(run_cli("build", cwd=project))
     assert proc.returncode == 1 and "[J515]" in proc.stderr
 
@@ -250,7 +250,7 @@ def test_jongo_new_writes_tests_that_keep_off_the_real_database(tmp_path):
     proc = run_cli("new", "site", cwd=tmp_path)
     assert proc.returncode == 0, proc.stderr
     site = tmp_path / "site"
-    conftest = (site / "tests" / "conftest.py").read_text()
+    conftest = (site / "tests" / "conftest.py").read_text(encoding="utf-8")
     assert 'db.configure(":memory:")' in conftest and "db.migrate()" in conftest and "autouse=True" in conftest
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
     for name in ("JONGO_DEV", "JONGO_ENV", "JONGO_DATABASE", "JONGO_APP"):
@@ -264,7 +264,7 @@ def test_jongo_new_writes_tests_that_keep_off_the_real_database(tmp_path):
 
 def test_every_scaffold_file_is_shipped_in_the_wheel():
     """pyproject's package-data must match every scaffold file, or `jongo new` breaks once installed."""
-    text = (ROOT / "pyproject.toml").read_text()
+    text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     globs = re.findall(r'"([^"]+)"', re.search(r"\[tool\.setuptools\.package-data\]\s*jongo = \[([^\]]*)\]",
                                                text).group(1))
     for path in (PACKAGE / "scaffold").rglob("*"):
@@ -285,11 +285,11 @@ def test_the_new_codes_are_catalogued_and_documented():
 def test_the_readme_testing_snippet_passes_against_the_readme_app(tmp_path):
     """README's first app, its fixture and its test, run as written (the title used to be 'Jongo')."""
     blocks = re.findall(r"```python\n(.*?)```", README, re.S)
-    (tmp_path / "app.py").write_text(blocks[0])
-    (tmp_path / "conftest.py").write_text(next(b for b in blocks if "def app():" in b))
+    (tmp_path / "app.py").write_text(blocks[0], encoding="utf-8")
+    (tmp_path / "conftest.py").write_text(next(b for b in blocks if "def app():" in b), encoding="utf-8")
     (tmp_path / "tests").mkdir()
     test_source = next(b for b in blocks if "def test_add(app)" in b)
-    (tmp_path / "tests" / "test_readme.py").write_text("from app import add_todo\n\n" + test_source)
+    (tmp_path / "tests" / "test_readme.py").write_text("from app import add_todo\n\n" + test_source, encoding="utf-8")
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
     for name in ("JONGO_DEV", "JONGO_ENV", "JONGO_DATABASE", "JONGO_APP"):
         env.pop(name, None)
@@ -309,7 +309,7 @@ def test_the_guide_names_help_as_the_field_option():
 def test_the_agent_surfaces_say_how_to_create_users_and_isolate_tests():
     from jongo.introspect import RULES
 
-    scaffold = (PACKAGE / "scaffold" / "AGENTS.md.tmpl").read_text()
+    scaffold = (PACKAGE / "scaffold" / "AGENTS.md.tmpl").read_text(encoding="utf-8")
     for text in (RULES, scaffold):
         assert "User.create_user(username, password, **fields)" in text and "User.create(password=...)" in text
         assert "login_url" in text and "(default `/login`)" in text and "is_local_url" in text

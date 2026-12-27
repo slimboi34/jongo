@@ -310,7 +310,7 @@ def test_install_writes_in_the_current_directory_never_site_packages(fake_site_p
     assert code == 0
     assert (project / ".mcp.json").exists() and (project / ".cursor" / "mcp.json").exists()
     assert sorted(p.name for p in package.iterdir() if p.name != "__pycache__") == ["__init__.py", "server.py"]
-    entry = json.loads((project / ".mcp.json").read_text())["mcpServers"]
+    entry = json.loads((project / ".mcp.json").read_text(encoding="utf-8"))["mcpServers"]
     (args,) = [e["args"] for e in entry.values()]
     assert args[-1] == "pkg_090_installed.server"  # the module, not a file inside site-packages
 

@@ -47,7 +47,7 @@ def _run_exprs_in_node(exprs: list[str], tmp_path) -> list:
     one Node process: ``{"ok": repr}`` or ``{"err": exception name}`` per expression."""
     name = f"gen_{uuid.uuid4().hex}"
     path = tmp_path / f"{name}.py"
-    path.write_text("import math, json\n" + "".join(f"def e{i}():\n    return ({e})\n" for i, e in enumerate(exprs)))
+    path.write_text("import math, json\n" + "".join(f"def e{i}():\n    return ({e})\n" for i, e in enumerate(exprs)), encoding="utf-8")
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)

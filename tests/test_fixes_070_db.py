@@ -657,11 +657,11 @@ def test_jongo_migrate_reports_the_refusal_with_its_code_and_hint(tmp_path):
         return subprocess.run([sys.executable, "-m", "jongo", *args], cwd=tmp_path, capture_output=True,
                               text=True, env=env, timeout=60)
 
-    (tmp_path / "app.py").write_text(app.format("Text"))
+    (tmp_path / "app.py").write_text(app.format("Text"), encoding="utf-8")
     assert cli("migrate").returncode == 0
     with __import__("sqlite3").connect(tmp_path / "db.sqlite3") as conn:
         conn.execute("INSERT INTO item (qty) VALUES ('3'), ('lots')")
-    (tmp_path / "app.py").write_text(app.format("Int"))
+    (tmp_path / "app.py").write_text(app.format("Int"), encoding="utf-8")
     plan = cli("migrate", "--plan")
     assert plan.returncode == 0 and "(1 row holds a value that is not a whole number) (destructive)" in plan.stdout
     refused = cli("migrate")

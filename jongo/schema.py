@@ -671,7 +671,7 @@ def openapi(app, *, version: str = "0.0.0", server_url: str | None = None) -> di
         import json
         from jongo import openapi
 
-        Path("openapi.json").write_text(json.dumps(openapi(app, version="1.2.0"), indent=2))
+        Path("openapi.json").write_text(json.dumps(openapi(app, version="1.2.0"), indent=2), encoding="utf-8")
     """
     from . import __version__
     from .introspect import _belongs_to_app

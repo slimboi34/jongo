@@ -71,7 +71,7 @@ def test_lazy_return_values_are_evaluated_inside_the_call(strict, tmp_path, shap
     target = tmp_path / "outside.txt"
 
     def touch(x):
-        target.write_text("x")
+        target.write_text("x", encoding="utf-8")
         return x
 
     makers = {"map": lambda: map(touch, [1]), "genexp": lambda: (touch(x) for x in [1]),

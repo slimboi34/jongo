@@ -498,6 +498,8 @@ def _http_server_classes(host: str, *, max_connections: int, header_timeout: flo
     import socketserver
     from wsgiref.simple_server import WSGIRequestHandler, WSGIServer
 
+    from .server import bind_without_lookup
+
     class Connection:
         """One accepted connection, for the caps: its peer, when it came, whether its request has
         arrived (it is being answered) and whether it authenticated."""
@@ -520,6 +522,10 @@ def _http_server_classes(host: str, *, max_connections: int, header_timeout: flo
             self.connections: dict = {}   # id(socket) -> Connection
             self.peers_lock = threading.Lock()
             super().__init__(*args, **kwargs)
+
+        def server_bind(self):
+            bind_without_lookup(self)
+            self.setup_environ()
 
         def _release(self, connection) -> None:
             """Give back ``connection``'s place in the counts (the lock is held)."""

@@ -43,7 +43,7 @@ def run_js(body: str, tmp_path: Path, prelude: str = "") -> object:
         prelude + "\n(async function () {\n\"use strict\";\n" + runtime_source()
         + "\nconst done = (v) => console.log('@@' + JSON.stringify(v));\n" + body
         + "\n})().catch((e) => { console.log('@@' + JSON.stringify({ crashed: String(e && e.stack) })); });\n"
-    )
+    , encoding="utf-8")
     proc = subprocess.run([NODE, str(script)], capture_output=True, text=True, timeout=60)
     line = next((l for l in proc.stdout.splitlines() if l.startswith("@@")), None)
     assert line is not None, proc.stdout + proc.stderr
@@ -288,7 +288,7 @@ def test_attribute_and_number_text_match_the_server(tmp_path):
         f"const tree = $build({json.dumps(data)});\n"
         f"$mount(tree, root, null, false, 0); void {name};\n"
         "const div_ = root.childNodes[0]; const s = div_.childNodes[0];\n"
-        "console.log('@@' + JSON.stringify([s.attrs, div_.childNodes.slice(1).map((n) => n.childNodes[0].nodeValue)]));"))
+        "console.log('@@' + JSON.stringify([s.attrs, div_.childNodes.slice(1).map((n) => n.childNodes[0].nodeValue)]));"), encoding="utf-8")
     proc = subprocess.run([NODE, str(script)], capture_output=True, text=True, timeout=60)
     attrs, texts = json.loads(next(l for l in proc.stdout.splitlines() if l.startswith("@@"))[2:])
     assert attrs == {"data-ids": "[1, 2]", "data-pair": "(1, 2)", "data-meta": "{'k': 1}", "data-ratio": "inf"}
@@ -479,7 +479,7 @@ def test_a_module_whose_name_starts_with_a_digit_compiles(tmp_path, registries):
         def Counter():
             n = state(0)
             return button(label(n.value), on_click=lambda e: n.set(n.value + 1))
-    """))
+    """), encoding="utf-8")
     module = _load(tmp_path / "14_widgets.py", "14_widgets")
     bundler = Bundler(roots=[tmp_path])
     bundler.add_components([module.Counter])

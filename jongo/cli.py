@@ -156,7 +156,7 @@ def database_fail(args, exc: BaseException, doing: str):
 def write_output(args, text: str):
     """Write ``-o FILE``; a path that can't be written is a coded error, not a traceback."""
     try:
-        Path(args.output).write_text(text)
+        Path(args.output).write_text(text, encoding="utf-8")
     except OSError as exc:
         fail(args, f"can't write {args.output}: {exc.strerror or exc}", error="J515")
 
@@ -405,7 +405,7 @@ def cmd_build(args):
     out = Path(app.root) / ".jongo" / "build"
     try:
         out.mkdir(parents=True, exist_ok=True)
-        (out / "app.js").write_text(js)
+        (out / "app.js").write_text(js, encoding="utf-8")
     except OSError as exc:
         die(f"can't write {out / 'app.js'}: {exc.strerror or exc}", error="J515")
     from .vdom import COMPONENTS
@@ -1055,7 +1055,20 @@ def format_status(data: dict, color: bool = False) -> str:
     return "\n".join(lines)
 
 
+def _tolerant_streams() -> None:
+    """Print the CLI's symbols (✓ → ↻) as ``?`` on a stream that can't encode them (Windows
+    cp1252, when output is piped or captured), rather than ending with a UnicodeEncodeError."""
+    for stream in (sys.stdout, sys.stderr):
+        encoding = (getattr(stream, "encoding", None) or "").lower().replace("-", "").replace("_", "")
+        if encoding != "utf8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(errors="replace")
+            except (ValueError, OSError):
+                pass
+
+
 def main(argv=None):
+    _tolerant_streams()
     parser = argparse.ArgumentParser(prog="jongo", description="Full-stack Python web framework")
     from . import __version__
 
