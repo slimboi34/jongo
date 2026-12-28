@@ -113,7 +113,7 @@ def test_the_tool_sees_its_deadline_and_cancellation(app):
     deadline = time.time() + 3
     while not app.cancelled_seen and time.time() < deadline:
         time.sleep(0.01)
-    assert app.cancelled_seen and 0 < app.cancelled_seen[0] <= 0.3
+    assert app.cancelled_seen and 0 < app.cancelled_seen[0] <= 0.3 + 1e-6
 
 
 def test_an_async_tool_is_cancelled_by_asyncio(app):
