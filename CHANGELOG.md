@@ -43,6 +43,9 @@ accelerator.
   directory). The shared guard core changed, in WebCortex 2.11.1 too.
 - **Windows: an app file given with its drive** (`jongo dev D:\site\app.py`) was read as
   `module:attr` and failed with "No module named 'D'".
+- **Windows: a multipart part with a very long quoted file name was slow to parse** (about 5 ms
+  for a 14 KB header, and a form may have 1,000 parts). The quoted string is now matched in
+  runs, which is several times faster on every system; what it accepts is unchanged.
 - Known limits on Windows: strict mode allows a declared program through `app.program(...)`
   only, not through a raw `subprocess.run`; and tool code that scans descriptors can find the
   agent CLI's saved stdout.

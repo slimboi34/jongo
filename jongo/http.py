@@ -554,7 +554,9 @@ _FIELD_NAME = re.compile(rb"[!-9;-~]*")
 # closing quote runs to the end of the value) and/or a token. Each alternative is decided by its
 # first character and nothing after it can fail, so the engine never backtracks: a match costs
 # time linear in what it consumes, and a whole value is scanned once.
-_PARAM = re.compile(r'[ \t]*([^;=]*)(?:=[ \t]*(?:"((?:[^"\\]|\\.)*)"?)?([^;]*))?;?', re.S)
+# The quoted string is matched in runs, not a character per repetition: each repetition is saved
+# for backtracking, and growing that stack is what made a 14 KB file name slow on Windows.
+_PARAM = re.compile(r'[ \t]*([^;=]*)(?:=[ \t]*(?:"([^"\\]*(?:\\.[^"\\]*)*)"?)?([^;]*))?;?', re.S)
 _QUOTED_PAIR = re.compile(r"\\(.)", re.S)
 # RFC 2231: name* (charset'language'percent-encoded) and the continuations name*0, name*1*, ...
 _EXTENDED_NAME = re.compile(r"(\w+)\*(?:([0-9]{1,3})(\*?))?", re.ASCII)
