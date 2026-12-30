@@ -21,7 +21,7 @@ publish = false
 jongo-speedups-core = { path = "core" }
 memchr = "2.7"
 # abi3-py310: one wheel per platform for CPython 3.10 and later.
-pyo3 = { version = "0.29.3", features = ["abi3-py310"] }
+pyo3 = { version = "0.30.1", features = ["abi3-py310"] }
 proptest = { version = "1.5", default-features = false, features = ["std"] }
 
 [workspace.lints.rust]
